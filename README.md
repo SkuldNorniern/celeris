@@ -55,6 +55,16 @@ cargo run --release
 
 Then enter a URL when prompted, or press Enter to load the default page (example.com).
 
+### Reference shell
+
+`celeris-shell` is a minimal [Aurea](https://github.com/SkuldNorniern/aurea) window for looking at pages rendered by the engine. It is a test harness, not a browser; the engine itself has no GUI.
+
+```bash
+cargo run -p celeris-shell -- https://example.com
+```
+
+Keys: `Ctrl+L` address, `Enter` go, `Alt+Left/Right` back/forward, `F5` reload, `F12` console/log panel.
+
 ## Configuration
 
 Celeris can be configured through the `BrowserConfig` struct:
