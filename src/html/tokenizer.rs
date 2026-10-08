@@ -84,9 +84,12 @@ impl Tokenizer {
             // Handle self-closing tag marker (/>)
             if self.current_char() == '/' {
                 self.position += 1;
-                // Skip to '>' 
+                // Only "/>" closes the tag; a stray '/' is ignored and attributes continue
+                if self.eof() || self.current_char() == '>' {
+                    break;
+                }
                 self.consume_whitespace();
-                break;
+                continue;
             }
             
             if let Some(attr) = self.consume_attribute() {
@@ -199,7 +202,8 @@ impl Tokenizer {
             value
         } else {
             let mut value = String::new();
-            while !self.eof() && !self.current_char().is_whitespace() && self.current_char() != '>' && self.current_char() != '/'
+            // Unquoted values end only at whitespace or '>'; '/' is part of the value (src=/a.js)
+            while !self.eof() && !self.current_char().is_whitespace() && self.current_char() != '>'
             {
                 value.push(self.consume_char());
             }
@@ -378,5 +382,41 @@ impl Tokenizer {
 
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn first_start_tag(html: &str) -> (Vec<(String, String)>, bool) {
+        let mut tokenizer = Tokenizer::new(html.to_string());
+        while let Some(token) = tokenizer.next_token() {
+            if let Token::StartTag { attributes, self_closing, .. } = token {
+                let attrs = attributes.into_iter().map(|a| (a.name, a.value)).collect();
+                return (attrs, self_closing);
+            }
+        }
+        panic!("no start tag in {html}");
+    }
+
+    #[test]
+    fn unquoted_value_keeps_slashes() {
+        let (attrs, _) = first_start_tag("<script src=/s.js></script>");
+        assert_eq!(attrs, [("src".to_string(), "/s.js".to_string())]);
+    }
+
+    #[test]
+    fn stray_slash_does_not_drop_attributes() {
+        let (attrs, self_closing) = first_start_tag("<a / href=x>");
+        assert_eq!(attrs, [("href".to_string(), "x".to_string())]);
+        assert!(!self_closing);
+    }
+
+    #[test]
+    fn slash_gt_is_self_closing() {
+        let (attrs, self_closing) = first_start_tag("<br class=a />");
+        assert_eq!(attrs, [("class".to_string(), "a".to_string())]);
+        assert!(self_closing);
     }
 }
