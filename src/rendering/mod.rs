@@ -1,9 +1,6 @@
 use crate::css::style::StyledNode;
 use std::error::Error;
 
-#[cfg(feature = "gui")]
-pub mod gui;
-
 pub mod layout;
 pub mod painter;
 pub mod tree;

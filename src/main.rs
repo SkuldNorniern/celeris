@@ -1,49 +1,9 @@
 use celeris::{Browser, BrowserConfig};
 use log::info;
 
-#[cfg(feature = "gui")]
-use celeris::rendering::gui::BrowserApp;
-
-#[cfg(not(feature = "gui"))]
 use std::error::Error;
-#[cfg(not(feature = "gui"))]
 use std::io::{self, Write};
 
-#[cfg(feature = "gui")]
-fn main() {
-    // Install rustls crypto provider before any TLS operations
-    if let Err(e) = rustls::crypto::ring::default_provider().install_default() {
-        eprintln!("Failed to install rustls crypto provider: {:?}", e);
-        return;
-    }
-    
-    // Initialize logger with error handling
-    if let Err(e) = celeris::logger::init(log::LevelFilter::Debug) {
-        eprintln!("Failed to initialize logger: {}", e);
-        return;
-    }
-
-    let browser = match Browser::new(BrowserConfig {
-        headless: false,
-        debug: true,
-        enable_javascript: true,
-    }) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Failed to create browser: {}", e);
-            return;
-        }
-    };
-
-    println!("Celeris Browser Engine");
-    info!(target: "browser", "Browser engine initialized with GUI");
-
-    // Launch GUI application
-    let app = BrowserApp::with_browser(browser);
-    app.run();
-}
-
-#[cfg(not(feature = "gui"))]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     // Install rustls crypto provider before any TLS operations
@@ -55,9 +15,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     celeris::logger::init(log::LevelFilter::Debug)
         .map_err(|e| format!("Failed to initialize logger: {}", e))?;
 
-    // Force headless mode when GUI feature is not enabled
     let mut engine = Browser::new(BrowserConfig {
-        headless: true,  // Always headless when GUI feature is disabled
+        headless: true,
         debug: true,
         enable_javascript: true,
     })?;
