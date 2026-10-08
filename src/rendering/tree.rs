@@ -1,6 +1,61 @@
 use crate::css::style::StyledNode;
 use super::DisplayList;
 
+/// Elements whose content is never painted.
+const NOT_RENDERED: &[&str] = &[
+    "head", "script", "style", "meta", "link", "title", "noscript", "template",
+];
+/// Page margin on every side, like the default `body` margin.
+const PAGE_INSET: f32 = 8.0;
+/// Estimated advance of one character, in ems, until real font metrics exist.
+const CHAR_WIDTH_EM: f32 = 0.55;
+const DEFAULT_IMAGE_SIZE: f32 = 200.0;
+const BUTTON_WIDTH: f32 = 120.0;
+const BUTTON_HEIGHT: f32 = 32.0;
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Greedy word wrap at `max_width`, breaking words that do not fit a line.
+fn wrap_text(text: &str, max_width: f32, char_width: f32) -> Vec<String> {
+    let max_chars = ((max_width / char_width).floor() as usize).max(1);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut line_len = 0;
+    for word in text.split(' ') {
+        let mut word: Vec<char> = word.chars().collect();
+        while word.len() > max_chars {
+            if line_len > 0 {
+                lines.push(std::mem::take(&mut line));
+                line_len = 0;
+            }
+            let rest = word.split_off(max_chars);
+            lines.push(word.into_iter().collect());
+            word = rest;
+        }
+        let needed = if line_len == 0 { word.len() } else { line_len + 1 + word.len() };
+        if needed > max_chars && line_len > 0 {
+            lines.push(std::mem::take(&mut line));
+            line_len = 0;
+        }
+        if line_len > 0 {
+            line.push(' ');
+            line_len += 1;
+        }
+        line.extend(word.iter());
+        line_len += word.len();
+    }
+    if line_len > 0 {
+        lines.push(line);
+    }
+    lines
+}
+
+fn attribute_length(node: &StyledNode, name: &str) -> Option<f32> {
+    node.node.get_attribute(name).and_then(|v| v.trim_end_matches("px").parse::<f32>().ok())
+}
+
 pub struct RenderTree {
     root: RenderNode,
 }
@@ -9,6 +64,9 @@ pub struct RenderNode {
     node: StyledNode,
     children: Vec<RenderNode>,
     bounds: Bounds,
+    /// Wrapped lines of a text node.
+    lines: Vec<String>,
+    line_height: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -30,142 +88,94 @@ impl RenderTree {
     pub fn build_from_styled_node(styled_node: &StyledNode, x: f32, y: f32, layout_engine: &mut crate::rendering::layout::LayoutEngine) -> Self {
         log::debug!(target: "tree", "Building RenderTree with viewport {}x{}", layout_engine.viewport_width(), layout_engine.viewport_height());
         let mut root = RenderNode::new(styled_node.clone());
-        Self::build_render_node_recursive(&mut root, styled_node, x, y, layout_engine);
+        Self::build_render_node_recursive(&mut root, styled_node, x + PAGE_INSET, y + PAGE_INSET, layout_engine);
         Self { root }
     }
-    
+
+    /// Lays out `styled_node` with its top-left margin edge at (`x`, `y`) and
+    /// returns its outer height, margins included.
     fn build_render_node_recursive(
         render_node: &mut RenderNode,
         styled_node: &StyledNode,
         x: f32,
         y: f32,
         layout_engine: &mut crate::rendering::layout::LayoutEngine,
-    ) {
-        // Calculate bounds using layout engine
+    ) -> f32 {
         let computed = layout_engine.compute_style(styled_node);
-        // Real browsers: Start from y + top margin
-        let mut current_y = y + computed.margin.top;
-        let left_padding = if x < 20.0 { 20.0 } else { computed.padding.left };
-        let right_padding = 20.0; // Viewport right padding
-        // Use default line height (can be improved later with font metrics access)
         let line_height = match computed.line_height {
-            crate::rendering::layout::LineHeight::Normal => 24.0, // Default line height
+            crate::rendering::layout::LineHeight::Normal => computed.font_size * 1.5,
             crate::rendering::layout::LineHeight::Number(n) => computed.font_size * n,
             crate::rendering::layout::LineHeight::Length(h) => h,
         };
+        render_node.line_height = line_height;
+        let right_edge = layout_engine.viewport_width() as f32 - PAGE_INSET;
 
-        // Get viewport dimensions from layout engine
-        let viewport_width = layout_engine.viewport_width() as f32;
-        let viewport_height = layout_engine.viewport_height() as f32;
-
-        // Calculate width and height based on children
-        let mut max_width: f32 = 0.0;
-        let mut max_height = 0.0;
-
-        // Real browsers: Calculate block_x including margin
-        let block_x = if x < 20.0 {
-            // Root element: start at left padding + left margin
-            left_padding + computed.margin.left
-        } else {
-            // Nested element: x already includes parent padding, add margin
-            x + computed.margin.left
-        };
-
-        // Calculate available width (same as layout_block)
-        let available_width = viewport_width - block_x - right_padding;
-
-        // Check if this is a skipped element (html, body, head, etc.) - don't accumulate Y for skipped elements
-        let is_skipped = if let crate::dom::NodeType::Element { tag_name, .. } = styled_node.node.node_type() {
-            let tag_lower = tag_name.to_lowercase();
-            matches!(tag_lower.as_str(), "script" | "style" | "meta" | "link" | "head" | "title" | "#document" | "html" | "body")
-        } else {
-            false
-        };
-
-        // Log first few elements for debugging
-        if let crate::dom::NodeType::Element { tag_name, .. } = styled_node.node.node_type() {
-            let tag_lower = tag_name.to_lowercase();
-            if tag_lower == "div" || tag_lower == "body" || tag_lower == "html" {
-                log::debug!(target: "tree", "Building <{}> at y={}, is_skipped={}", tag_lower, y, is_skipped);
+        match styled_node.node.node_type() {
+            crate::dom::NodeType::Text(text) => {
+                let collapsed = collapse_whitespace(text);
+                if collapsed.is_empty() {
+                    render_node.set_bounds(Bounds { x, y, width: 0.0, height: 0.0 });
+                    return 0.0;
+                }
+                use crate::html::entities;
+                let decoded = entities::decode_html_entities(&collapsed);
+                let char_width = computed.font_size * CHAR_WIDTH_EM;
+                let lines = wrap_text(&decoded, (right_edge - x).max(char_width), char_width);
+                let width = lines
+                    .iter()
+                    .map(|l| l.chars().count() as f32 * char_width)
+                    .fold(0.0f32, f32::max);
+                let height = lines.len() as f32 * line_height;
+                render_node.lines = lines;
+                render_node.set_bounds(Bounds { x, y, width, height });
+                return height;
             }
+            crate::dom::NodeType::Element { tag_name, .. } => {
+                let tag = tag_name.to_lowercase();
+                if NOT_RENDERED.contains(&tag.as_str())
+                    || matches!(computed.display, crate::rendering::layout::Display::None)
+                {
+                    render_node.set_bounds(Bounds { x, y, width: 0.0, height: 0.0 });
+                    return 0.0;
+                }
+                let replaced = match tag.as_str() {
+                    "img" => Some((
+                        attribute_length(styled_node, "width").unwrap_or(DEFAULT_IMAGE_SIZE),
+                        attribute_length(styled_node, "height").unwrap_or(DEFAULT_IMAGE_SIZE),
+                    )),
+                    "button" | "input" => Some((BUTTON_WIDTH, BUTTON_HEIGHT)),
+                    _ => None,
+                };
+                if let Some((width, height)) = replaced {
+                    let top = y + computed.margin.top;
+                    render_node.set_bounds(Bounds { x: x + computed.margin.left, y: top, width, height });
+                    return computed.margin.top + height + computed.margin.bottom;
+                }
+            }
+            _ => {}
         }
+
+        let block_x = x + computed.margin.left;
+        let top = y + computed.margin.top;
+        let content_x = block_x + computed.padding.left;
+        let mut current_y = top + computed.padding.top;
+        let mut max_width: f32 = 0.0;
 
         for child in styled_node.node.children() {
             let styled_child = crate::css::style::StyledNode::new(child.clone());
             let mut child_render_node = RenderNode::new(styled_child.clone());
-
-            // For skipped elements, use the same current_y for all children (don't accumulate)
-            // For normal elements, use current_y which will be accumulated after
-            let child_y = if is_skipped {
-                current_y  // Same Y for all children of skipped elements
-            } else {
-                current_y  // Use current accumulated Y
-            };
-
-            // Recursively build child - pass block_x as the new x position
-            Self::build_render_node_recursive(&mut child_render_node, &styled_child, block_x, child_y, layout_engine);
-
-            // Get child bounds after recursive build
-            let child_bounds = child_render_node.bounds().clone();
-            // Use the child's actual height, or a minimum height for layout purposes
-            let child_height = if child_bounds.height > 0.0 {
-                child_bounds.height
-            } else {
-                // For elements with no explicit height, use line height as minimum
-                line_height
-            };
-
-            // Child bounds are already set correctly by recursive call, don't override
-            max_width = max_width.max(child_bounds.width);
-            
-            // Only accumulate Y and height for non-skipped elements
-            if !is_skipped {
-                // Real browsers: Add child height + bottom margin for next element
-                let child_computed = layout_engine.compute_style(&styled_child);
-                let child_bottom_margin = child_computed.margin.bottom;
-                let child_total_height = child_height + child_bottom_margin;
-                current_y += child_total_height;
-                max_height += child_total_height;
-            } else {
-                // For skipped elements, just track max height but don't accumulate Y
-                // All children of skipped elements start at the same Y position (current_y)
-                max_height = max_height.max(child_height);
-            }
-
+            let outer = Self::build_render_node_recursive(&mut child_render_node, &styled_child, content_x, current_y, layout_engine);
+            current_y += outer;
+            max_width = max_width.max(child_render_node.bounds().width);
             render_node.add_child(child_render_node);
         }
 
-        // Real browsers: Calculate node width including margins
-        let node_width = if x < 20.0 {
-            // Root element: use full available width minus margins
-            (available_width - computed.margin.left - computed.margin.right).max(100.0f32)
-        } else {
-            // Nested element: use calculated width
-            max_width.max(available_width.min(100.0f32))
-        };
-
-        // Real browsers: Height includes content + padding + margins
-        let content_height = max_height.max(line_height);
-        let total_height = content_height + computed.padding.top + computed.padding.bottom + computed.margin.bottom;
-
-        let bounds = Bounds {
-            x: block_x,
-            y: current_y - computed.margin.top, // Adjust y to account for top margin
-            width: node_width,
-            height: total_height,
-        };
-        render_node.set_bounds(bounds);
-
-        // Debug logging
-        if let crate::dom::NodeType::Element { tag_name, .. } = styled_node.node.node_type() {
-            let tag_lower = tag_name.to_lowercase();
-            if tag_lower == "div" || tag_lower == "body" || tag_lower == "html" {
-                log::debug!(target: "tree", "Tree node <{}> at x={}, width={}, viewport={}",
-                    tag_lower, bounds.x, bounds.width, viewport_width);
-            }
-        }
+        let height = current_y - top + computed.padding.bottom;
+        let width = (right_edge - block_x - computed.margin.right).max(max_width).max(0.0);
+        render_node.set_bounds(Bounds { x: block_x, y: top, width, height });
+        computed.margin.top + height + computed.margin.bottom
     }
-    
+
     pub fn root(&self) -> &RenderNode {
         &self.root
     }
@@ -188,6 +198,8 @@ impl RenderNode {
                 width: 0.0,
                 height: 0.0,
             },
+            lines: Vec::new(),
+            line_height: 0.0,
         }
     }
     
@@ -213,31 +225,21 @@ impl RenderNode {
     
     fn build_display_list(&self, display_list: &mut DisplayList) {
         match self.node.node.node_type() {
-            crate::dom::NodeType::Text(text) => {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    // Skip JavaScript-like text
-                    let looks_like_js = trimmed.contains("function") || 
-                                       trimmed.contains("var ") || 
-                                       trimmed.contains("const ") ||
-                                       trimmed.contains("let ") ||
-                                       trimmed.contains("=>");
-                    if !looks_like_js {
-                        use crate::html::entities;
-                        let decoded = entities::decode_html_entities(trimmed);
-                        if !decoded.trim().is_empty() {
-                            display_list.add_item(super::DisplayItem::Text {
-                                content: decoded,
-                                x: self.bounds.x,
-                                y: self.bounds.y,
-                                color: super::Color { r: 0, g: 0, b: 0, a: 255 },
-                            });
-                        }
-                    }
+            crate::dom::NodeType::Text(_) => {
+                for (i, line) in self.lines.iter().enumerate() {
+                    display_list.add_item(super::DisplayItem::Text {
+                        content: line.clone(),
+                        x: self.bounds.x,
+                        y: self.bounds.y + i as f32 * self.line_height,
+                        color: super::Color { r: 0, g: 0, b: 0, a: 255 },
+                    });
                 }
             }
             crate::dom::NodeType::Element { tag_name, .. } => {
                 let tag_lower = tag_name.to_lowercase();
+                if NOT_RENDERED.contains(&tag_lower.as_str()) {
+                    return;
+                }
                 
                 // Handle special elements
                 match tag_lower.as_str() {
@@ -321,3 +323,56 @@ impl RenderNode {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rendering::DisplayItem;
+
+    fn texts(html: &str, viewport_width: u32) -> Vec<(String, f32)> {
+        let mut parser = crate::html::parser::Parser::new(html.to_string());
+        let dom = parser.parse();
+        let root = dom.root().expect("parsed document has a root");
+        let styled = StyledNode::new(root.clone());
+        let mut engine = crate::rendering::layout::LayoutEngine::new(viewport_width, 600);
+        let tree = RenderTree::build_from_styled_node(&styled, 0.0, 0.0, &mut engine);
+        tree.build_display_list()
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Text { content, y, .. } => Some((content.clone(), *y)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn head_and_script_content_is_not_painted() {
+        let out = texts(
+            "<html><head><title>T</title><style>p{color:red}</style></head><body><p>Hi</p><script>var x = 1;</script></body></html>",
+            800,
+        );
+        assert_eq!(out.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["Hi"]);
+    }
+
+    #[test]
+    fn sibling_blocks_stack_vertically() {
+        let out = texts("<html><body><h1>One</h1><p>Two</p><p>Three</p></body></html>", 800);
+        assert_eq!(out.len(), 3);
+        assert!(out[0].1 < out[1].1 && out[1].1 < out[2].1, "{:?}", out);
+    }
+
+    #[test]
+    fn long_text_wraps_to_viewport() {
+        let words = "word ".repeat(100);
+        let out = texts(&format!("<html><body><p>{}</p></body></html>", words), 400);
+        assert!(out.len() > 1, "{:?}", out);
+        assert!(out.windows(2).all(|w| w[0].1 < w[1].1));
+    }
+
+    #[test]
+    fn wrap_splits_words_longer_than_a_line() {
+        let lines = wrap_text("abcdefghij", 40.0, 10.0);
+        assert_eq!(lines, ["abcd", "efgh", "ij"]);
+    }
+}
