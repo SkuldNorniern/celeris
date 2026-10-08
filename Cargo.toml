@@ -19,3 +19,6 @@ cognitive_complexity = "deny"
 [profile.release]
 lto = 'fat'
 opt-level = 3
+
+[workspace]
+members = ["shell"]
