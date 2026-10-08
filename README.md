@@ -10,7 +10,7 @@ Celeris is a high-performance, ground-up browser engine written in Rust, designe
 - **CSS3 Support**: (In development) Advanced CSS parsing and styling engine
 - **Network Stack**: (In development) Custom networking layer with HTTP/HTTPS support
 - **Rendering Engine**: (In development) Headless layout and display-list pipeline; UI and windowing live in the embedding browser
-- **JavaScript Engine**: (In development) Custom JS engine for web interactivity
+- **JavaScript**: (In development) Page scripts run on [Liora](https://github.com/SkuldNorniern/liora); DOM bindings are not wired yet
 - **Developer Tools**: (In development) Built-in debugging and logging capabilities
 
 ## Project Structure
