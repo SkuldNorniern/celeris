@@ -47,6 +47,11 @@ impl Browser {
     pub fn set_viewport_size(&mut self, width: u32, height: u32) {
         self.renderer.set_viewport_size(width, height);
     }
+
+    /// Forwards `console.*` calls from page scripts as `(level, message)`.
+    pub fn set_console_log_sender(&mut self, sender: std::sync::mpsc::Sender<(String, String)>) {
+        self.js_engine.set_console_log_sender(sender);
+    }
     
     pub async fn load_url(&mut self, url: &str) -> Result<(crate::rendering::DisplayList, String), Box<dyn Error>> {
         println!("\n[*] Loading: {}", url);

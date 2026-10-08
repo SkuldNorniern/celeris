@@ -107,6 +107,12 @@ impl Painter {
     }
 }
 
+impl Color {
+    pub fn rgba(&self) -> (u8, u8, u8, u8) {
+        (self.r, self.g, self.b, self.a)
+    }
+}
+
 impl DisplayList {
     pub fn new() -> Self {
         Self { items: Vec::new() }
