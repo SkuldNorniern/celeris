@@ -9,7 +9,7 @@ Celeris is a high-performance, ground-up browser engine written in Rust, designe
 - **HTML5 Parser**: (In development) Custom HTML parser with robust error handling
 - **CSS3 Support**: (In development) Advanced CSS parsing and styling engine
 - **Network Stack**: (In development) Custom networking layer with HTTP/HTTPS support
-- **Rendering Engine**: (In development) Flexible rendering pipeline with both headless and windowed modes
+- **Rendering Engine**: (In development) Headless layout and display-list pipeline; UI and windowing live in the embedding browser
 - **JavaScript Engine**: (In development) Custom JS engine for web interactivity
 - **Developer Tools**: (In development) Built-in debugging and logging capabilities
 
@@ -89,7 +89,7 @@ let config = BrowserConfig {
 ### Rendering Pipeline
 
 - Layout engine with block and inline formatting
-- Painting system with both buffer and window targets
+- Painting to an offscreen buffer
 - Support for headless rendering
 
 ## Development Status
