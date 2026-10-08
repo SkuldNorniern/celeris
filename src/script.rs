@@ -1,0 +1,186 @@
+//! Script execution boundary. The page pipeline talks to [`ScriptEngine`];
+//! which JavaScript engine runs behind it is a build choice.
+//!
+//! - `liora` (default): Liora. No DOM bindings yet, so scripts that touch
+//!   `document` fail and are logged.
+//! - `legacy-js`: the old built-in evaluator, kept until Liora has DOM host objects.
+//! - neither: scripts are skipped.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::mpsc::Sender;
+
+use crate::dom;
+
+/// `(level, message)` pairs from `console.*`.
+pub type ConsoleSender = Sender<(String, String)>;
+
+pub trait ScriptEngine {
+    /// Runs one classic script. `origin` names it in errors (URL or "inline").
+    fn run_script(&mut self, source: &str, origin: &str) -> Result<(), String>;
+
+    /// Makes the document visible to scripts, where the engine supports it.
+    fn bind_document(&mut self, _document: Rc<RefCell<dom::Node>>) {}
+
+    /// Fires `DOMContentLoaded`, where the engine supports events.
+    fn dom_content_loaded(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_console_sender(&mut self, sender: ConsoleSender);
+}
+
+pub fn default_engine() -> Box<dyn ScriptEngine> {
+    #[cfg(feature = "liora")]
+    {
+        Box::new(liora_engine::LioraEngine::default())
+    }
+    #[cfg(all(not(feature = "liora"), feature = "legacy-js"))]
+    {
+        Box::new(legacy::LegacyEngine::default())
+    }
+    #[cfg(not(any(feature = "liora", feature = "legacy-js")))]
+    {
+        Box::new(NoScript::default())
+    }
+}
+
+/// Drops terminal colour codes from engine error text.
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
+#[cfg(feature = "liora")]
+mod liora_engine {
+    use super::{ConsoleSender, ScriptEngine, plain};
+    use liora::driver::Driver;
+    use liora::host::HostHooks;
+
+    #[derive(Default)]
+    pub struct LioraEngine {
+        console: Option<ConsoleSender>,
+    }
+
+    struct ConsoleHost {
+        console: Option<ConsoleSender>,
+    }
+
+    impl HostHooks for ConsoleHost {
+        fn print(&self, args: &[&str]) {
+            let message = args.join(" ");
+            log::info!(target: "console", "{}", message);
+            if let Some(console) = &self.console {
+                let _ = console.send(("log".to_string(), message));
+            }
+        }
+    }
+
+    impl ScriptEngine for LioraEngine {
+        fn run_script(&mut self, source: &str, origin: &str) -> Result<(), String> {
+            let host = ConsoleHost {
+                console: self.console.clone(),
+            };
+            // Untrusted page code: interpreter only until the JIT is hardened.
+            Driver::run_script_with_host(&host, source, false)
+                .map_err(|e| format!("{}: {}", origin, plain(&e.to_string())))
+        }
+
+        fn set_console_sender(&mut self, sender: ConsoleSender) {
+            self.console = Some(sender);
+        }
+    }
+}
+
+#[cfg(all(not(feature = "liora"), feature = "legacy-js"))]
+mod legacy {
+    use super::{ConsoleSender, ScriptEngine};
+    use crate::dom;
+    use crate::javascript::JavaScriptEngine;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    pub struct LegacyEngine {
+        engine: JavaScriptEngine,
+    }
+
+    impl Default for LegacyEngine {
+        fn default() -> Self {
+            Self {
+                engine: JavaScriptEngine::new(),
+            }
+        }
+    }
+
+    impl ScriptEngine for LegacyEngine {
+        fn run_script(&mut self, source: &str, origin: &str) -> Result<(), String> {
+            self.engine
+                .evaluate(source)
+                .map(|_| ())
+                .map_err(|e| format!("{}: {}", origin, e))
+        }
+
+        fn bind_document(&mut self, document: Rc<RefCell<dom::Node>>) {
+            self.engine.bind_dom_shared(document);
+        }
+
+        fn dom_content_loaded(&mut self) -> Result<(), String> {
+            self.engine
+                .runtime_mut()
+                .fire_dom_content_loaded()
+                .map_err(|e| e.to_string())
+        }
+
+        fn set_console_sender(&mut self, sender: ConsoleSender) {
+            self.engine.set_console_log_sender(sender);
+        }
+    }
+}
+
+#[cfg(not(any(feature = "liora", feature = "legacy-js")))]
+#[derive(Default)]
+struct NoScript;
+
+#[cfg(not(any(feature = "liora", feature = "legacy-js")))]
+impl ScriptEngine for NoScript {
+    fn run_script(&mut self, _source: &str, origin: &str) -> Result<(), String> {
+        log::debug!(target: "javascript", "Scripting disabled in this build, skipped {}", origin);
+        Ok(())
+    }
+
+    fn set_console_sender(&mut self, _sender: ConsoleSender) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_strips_colour_codes() {
+        assert_eq!(plain("\u{1b}[31m\u{1b}[1mno main\n\u{1b}[0m"), "no main");
+    }
+
+    #[cfg(feature = "liora")]
+    #[test]
+    fn liora_console_reaches_sender() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut engine = default_engine();
+        engine.set_console_sender(tx);
+        engine
+            .run_script("console.log('sum', 1 + 2);", "inline")
+            .expect("script runs");
+        assert_eq!(rx.try_recv().ok(), Some(("log".to_string(), "sum 3".to_string())));
+    }
+}

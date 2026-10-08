@@ -11,6 +11,14 @@ tokio-rustls = "0.26.1"
 webpki-roots = "0.26.7"
 # gzip/deflate decompression for HTTP responses
 flate2 = "1.0"
+liora = { git = "https://github.com/SkuldNorniern/liora", rev = "9f125d4ffdf609562c7609fbeefdbc06bc197f23", optional = true }
+
+[features]
+default = ["liora"]
+# Run page scripts on Liora.
+liora = ["dep:liora"]
+# The old built-in evaluator, used only when `liora` is off.
+legacy-js = []
 
 [lints.clippy]
 unwrap_used = "deny"
@@ -22,3 +30,8 @@ opt-level = 3
 
 [workspace]
 members = ["shell"]
+
+# Liora depends on Lamina, whose own crates.io patch is ignored for dependents.
+[patch.crates-io]
+lamina-platform = { git = "https://github.com/SkuldNorniern/lamina", rev = "46e6a1134749d75c4a28899916f6c301d6ce652a" }
+lamina-mir = { git = "https://github.com/SkuldNorniern/lamina", rev = "46e6a1134749d75c4a28899916f6c301d6ce652a" }

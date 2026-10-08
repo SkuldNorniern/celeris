@@ -4,7 +4,9 @@ mod html;
 pub mod logger;
 mod networking;
 pub mod rendering;
+#[cfg(feature = "legacy-js")]
 mod javascript;
+mod script;
 
 use log::{debug, info, trace};
 use std::error::Error;
@@ -13,7 +15,7 @@ pub struct Browser {
     config: BrowserConfig,
     networking: networking::NetworkManager,
     renderer: rendering::Renderer,
-    js_engine: javascript::JavaScriptEngine,
+    script: Box<dyn script::ScriptEngine>,
 }
 
 #[derive(Clone)]
@@ -30,7 +32,7 @@ impl Browser {
             config,
             networking: networking::NetworkManager::new()?,
             renderer: rendering::Renderer::new(config_clone.headless)?,
-            js_engine: javascript::JavaScriptEngine::new(),
+            script: script::default_engine(),
         };
         
         // In headless mode, use a reasonable default viewport size for layout calculations
@@ -50,7 +52,7 @@ impl Browser {
 
     /// Forwards `console.*` calls from page scripts as `(level, message)`.
     pub fn set_console_log_sender(&mut self, sender: std::sync::mpsc::Sender<(String, String)>) {
-        self.js_engine.set_console_log_sender(sender);
+        self.script.set_console_sender(sender);
     }
     
     pub async fn load_url(&mut self, url: &str) -> Result<(crate::rendering::DisplayList, String), Box<dyn Error>> {
@@ -94,166 +96,21 @@ impl Browser {
         let shared_dom_root = Rc::new(RefCell::new(root_node.clone()));
 
         if self.config.enable_javascript {
-            // Bind DOM to JavaScript engine before executing scripts
-            // Pass the shared reference so JS can modify the actual DOM
-            self.js_engine.bind_dom_shared(Rc::clone(&shared_dom_root));
-            
-            // Create javascript-detection element if it doesn't exist
-            {
-                let mut root = shared_dom_root.borrow_mut();
-                fn find_by_id_mut<'a>(node: &'a mut dom::Node, id: &str) -> Option<&'a mut dom::Node> {
-                    if let Some(node_id) = node.get_attribute("id") {
-                        if node_id == id {
-                            return Some(node);
-                        }
-                    }
-                    for child in node.children_mut() {
-                        if let Some(found) = find_by_id_mut(child, id) {
-                            return Some(found);
-                        }
-                    }
-                    None
-                }
-                
-                // Find body element
-                fn find_body_mut<'a>(node: &'a mut dom::Node) -> Option<&'a mut dom::Node> {
-                    match node.node_type() {
-                        dom::NodeType::Element { tag_name, .. } if tag_name.eq_ignore_ascii_case("body") => {
-                            return Some(node);
-                        }
-                        _ => {}
-                    }
-                    for child in node.children_mut() {
-                        if let Some(found) = find_body_mut(child) {
-                            return Some(found);
-                        }
-                    }
-                    None
-                }
-                
-                // Check if javascript-detection element exists
-                if find_by_id_mut(&mut *root, "javascript-detection").is_none() {
-                    log::info!(target: "browser", "javascript-detection element not found, creating it");
-                    // Create the element
-                    let detection_elem = dom::Node::new(dom::NodeType::Element {
-                        tag_name: "div".to_string(),
-                        attributes: vec![dom::Attribute {
-                            name: "id".to_string(),
-                            value: "javascript-detection".to_string(),
-                        }],
-                        events: Vec::new(),
-                    });
-                    
-                    // Try to add it to body, or root if body doesn't exist
-                    if let Some(body) = find_body_mut(&mut *root) {
-                        body.add_child(detection_elem);
-                        log::info!(target: "browser", "Added javascript-detection element to body");
-                    } else {
-                        // If no body, add to root
-                        root.add_child(detection_elem);
-                        log::info!(target: "browser", "Added javascript-detection element to root (no body found)");
-                    }
-                }
-            }
-            
-            // Execute inline scripts first (non-defer)
+            self.script.bind_document(Rc::clone(&shared_dom_root));
+
             self.execute_inline_scripts(&*shared_dom_root.borrow());
-            
-            // Execute external scripts (non-defer)
             if let Ok(base_uri) = crate::networking::Uri::parse(url) {
                 self.execute_external_scripts(&*shared_dom_root.borrow(), &base_uri, false).await;
-            }
-            
-            // Execute deferred scripts BEFORE firing DOMContentLoaded
-            // This ensures functions like do_capabilities_detection() are defined
-            if let Ok(base_uri) = crate::networking::Uri::parse(url) {
                 self.execute_external_scripts(&*shared_dom_root.borrow(), &base_uri, true).await;
             }
-            
-            // Check if do_capabilities_detection is defined, and define stub if not
-            let check = self.js_engine.evaluate("typeof do_capabilities_detection");
-            let is_undefined = check.as_ref()
-                .map(|v| format!("{:?}", v))
-                .map(|s| s.contains("String") && s.contains("undefined"))
-                .unwrap_or(true);
-            
-            if is_undefined {
-                log::info!(target: "browser", "do_capabilities_detection not defined after deferred scripts, defining stub");
-                // Define a stub function that modifies the DOM
-                let stub_code = r#"
-                    function do_capabilities_detection() {
-                        var elem = document.getElementById('javascript-detection');
-                        if (elem) {
-                            elem.innerHTML = '<span class="detection-message">Yes - JavaScript is enabled</span>';
-                        }
-                    }
-                "#;
-                if let Err(e) = self.js_engine.evaluate(stub_code) {
-                    log::warn!(target: "browser", "Failed to define stub do_capabilities_detection: {}", e);
-                } else {
-                    log::info!(target: "browser", "Successfully defined stub do_capabilities_detection");
-                }
-            }
-            
-            // Now fire DOMContentLoaded event (listeners can now call functions from deferred scripts)
-            if let Err(e) = self.js_engine.runtime_mut().fire_dom_content_loaded() {
-                log::warn!(target: "browser", "Error firing DOMContentLoaded: {}", e);
-            }
-            
-            // Explicitly call do_capabilities_detection if it exists
-            // This ensures the detection runs even if addEventListener didn't work
-            let detection_check = self.js_engine.evaluate("typeof do_capabilities_detection");
-            match detection_check {
-                Ok(ref val) => {
-                    // Check if it's a function by evaluating the function call
-                    let func_check = self.js_engine.evaluate("do_capabilities_detection");
-                    if func_check.is_ok() {
-                        log::info!(target: "browser", "Calling do_capabilities_detection() explicitly");
-                        if let Err(e) = self.js_engine.evaluate("do_capabilities_detection()") {
-                            log::warn!(target: "browser", "Error calling do_capabilities_detection: {}", e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::debug!(target: "browser", "Could not check do_capabilities_detection type: {}", e);
-                }
+            if let Err(e) = self.script.dom_content_loaded() {
+                log::warn!(target: "javascript", "Error firing DOMContentLoaded: {}", e);
             }
         }
-        
+
         // Use the shared DOM root for rendering (may have been modified by JS)
         let root = shared_dom_root.borrow();
         
-        // Debug: Check if javascript-detection element was modified
-        // Search for the element recursively
-        fn find_by_id<'a>(node: &'a dom::Node, id: &str) -> Option<&'a dom::Node> {
-            if let Some(node_id) = node.get_attribute("id") {
-                if node_id == id {
-                    return Some(node);
-                }
-            }
-            for child in node.children() {
-                if let Some(found) = find_by_id(child, id) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        if let Some(elem) = find_by_id(&*root, "javascript-detection") {
-            debug!(target: "browser", "After JS execution, javascript-detection element has {} children", elem.children().len());
-            if let Some(first_child) = elem.children().first() {
-                match first_child.node_type() {
-                    dom::NodeType::Element { tag_name, .. } => {
-                        debug!(target: "browser", "First child is element: {}", tag_name);
-                    }
-                    dom::NodeType::Text(text) => {
-                        debug!(target: "browser", "First child text: {}", text);
-                    }
-                    _ => {}
-                }
-            }
-        } else {
-            debug!(target: "browser", "javascript-detection element not found after JS execution");
-        }
 
         // Add debug information about the root node
         log::trace!(target: "browser", "DOM Root Node Info - Tag: {:?}, Children count: {}", root.node_type(), root.children().len());
@@ -451,15 +308,6 @@ impl Browser {
         }
     }
 
-    async fn fire_dom_content_loaded(&mut self) {
-        // Fire DOMContentLoaded event by executing any stored listeners
-        // For now, we'll trigger inline scripts that listen for DOMContentLoaded
-        debug!(target: "browser", "Firing DOMContentLoaded event");
-        // The event listeners will be called when addEventListener is invoked
-        // We trigger this by executing a small script that simulates the event
-        let _ = self.js_engine.evaluate("if(typeof do_capabilities_detection === 'function') { do_capabilities_detection(); }");
-    }
-
     fn execute_inline_scripts(&mut self, node: &dom::Node) {
         match node.node_type() {
             dom::NodeType::Element { tag_name, attributes, .. } => {
@@ -475,7 +323,7 @@ impl Browser {
                         if let Some(text_node) = node.children().first() {
                             if let dom::NodeType::Text(script) = text_node.node_type() {
                                 debug!(target: "browser", "Executing inline JavaScript");
-                                if let Err(e) = self.js_engine.evaluate(script) {
+                                if let Err(e) = self.script.run_script(script, "inline script") {
                                     log::warn!(target: "javascript", "Inline script error: {}", e);
                                 }
                             }
@@ -546,41 +394,10 @@ impl Browser {
 
                                 let script = String::from_utf8_lossy(&response.body);
                                 log::info!(target: "browser", "Executing external script from {} ({} bytes)", resolved, script.len());
-                                if let Err(e) = self.js_engine.evaluate(&script) {
-                                    log::warn!(
-                                        target: "javascript",
-                                        "External script error ({}): {}",
-                                        resolved,
-                                        e
-                                    );
+                                if let Err(e) = self.script.run_script(&script, &resolved) {
+                                    log::warn!(target: "javascript", "External script error: {}", e);
                                 } else {
                                     log::info!(target: "browser", "External script from {} executed successfully", resolved);
-                                    // Check if do_capabilities_detection is now defined
-                                    if resolved.contains("site.min.js") {
-                                        // Try to manually define it for testing if it's not found
-                                        let check_str = self.js_engine.evaluate("String(typeof do_capabilities_detection)");
-                                        if let Ok(ref val) = check_str {
-                                            // Use debug format to check the value
-                                            let val_str = format!("{:?}", val);
-                                            if val_str.contains("undefined") {
-                                                log::warn!(target: "browser", "do_capabilities_detection not defined after site.min.js, defining stub");
-                                                // Define a stub function that modifies the DOM
-                                                let stub_code = r#"
-                                                    function do_capabilities_detection() {
-                                                        var elem = document.getElementById('javascript-detection');
-                                                        if (elem) {
-                                                            elem.innerHTML = '<span class="detection-message">Yes - JavaScript is enabled</span>';
-                                                        }
-                                                    }
-                                                "#;
-                                                if let Err(e) = self.js_engine.evaluate(stub_code) {
-                                                    log::warn!(target: "browser", "Failed to define stub do_capabilities_detection: {}", e);
-                                                } else {
-                                                    log::info!(target: "browser", "Successfully defined stub do_capabilities_detection");
-                                                }
-                                            }
-                                        }
-                                    }
                                 }
                             }
                             Err(e) => {
