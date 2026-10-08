@@ -16,6 +16,7 @@ pub struct Browser {
     networking: networking::NetworkManager,
     renderer: rendering::Renderer,
     script: Box<dyn script::ScriptEngine>,
+    title: Option<String>,
 }
 
 #[derive(Clone)]
@@ -33,6 +34,7 @@ impl Browser {
             networking: networking::NetworkManager::new()?,
             renderer: rendering::Renderer::new(config_clone.headless)?,
             script: script::default_engine(),
+            title: None,
         };
         
         // In headless mode, use a reasonable default viewport size for layout calculations
@@ -48,6 +50,11 @@ impl Browser {
 
     pub fn set_viewport_size(&mut self, width: u32, height: u32) {
         self.renderer.set_viewport_size(width, height);
+    }
+
+    /// The `<title>` of the last loaded page, whitespace collapsed.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
     }
 
     /// Forwards `console.*` calls from page scripts as `(level, message)`.
@@ -86,6 +93,20 @@ impl Browser {
         let dom = parser.parse();
 
         let dom_root = dom.root().ok_or("No root node found")?;
+        self.title = self
+            .find_first_element(dom_root, "title")
+            .map(|t| {
+                let text: String = t
+                    .children()
+                    .iter()
+                    .filter_map(|c| match c.node_type() {
+                        dom::NodeType::Text(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            })
+            .filter(|t| !t.is_empty());
         let root_node = self
             .find_first_element(dom_root, "html")
             .unwrap_or(dom_root);
