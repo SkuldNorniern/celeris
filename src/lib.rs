@@ -17,6 +17,7 @@ pub struct Browser {
     renderer: rendering::Renderer,
     script: Box<dyn script::ScriptEngine>,
     title: Option<String>,
+    console: Option<std::sync::mpsc::Sender<(String, String)>>,
 }
 
 #[derive(Clone)]
@@ -35,6 +36,7 @@ impl Browser {
             renderer: rendering::Renderer::new(config_clone.headless)?,
             script: script::default_engine(),
             title: None,
+            console: None,
         };
         
         // In headless mode, use a reasonable default viewport size for layout calculations
@@ -52,6 +54,13 @@ impl Browser {
         self.renderer.set_viewport_size(width, height);
     }
 
+    /// Script errors go to the console as well, as `("error", message)`.
+    fn report_script_error(&self, message: &str) {
+        if let Some(console) = &self.console {
+            let _ = console.send(("error".to_string(), message.to_string()));
+        }
+    }
+
     /// The `<title>` of the last loaded page, whitespace collapsed.
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
@@ -59,6 +68,7 @@ impl Browser {
 
     /// Forwards `console.*` calls from page scripts as `(level, message)`.
     pub fn set_console_log_sender(&mut self, sender: std::sync::mpsc::Sender<(String, String)>) {
+        self.console = Some(sender.clone());
         self.script.set_console_sender(sender);
     }
     
@@ -346,6 +356,7 @@ impl Browser {
                                 debug!(target: "browser", "Executing inline JavaScript");
                                 if let Err(e) = self.script.run_script(script, "inline script") {
                                     log::warn!(target: "javascript", "Inline script error: {}", e);
+                                    self.report_script_error(&e);
                                 }
                             }
                         }
@@ -417,6 +428,7 @@ impl Browser {
                                 log::info!(target: "browser", "Executing external script from {} ({} bytes)", resolved, script.len());
                                 if let Err(e) = self.script.run_script(&script, &resolved) {
                                     log::warn!(target: "javascript", "External script error: {}", e);
+                                    self.report_script_error(&e);
                                 } else {
                                     log::info!(target: "browser", "External script from {} executed successfully", resolved);
                                 }
