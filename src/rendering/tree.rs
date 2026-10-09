@@ -12,6 +12,140 @@ const CHAR_WIDTH_EM: f32 = 0.55;
 const DEFAULT_IMAGE_SIZE: f32 = 200.0;
 const BUTTON_WIDTH: f32 = 120.0;
 const BUTTON_HEIGHT: f32 = 32.0;
+/// Elements laid out in the line, not as blocks of their own.
+const INLINE: &[&str] = &[
+    "a", "abbr", "b", "bdi", "bdo", "br", "cite", "code", "data", "dfn", "em", "i", "kbd",
+    "label", "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup", "time", "u",
+    "var", "wbr",
+];
+const TEXT_COLOR: super::Color = super::Color { r: 0, g: 0, b: 0, a: 255 };
+const LINK_COLOR: super::Color = super::Color { r: 0, g: 0, b: 238, a: 255 };
+
+/// Text, or an inline element, that flows along a line.
+fn is_inline(node: &crate::dom::Node) -> bool {
+    match node.node_type() {
+        crate::dom::NodeType::Text(_) => true,
+        crate::dom::NodeType::Element { tag_name, .. } => {
+            INLINE.contains(&tag_name.to_lowercase().as_str())
+        }
+        _ => false,
+    }
+}
+
+/// A stretch of text with one style, from flattening an inline run.
+enum Piece {
+    Text { text: String, href: Option<String> },
+    Break,
+}
+
+/// Flattens inline content into pieces, links passing their `href` down.
+fn flatten_inline(node: &crate::dom::Node, href: Option<&str>, out: &mut Vec<Piece>) {
+    match node.node_type() {
+        crate::dom::NodeType::Text(text) => {
+            use crate::html::entities;
+            out.push(Piece::Text {
+                text: entities::decode_html_entities(text),
+                href: href.map(str::to_string),
+            });
+        }
+        crate::dom::NodeType::Element { tag_name, .. } => {
+            let tag = tag_name.to_lowercase();
+            if NOT_RENDERED.contains(&tag.as_str()) {
+                return;
+            }
+            if tag == "br" {
+                out.push(Piece::Break);
+                return;
+            }
+            let own = if tag == "a" { node.get_attribute("href") } else { None };
+            let href = own.or(href);
+            for child in node.children() {
+                flatten_inline(child, href, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A piece of a line, ready to paint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fragment {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub href: Option<String>,
+}
+
+/// Lays inline pieces out in lines from (`x`, `y`) up to `right`. Returns
+/// the fragments and the height used.
+fn layout_inline(
+    pieces: &[Piece],
+    x: f32,
+    y: f32,
+    right: f32,
+    char_width: f32,
+    line_height: f32,
+) -> (Vec<Fragment>, f32) {
+    let mut fragments: Vec<Fragment> = Vec::new();
+    let mut cursor = x;
+    let mut line_y = y;
+    let mut used = false;
+    // Whether a space is owed before the next word on this line.
+    let mut space = false;
+    for piece in pieces {
+        let (text, href) = match piece {
+            Piece::Break => {
+                line_y += line_height;
+                cursor = x;
+                space = false;
+                used = true;
+                continue;
+            }
+            Piece::Text { text, href } => (text, href),
+        };
+        if text.starts_with(char::is_whitespace) {
+            space = true;
+        }
+        // Fragments of this piece on the current line, by index of start.
+        let mut current: Option<usize> = None;
+        for word in text.split_whitespace() {
+            let word_width = word.chars().count() as f32 * char_width;
+            let mut gap = if space && cursor > x { char_width } else { 0.0 };
+            if cursor > x && cursor + gap + word_width > right {
+                line_y += line_height;
+                cursor = x;
+                gap = 0.0;
+                current = None;
+            }
+            used = true;
+            match current.and_then(|i| fragments.get_mut(i)) {
+                Some(fragment) => {
+                    if gap > 0.0 {
+                        fragment.text.push(' ');
+                    }
+                    fragment.text.push_str(word);
+                    fragment.width += gap + word_width;
+                }
+                None => {
+                    fragments.push(Fragment {
+                        text: word.to_string(),
+                        x: cursor + gap,
+                        y: line_y,
+                        width: word_width,
+                        href: href.clone(),
+                    });
+                    current = Some(fragments.len() - 1);
+                }
+            }
+            cursor += gap + word_width;
+            space = true;
+        }
+        space = text.ends_with(char::is_whitespace) || (space && text.trim().is_empty());
+    }
+    let height = if used { line_y - y + line_height } else { 0.0 };
+    (fragments, height)
+}
 
 fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -67,6 +201,8 @@ pub struct RenderNode {
     /// Wrapped lines of a text node.
     lines: Vec<String>,
     line_height: f32,
+    /// Lines of the inline content directly inside this block.
+    fragments: Vec<Fragment>,
 }
 
 #[derive(Clone, Copy)]
@@ -161,7 +297,32 @@ impl RenderTree {
         let mut current_y = top + computed.padding.top;
         let mut max_width: f32 = 0.0;
 
-        for child in styled_node.node.children() {
+        let children = styled_node.node.children();
+        let right = right_edge - computed.margin.right - computed.padding.right;
+        let char_width = computed.font_size * CHAR_WIDTH_EM;
+        let mut i = 0;
+        while i < children.len() {
+            // A run of text and inline elements flows as lines.
+            if is_inline(&children[i]) {
+                let start = i;
+                while i < children.len() && is_inline(&children[i]) {
+                    i += 1;
+                }
+                let mut pieces = Vec::new();
+                for child in &children[start..i] {
+                    flatten_inline(child, None, &mut pieces);
+                }
+                let (fragments, height) =
+                    layout_inline(&pieces, content_x, current_y, right, char_width, line_height);
+                for f in &fragments {
+                    max_width = max_width.max(f.x + f.width - content_x);
+                }
+                render_node.fragments.extend(fragments);
+                current_y += height;
+                continue;
+            }
+            let child = &children[i];
+            i += 1;
             let styled_child = crate::css::style::StyledNode::new(child.clone());
             let mut child_render_node = RenderNode::new(styled_child.clone());
             let outer = Self::build_render_node_recursive(&mut child_render_node, &styled_child, content_x, current_y, layout_engine);
@@ -200,6 +361,7 @@ impl RenderNode {
             },
             lines: Vec::new(),
             line_height: 0.0,
+            fragments: Vec::new(),
         }
     }
     
@@ -309,6 +471,25 @@ impl RenderNode {
                     }
                 }
                 
+                for f in &self.fragments {
+                    let color = if f.href.is_some() { LINK_COLOR } else { TEXT_COLOR };
+                    display_list.add_item(super::DisplayItem::Text {
+                        content: f.text.clone(),
+                        x: f.x,
+                        y: f.y,
+                        color,
+                    });
+                    if let Some(href) = &f.href {
+                        display_list.add_item(super::DisplayItem::Link {
+                            href: href.clone(),
+                            x: f.x,
+                            y: f.y,
+                            width: f.width,
+                            height: self.line_height,
+                        });
+                    }
+                }
+
                 // Process children
                 for child in &self.children {
                     child.build_display_list(display_list);
@@ -368,6 +549,76 @@ mod tests {
         let out = texts(&format!("<html><body><p>{}</p></body></html>", words), 400);
         assert!(out.len() > 1, "{:?}", out);
         assert!(out.windows(2).all(|w| w[0].1 < w[1].1));
+    }
+
+    fn items(html: &str, viewport_width: u32) -> Vec<DisplayItem> {
+        let mut parser = crate::html::parser::Parser::new(html.to_string());
+        let dom = parser.parse();
+        let root = dom.root().expect("parsed document has a root");
+        let styled = StyledNode::new(root.clone());
+        let mut engine = crate::rendering::layout::LayoutEngine::new(viewport_width, 600);
+        RenderTree::build_from_styled_node(&styled, 0.0, 0.0, &mut engine)
+            .build_display_list()
+            .items()
+            .to_vec()
+    }
+
+    #[test]
+    fn links_stay_in_their_sentence() {
+        let out = texts(
+            "<html><body><p>Read <a href='/docs'>the docs</a> first.</p></body></html>",
+            800,
+        );
+        let ys: Vec<f32> = out.iter().map(|(_, y)| *y).collect();
+        assert_eq!(out.len(), 3, "{:?}", out);
+        assert!(ys.iter().all(|y| *y == ys[0]), "one line: {:?}", out);
+        assert_eq!(out[1].0, "the docs");
+    }
+
+    #[test]
+    fn links_get_a_region_with_their_href() {
+        let all = items(
+            "<html><body><p>See <a href='/x?y=1'>this <b>page</b></a>.</p></body></html>",
+            800,
+        );
+        let links: Vec<&str> = all
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Link { href, .. } => Some(href.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(links, ["/x?y=1", "/x?y=1"], "both pieces of the link");
+    }
+
+    #[test]
+    fn spaces_between_pieces_are_kept_once() {
+        let out = texts("<html><body><p>a <b>b</b> c<i>d</i></p></body></html>", 800);
+        let words: Vec<&str> = out.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(words, ["a", "b", "c", "d"]);
+        let xs: Vec<f32> = all_x(&out_items("<html><body><p>a <b>b</b> c<i>d</i></p></body></html>"));
+        assert!(xs[1] > xs[0] && xs[2] > xs[1] && xs[3] > xs[2]);
+    }
+
+    fn out_items(html: &str) -> Vec<DisplayItem> {
+        items(html, 800)
+    }
+
+    fn all_x(items: &[DisplayItem]) -> Vec<f32> {
+        items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Text { x, .. } => Some(*x),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn br_starts_a_new_line() {
+        let out = texts("<html><body><p>one<br>two</p></body></html>", 800);
+        assert_eq!(out.len(), 2);
+        assert!(out[1].1 > out[0].1);
     }
 
     #[test]

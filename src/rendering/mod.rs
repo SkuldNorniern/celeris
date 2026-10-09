@@ -53,6 +53,15 @@ pub enum DisplayItem {
         width: f32,
         height: f32,
     },
+    /// Where a link's text is; clicking there follows `href`, which is as
+    /// written in the page (relative URLs are the embedder's to resolve).
+    Link {
+        href: String,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    },
 }
 
 #[derive(Debug, Clone)]
