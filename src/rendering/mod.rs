@@ -7,6 +7,29 @@ pub mod tree;
 
 pub use tree::{RenderTree, RenderNode, Bounds};
 
+use std::sync::Arc;
+
+/// How wide text is when drawn. The embedder that paints the page knows its
+/// fonts; giving layout the same measurements keeps placement and painting
+/// in step. Called from the thread that lays the page out.
+pub trait TextMeasure: Send + Sync {
+    /// Width of `text` in pixels at `font_size`.
+    fn width(&self, text: &str, font_size: f32) -> f32;
+}
+
+/// A guess from character count, for when nothing better is given.
+pub struct EstimatedMeasure;
+
+impl TextMeasure for EstimatedMeasure {
+    fn width(&self, text: &str, font_size: f32) -> f32 {
+        text.chars().count() as f32 * font_size * 0.55
+    }
+}
+
+pub fn estimated_measure() -> Arc<dyn TextMeasure> {
+    Arc::new(EstimatedMeasure)
+}
+
 pub struct Renderer {
     headless: bool,
     layout_engine: layout::LayoutEngine,
@@ -89,6 +112,10 @@ impl Renderer {
     
     pub fn set_viewport_size(&mut self, width: u32, height: u32) {
         self.layout_engine.set_viewport_size(width, height);
+    }
+
+    pub fn set_text_measure(&mut self, measure: Arc<dyn TextMeasure>) {
+        self.layout_engine.set_text_measure(measure);
     }
 
     pub fn layout(&mut self, styled_node: &StyledNode) -> DisplayList {

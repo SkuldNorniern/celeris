@@ -54,6 +54,12 @@ impl Browser {
         self.renderer.set_viewport_size(width, height);
     }
 
+    /// Measures text the way the embedder will draw it; without this,
+    /// layout guesses widths from character counts.
+    pub fn set_text_measure(&mut self, measure: std::sync::Arc<dyn rendering::TextMeasure>) {
+        self.renderer.set_text_measure(measure);
+    }
+
     /// Script errors go to the console as well, as `("error", message)`.
     fn report_script_error(&self, message: &str) {
         if let Some(console) = &self.console {

@@ -7,8 +7,6 @@ const NOT_RENDERED: &[&str] = &[
 ];
 /// Page margin on every side, like the default `body` margin.
 const PAGE_INSET: f32 = 8.0;
-/// Estimated advance of one character, in ems, until real font metrics exist.
-const CHAR_WIDTH_EM: f32 = 0.55;
 const DEFAULT_IMAGE_SIZE: f32 = 200.0;
 const BUTTON_WIDTH: f32 = 120.0;
 const BUTTON_HEIGHT: f32 = 32.0;
@@ -84,9 +82,14 @@ fn layout_inline(
     x: f32,
     y: f32,
     right: f32,
-    char_width: f32,
+    width: &dyn Fn(&str) -> f32,
     line_height: f32,
 ) -> (Vec<Fragment>, f32) {
+    // A space as wide as the font makes it; some measures drop a lone one.
+    let space_width = {
+        let measured = width("a a") - width("aa");
+        if measured > 0.0 { measured } else { width("n") * 0.5 }
+    };
     let mut fragments: Vec<Fragment> = Vec::new();
     let mut cursor = x;
     let mut line_y = y;
@@ -110,8 +113,8 @@ fn layout_inline(
         // Fragments of this piece on the current line, by index of start.
         let mut current: Option<usize> = None;
         for word in text.split_whitespace() {
-            let word_width = word.chars().count() as f32 * char_width;
-            let mut gap = if space && cursor > x { char_width } else { 0.0 };
+            let word_width = width(word);
+            let mut gap = if space && cursor > x { space_width } else { 0.0 };
             if cursor > x && cursor + gap + word_width > right {
                 line_y += line_height;
                 cursor = x;
@@ -152,35 +155,37 @@ fn collapse_whitespace(text: &str) -> String {
 }
 
 /// Greedy word wrap at `max_width`, breaking words that do not fit a line.
-fn wrap_text(text: &str, max_width: f32, char_width: f32) -> Vec<String> {
-    let max_chars = ((max_width / char_width).floor() as usize).max(1);
+fn wrap_text(text: &str, max_width: f32, width: &dyn Fn(&str) -> f32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
-    let mut line_len = 0;
     for word in text.split(' ') {
-        let mut word: Vec<char> = word.chars().collect();
-        while word.len() > max_chars {
-            if line_len > 0 {
+        let mut word = word.to_string();
+        // A word wider than a whole line is cut where it stops fitting.
+        while width(&word) > max_width && word.chars().count() > 1 {
+            if !line.is_empty() {
                 lines.push(std::mem::take(&mut line));
-                line_len = 0;
             }
-            let rest = word.split_off(max_chars);
-            lines.push(word.into_iter().collect());
-            word = rest;
+            let mut cut = 1;
+            let chars: Vec<char> = word.chars().collect();
+            while cut < chars.len() && width(&chars[..=cut].iter().collect::<String>()) <= max_width {
+                cut += 1;
+            }
+            lines.push(chars[..cut].iter().collect());
+            word = chars[cut..].iter().collect();
         }
-        let needed = if line_len == 0 { word.len() } else { line_len + 1 + word.len() };
-        if needed > max_chars && line_len > 0 {
+        let candidate = if line.is_empty() {
+            word.clone()
+        } else {
+            format!("{line} {word}")
+        };
+        if !line.is_empty() && width(&candidate) > max_width {
             lines.push(std::mem::take(&mut line));
-            line_len = 0;
+            line = word;
+        } else {
+            line = candidate;
         }
-        if line_len > 0 {
-            line.push(' ');
-            line_len += 1;
-        }
-        line.extend(word.iter());
-        line_len += word.len();
     }
-    if line_len > 0 {
+    if !line.is_empty() {
         lines.push(line);
     }
     lines
@@ -255,12 +260,10 @@ impl RenderTree {
                 }
                 use crate::html::entities;
                 let decoded = entities::decode_html_entities(&collapsed);
-                let char_width = computed.font_size * CHAR_WIDTH_EM;
-                let lines = wrap_text(&decoded, (right_edge - x).max(char_width), char_width);
-                let width = lines
-                    .iter()
-                    .map(|l| l.chars().count() as f32 * char_width)
-                    .fold(0.0f32, f32::max);
+                let size = computed.font_size;
+                let measure = |t: &str| layout_engine.text_width(t, size);
+                let lines = wrap_text(&decoded, (right_edge - x).max(size), &measure);
+                let width = lines.iter().map(|l| measure(l)).fold(0.0f32, f32::max);
                 let height = lines.len() as f32 * line_height;
                 render_node.lines = lines;
                 render_node.set_bounds(Bounds { x, y, width, height });
@@ -299,7 +302,6 @@ impl RenderTree {
 
         let children = styled_node.node.children();
         let right = right_edge - computed.margin.right - computed.padding.right;
-        let char_width = computed.font_size * CHAR_WIDTH_EM;
         let mut i = 0;
         while i < children.len() {
             // A run of text and inline elements flows as lines.
@@ -312,8 +314,10 @@ impl RenderTree {
                 for child in &children[start..i] {
                     flatten_inline(child, None, &mut pieces);
                 }
+                let size = computed.font_size;
+                let measure = |t: &str| layout_engine.text_width(t, size);
                 let (fragments, height) =
-                    layout_inline(&pieces, content_x, current_y, right, char_width, line_height);
+                    layout_inline(&pieces, content_x, current_y, right, &measure, line_height);
                 for f in &fragments {
                     max_width = max_width.max(f.x + f.width - content_x);
                 }
@@ -615,6 +619,15 @@ mod tests {
     }
 
     #[test]
+    fn wrapping_follows_the_given_measure() {
+        let narrow = |t: &str| t.chars().count() as f32 * 2.0;
+        let wide = |t: &str| t.chars().count() as f32 * 20.0;
+        let text = "one two three four five six";
+        assert_eq!(wrap_text(text, 100.0, &narrow).len(), 1);
+        assert!(wrap_text(text, 100.0, &wide).len() > 3);
+    }
+
+    #[test]
     fn br_starts_a_new_line() {
         let out = texts("<html><body><p>one<br>two</p></body></html>", 800);
         assert_eq!(out.len(), 2);
@@ -623,7 +636,8 @@ mod tests {
 
     #[test]
     fn wrap_splits_words_longer_than_a_line() {
-        let lines = wrap_text("abcdefghij", 40.0, 10.0);
+        let ten = |t: &str| t.chars().count() as f32 * 10.0;
+        let lines = wrap_text("abcdefghij", 40.0, &ten);
         assert_eq!(lines, ["abcd", "efgh", "ij"]);
     }
 }

@@ -9,6 +9,7 @@ pub struct LayoutEngine {
     viewport_height: u32,
     computed_styles: HashMap<String, ComputedStyle>,
     font_manager: FontManager,
+    measure: std::sync::Arc<dyn super::TextMeasure>,
 }
 
 #[derive(Clone, Debug)]
@@ -183,7 +184,17 @@ impl LayoutEngine {
             viewport_height,
             computed_styles: HashMap::new(),
             font_manager: FontManager::new(),
+            measure: super::estimated_measure(),
         }
+    }
+
+    pub fn set_text_measure(&mut self, measure: std::sync::Arc<dyn super::TextMeasure>) {
+        self.measure = measure;
+    }
+
+    /// Width of `text` at `font_size`, by the embedder's measure.
+    pub fn text_width(&self, text: &str, font_size: f32) -> f32 {
+        self.measure.width(text, font_size)
     }
     
     pub fn set_viewport_size(&mut self, width: u32, height: u32) {
