@@ -1,8 +1,9 @@
 //! Script execution boundary. The page pipeline talks to [`ScriptEngine`];
 //! which JavaScript engine runs behind it is a build choice.
 //!
-//! - `liora` (default): Liora. No DOM bindings yet, so scripts that touch
-//!   `document` fail and are logged.
+//! - `liora` (default): Liora. Each page gets one realm its scripts share,
+//!   with `window` and `self` naming the global object. No DOM bindings
+//!   yet, so scripts that touch `document` fail and are logged.
 //! - `legacy-js`: the old built-in evaluator, kept until Liora has DOM host objects.
 //! - neither: scripts are skipped.
 
@@ -16,6 +17,9 @@ use crate::dom;
 pub type ConsoleSender = Sender<(String, String)>;
 
 pub trait ScriptEngine {
+    /// Forgets the previous page's scripts; called before a page's first one.
+    fn begin_page(&mut self) {}
+
     /// Runs one classic script. `origin` names it in errors (URL or "inline").
     fn run_script(&mut self, source: &str, origin: &str) -> Result<(), String>;
 
@@ -66,12 +70,32 @@ fn plain(text: &str) -> String {
 #[cfg(feature = "liora")]
 mod liora_engine {
     use super::{ConsoleSender, ScriptEngine, plain};
-    use liora::driver::Driver;
     use liora::host::HostHooks;
 
-    #[derive(Default)]
+    use liora::realm::Realm;
+
     pub struct LioraEngine {
         console: Option<ConsoleSender>,
+        realm: Realm,
+    }
+
+    impl Default for LioraEngine {
+        fn default() -> Self {
+            Self {
+                console: None,
+                realm: page_realm(),
+            }
+        }
+    }
+
+    /// A realm whose global object is also `window`, `self` and friends.
+    fn page_realm() -> Realm {
+        let mut realm = Realm::new();
+        let global = realm.global();
+        for name in ["window", "self", "frames", "parent", "top"] {
+            realm.set_global(name, global.clone());
+        }
+        realm
     }
 
     struct ConsoleHost {
@@ -89,12 +113,17 @@ mod liora_engine {
     }
 
     impl ScriptEngine for LioraEngine {
+        fn begin_page(&mut self) {
+            self.realm = page_realm();
+        }
+
         fn run_script(&mut self, source: &str, origin: &str) -> Result<(), String> {
             let host = ConsoleHost {
                 console: self.console.clone(),
             };
-            // Untrusted page code: interpreter only until the JIT is hardened.
-            Driver::run_script_with_host(&host, source, false)
+            // A realm runs page code on the interpreter only.
+            self.realm
+                .run_script(&host, source)
                 .map_err(|e| format!("{}: {}", origin, plain(&e.to_string())))
         }
 
@@ -182,5 +211,26 @@ mod tests {
             .run_script("console.log('sum', 1 + 2);", "inline")
             .expect("script runs");
         assert_eq!(rx.try_recv().ok(), Some(("log".to_string(), "sum 3".to_string())));
+    }
+
+    #[cfg(feature = "liora")]
+    #[test]
+    fn a_page_shares_one_window_between_scripts() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut engine = default_engine();
+        engine.set_console_sender(tx);
+        engine.begin_page();
+        engine
+            .run_script("var lib = { n: 2 }; window.twice = function (x) { return x * lib.n; };", "a.js")
+            .expect("first script runs");
+        engine
+            .run_script("console.log(twice(21), self === window, typeof lib);", "inline")
+            .expect("second script runs");
+        assert_eq!(rx.try_recv().ok(), Some(("log".to_string(), "42 true object".to_string())));
+        engine.begin_page();
+        engine
+            .run_script("console.log(typeof lib);", "next page")
+            .expect("runs");
+        assert_eq!(rx.try_recv().ok(), Some(("log".to_string(), "undefined".to_string())));
     }
 }

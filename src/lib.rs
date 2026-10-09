@@ -133,13 +133,12 @@ impl Browser {
         let shared_dom_root = Rc::new(RefCell::new(root_node.clone()));
 
         if self.config.enable_javascript {
+            self.script.begin_page();
             self.script.bind_document(Rc::clone(&shared_dom_root));
 
-            self.execute_inline_scripts(&*shared_dom_root.borrow());
-            if let Ok(base_uri) = crate::networking::Uri::parse(url) {
-                self.execute_external_scripts(&*shared_dom_root.borrow(), &base_uri, false).await;
-                self.execute_external_scripts(&*shared_dom_root.borrow(), &base_uri, true).await;
-            }
+            let scripts = page_scripts(&shared_dom_root.borrow());
+            let base_uri = crate::networking::Uri::parse(url).ok();
+            self.run_page_scripts(scripts, base_uri.as_ref()).await;
             if let Err(e) = self.script.dom_content_loaded() {
                 log::warn!(target: "javascript", "Error firing DOMContentLoaded: {}", e);
             }
@@ -345,119 +344,127 @@ impl Browser {
         }
     }
 
-    fn execute_inline_scripts(&mut self, node: &dom::Node) {
-        match node.node_type() {
-            dom::NodeType::Element { tag_name, attributes, .. } => {
-                if tag_name == "script" {
-                    if !is_javascript_script_tag(attributes) {
-                        // e.g. application/ld+json, module, etc.
-                        return;
-                    }
-
-                    // Check if it's an inline script (no src attribute)
-                    if !attributes.iter().any(|attr| attr.name == "src") {
-                        // Get the script content from children
-                        if let Some(text_node) = node.children().first() {
-                            if let dom::NodeType::Text(script) = text_node.node_type() {
-                                debug!(target: "browser", "Executing inline JavaScript");
-                                if let Err(e) = self.script.run_script(script, "inline script") {
-                                    log::warn!(target: "javascript", "Inline script error: {}", e);
-                                    self.report_script_error(&e);
-                                }
-                            }
-                        }
+    /// Runs the page's scripts: in document order, then the deferred ones.
+    async fn run_page_scripts(
+        &mut self,
+        scripts: Vec<PageScript>,
+        base_uri: Option<&crate::networking::Uri>,
+    ) {
+        let (now, later): (Vec<_>, Vec<_>) = scripts.into_iter().partition(|s| !s.deferred());
+        for script in now.into_iter().chain(later) {
+            match script {
+                PageScript::Inline(source) => {
+                    debug!(target: "browser", "Executing inline JavaScript");
+                    if let Err(e) = self.script.run_script(&source, "inline script") {
+                        log::warn!(target: "javascript", "Inline script error: {}", e);
+                        self.report_script_error(&e);
                     }
                 }
-
-                // Recursively process children
-                for child in node.children() {
-                    self.execute_inline_scripts(child);
+                PageScript::External { src, .. } => {
+                    let Some(base_uri) = base_uri else {
+                        continue;
+                    };
+                    self.run_external_script(&src, base_uri).await;
                 }
             }
-            _ => {}
         }
     }
 
-    async fn execute_external_scripts(&mut self, node: &dom::Node, base_uri: &crate::networking::Uri, defer_only: bool) {
-        const MAX_EXTERNAL_SCRIPT_BYTES: usize = 256 * 1024; // Keep initial JS support lightweight.
-
-        match node.node_type() {
-            dom::NodeType::Element { tag_name, attributes, .. } => {
-                if tag_name == "script" {
-                    if !is_javascript_script_tag(attributes) {
-                        return;
-                    }
-
-                    // Check for defer attribute
-                    let has_defer = attributes.iter().any(|attr| attr.name == "defer");
-                    
-                    // Skip if we're only processing defer scripts and this doesn't have defer
-                    // Or if we're processing non-defer scripts and this has defer
-                    if defer_only != has_defer {
-                        // Recursively process children
-                        for child in node.children() {
-                            Box::pin(self.execute_external_scripts(child, base_uri, defer_only)).await;
-                        }
-                        return;
-                    }
-
-                    if let Some(src) = attributes.iter().find(|attr| attr.name == "src") {
-                        let resolved = match base_uri.resolve_reference(&src.value) {
-                            Ok(u) => u,
-                            Err(e) => {
-                                log::warn!(
-                                    target: "browser",
-                                    "Failed to resolve script src '{}' against '{}': {}",
-                                    src.value,
-                                    base_uri,
-                                    e
-                                );
-                                return;
-                            }
-                        };
-
-                        debug!(target: "browser", "Loading external JavaScript from {}", resolved);
-                        
-                        match self.networking.fetch(&resolved).await {
-                            Ok(response) => {
-                                if response.body.len() > MAX_EXTERNAL_SCRIPT_BYTES {
-                                    log::warn!(
-                                        target: "javascript",
-                                        "Skipping large external script ({} bytes): {}",
-                                        response.body.len(),
-                                        resolved
-                                    );
-                                    return;
-                                }
-
-                                let script = String::from_utf8_lossy(&response.body);
-                                log::info!(target: "browser", "Executing external script from {} ({} bytes)", resolved, script.len());
-                                if let Err(e) = self.script.run_script(&script, &resolved) {
-                                    log::warn!(target: "javascript", "External script error: {}", e);
-                                    self.report_script_error(&e);
-                                } else {
-                                    log::info!(target: "browser", "External script from {} executed successfully", resolved);
-                                }
-                            }
-                            Err(e) => {
-                                log::warn!(
-                                    target: "browser",
-                                    "Failed to load external script {}: {}",
-                                    resolved,
-                                    e
-                                );
-                            }
-                        }
-                    }
-                }
-
-                // Use Box::pin for recursive async calls
-                for child in node.children() {
-                    Box::pin(self.execute_external_scripts(child, base_uri, defer_only)).await;
-                }
+    async fn run_external_script(&mut self, src: &str, base_uri: &crate::networking::Uri) {
+        let resolved = match base_uri.resolve_reference(src) {
+            Ok(u) => u,
+            Err(e) => {
+                log::warn!(
+                    target: "browser",
+                    "Failed to resolve script src '{}' against '{}': {}",
+                    src,
+                    base_uri,
+                    e
+                );
+                return;
             }
-            _ => {}
+        };
+        debug!(target: "browser", "Loading external JavaScript from {}", resolved);
+        let response = match self.networking.fetch(&resolved).await {
+            Ok(response) => response,
+            Err(e) => {
+                log::warn!(target: "browser", "Failed to load external script {}: {}", resolved, e);
+                return;
+            }
+        };
+        if response.body.len() > MAX_EXTERNAL_SCRIPT_BYTES {
+            log::warn!(
+                target: "javascript",
+                "Skipping large external script ({} bytes): {}",
+                response.body.len(),
+                resolved
+            );
+            return;
         }
+        let script = String::from_utf8_lossy(&response.body);
+        log::info!(target: "browser", "Executing external script from {} ({} bytes)", resolved, script.len());
+        if let Err(e) = self.script.run_script(&script, &resolved) {
+            log::warn!(target: "javascript", "External script error: {}", e);
+            self.report_script_error(&e);
+        }
+    }
+}
+
+/// Largest external script run; bigger ones are skipped.
+const MAX_EXTERNAL_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
+
+/// A classic script found in the page.
+#[derive(Debug, PartialEq)]
+enum PageScript {
+    Inline(String),
+    /// `defer` and `async` scripts run after the parser-blocking ones.
+    External { src: String, deferred: bool },
+}
+
+impl PageScript {
+    fn deferred(&self) -> bool {
+        matches!(self, Self::External { deferred: true, .. })
+    }
+}
+
+/// The page's classic scripts in document order.
+fn page_scripts(node: &dom::Node) -> Vec<PageScript> {
+    let mut scripts = Vec::new();
+    collect_scripts(node, &mut scripts);
+    scripts
+}
+
+fn collect_scripts(node: &dom::Node, out: &mut Vec<PageScript>) {
+    let dom::NodeType::Element { tag_name, attributes, .. } = node.node_type() else {
+        return;
+    };
+    if tag_name == "script" {
+        if !is_javascript_script_tag(attributes) {
+            return;
+        }
+        let has = |name: &str| attributes.iter().any(|a| a.name.eq_ignore_ascii_case(name));
+        if let Some(src) = attributes.iter().find(|a| a.name.eq_ignore_ascii_case("src")) {
+            out.push(PageScript::External {
+                src: src.value.clone(),
+                deferred: has("defer") || has("async"),
+            });
+        } else {
+            let source: String = node
+                .children()
+                .iter()
+                .filter_map(|child| match child.node_type() {
+                    dom::NodeType::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if !source.trim().is_empty() {
+                out.push(PageScript::Inline(source));
+            }
+        }
+        return;
+    }
+    for child in node.children() {
+        collect_scripts(child, out);
     }
 }
 
@@ -599,4 +606,29 @@ impl Browser {
 enum CssSource {
     Inline(String),
     External(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scripts_are_listed_in_document_order() {
+        let html = r#"<html><head><script src="lib.js"></script><script>use(lib)</script>
+<script type="application/ld+json">{}</script><script defer src="late.js"></script></head>
+<body><script async src="a.js"></script><script>if (a < b) go()</script></body></html>"#;
+        let dom = crate::html::parser::Parser::new(html.to_string()).parse();
+        let scripts = page_scripts(dom.root().expect("root"));
+        let external = |src: &str, deferred| PageScript::External { src: src.to_string(), deferred };
+        assert_eq!(
+            scripts,
+            [
+                external("lib.js", false),
+                PageScript::Inline("use(lib)".to_string()),
+                external("late.js", true),
+                external("a.js", true),
+                PageScript::Inline("if (a < b) go()".to_string()),
+            ]
+        );
+    }
 }
