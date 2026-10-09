@@ -4,8 +4,27 @@ use log::info;
 use std::error::Error;
 use std::io::{self, Write};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+/// Page scripts parse and run recursively; minified code nests deeply,
+/// past what the main thread's stack allows.
+const STACK: usize = 64 * 1024 * 1024;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(run())
+                .map_err(|e| e.to_string())
+        })?
+        .join()
+        .map_err(|_| "browser thread panicked")??;
+    Ok(())
+}
+
+async fn run() -> Result<(), Box<dyn Error>> {
     // Install rustls crypto provider before any TLS operations
     rustls::crypto::ring::default_provider()
         .install_default()
