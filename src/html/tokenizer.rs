@@ -209,6 +209,9 @@ impl Tokenizer {
             value
         };
 
+        // Character references mean the same in attributes as in text:
+        // `href="?a=1&amp;b=2"` is the URL `?a=1&b=2`.
+        let value = super::entities::decode_html_entities(&value);
         Some(Attribute { name, value })
     }
 
@@ -397,6 +400,12 @@ mod tests {
             }
         }
         panic!("no start tag in {html}");
+    }
+
+    #[test]
+    fn attribute_values_decode_character_references() {
+        let (attrs, _) = first_start_tag("<a href=\"/s?a=1&amp;b=2&#38;c=3\">");
+        assert_eq!(attrs, [("href".to_string(), "/s?a=1&b=2&c=3".to_string())]);
     }
 
     #[test]
