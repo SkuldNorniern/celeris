@@ -38,7 +38,11 @@ fn layout(size: (f32, f32), dev_open: bool) -> Layout {
     let (w, h) = size;
     let top = (TOOLBAR - BUTTON) / 2.0;
     let button = |x: f32| Area::new(x, top, BUTTON, BUTTON);
-    let dev_h = if dev_open { DEV_PANEL.min(h / 2.0) } else { 0.0 };
+    let dev_h = if dev_open {
+        DEV_PANEL.min(h / 2.0)
+    } else {
+        0.0
+    };
     Layout {
         back: button(8.0),
         forward: button(44.0),
@@ -75,7 +79,8 @@ pub fn content_height(list: &DisplayList) -> f32 {
             DisplayItem::Text { y, .. } => *y + LINE,
             DisplayItem::Rectangle { y, height, .. }
             | DisplayItem::Image { y, height, .. }
-            | DisplayItem::Button { y, height, .. } => *y + *height,
+            | DisplayItem::Button { y, height, .. }
+            | DisplayItem::Link { y, height, .. } => *y + *height,
         };
         max.max(bottom)
     })
@@ -89,13 +94,45 @@ pub fn draw(ctx: &mut dyn DrawingContext, s: &mut Shared) -> AureaResult<()> {
 
     draw::fill(ctx, Area::new(0.0, 0.0, size.0, TOOLBAR), color::CHROME)?;
     let hovered = hit_test(size, s.dev_open, s.mouse);
-    button(ctx, l.back, "←", s.can_go_back(), hovered == Some(Hit::Back), &ui)?;
-    button(ctx, l.forward, "→", s.can_go_forward(), hovered == Some(Hit::Forward), &ui)?;
+    button(
+        ctx,
+        l.back,
+        "←",
+        s.can_go_back(),
+        hovered == Some(Hit::Back),
+        &ui,
+    )?;
+    button(
+        ctx,
+        l.forward,
+        "→",
+        s.can_go_forward(),
+        hovered == Some(Hit::Forward),
+        &ui,
+    )?;
     let reload = if s.is_loading() { "×" } else { "↻" };
-    button(ctx, l.reload, reload, true, hovered == Some(Hit::Reload), &ui)?;
+    button(
+        ctx,
+        l.reload,
+        reload,
+        true,
+        hovered == Some(Hit::Reload),
+        &ui,
+    )?;
     address(ctx, l.address, s, &ui)?;
-    button(ctx, l.dev_tools, "⋮", true, hovered == Some(Hit::DevTools) || s.dev_open, &ui)?;
-    draw::fill(ctx, Area::new(0.0, TOOLBAR - 1.0, size.0, 1.0), color::BORDER)?;
+    button(
+        ctx,
+        l.dev_tools,
+        "⋮",
+        true,
+        hovered == Some(Hit::DevTools) || s.dev_open,
+        &ui,
+    )?;
+    draw::fill(
+        ctx,
+        Area::new(0.0, TOOLBAR - 1.0, size.0, 1.0),
+        color::BORDER,
+    )?;
 
     page(ctx, l.page, s, &ui)?;
     if let Some(dev) = l.dev {
@@ -199,7 +236,11 @@ fn paint_item(
             if *width <= 0.0 || *height <= 0.0 || !visible(*y, *height) || alpha == 0 {
                 return Ok(());
             }
-            draw::fill(ctx, Area::new(*x, *y, *width, *height), Color::rgba(r, g, b, alpha))
+            draw::fill(
+                ctx,
+                Area::new(*x, *y, *width, *height),
+                Color::rgba(r, g, b, alpha),
+            )
         }
         DisplayItem::Text {
             content,
@@ -228,6 +269,19 @@ fn paint_item(
             draw::fill(ctx, area, color::PLACEHOLDER)?;
             draw::outline(ctx, area, 1.0, color::BORDER)?;
             draw::text(ctx, alt, area.x + 4.0, area.y + 4.0, small, color::DIM)
+        }
+        DisplayItem::Link {
+            x,
+            y,
+            width,
+            height,
+            ..
+        } => {
+            if !visible(*y, *height) {
+                return Ok(());
+            }
+            let underline = Area::new(*x, *y + height - 4.0, *width, 1.0);
+            draw::fill(ctx, underline, Color::rgb(0, 0, 238))
         }
         DisplayItem::Button {
             text,
@@ -281,8 +335,23 @@ fn dev_panel(ctx: &mut dyn DrawingContext, a: Area, s: &Shared, ui: &Font) -> Au
     let console = Area::new(a.x, a.y, half, a.h);
     let log = Area::new(a.x + half, a.y, a.w - half, a.h);
     draw::fill(ctx, Area::new(log.x, a.y, 1.0, a.h), color::BORDER)?;
-    let mono = Font::new(if cfg!(windows) { "Consolas" } else { "monospace" }, 12.0);
-    entries(ctx, console, s.lang.text(Text::Console), &s.console, s, ui, &mono)?;
+    let mono = Font::new(
+        if cfg!(windows) {
+            "Consolas"
+        } else {
+            "monospace"
+        },
+        12.0,
+    );
+    entries(
+        ctx,
+        console,
+        s.lang.text(Text::Console),
+        &s.console,
+        s,
+        ui,
+        &mono,
+    )?;
     entries(ctx, log, s.lang.text(Text::Log), &s.logs, s, ui, &mono)
 }
 
@@ -299,7 +368,14 @@ fn entries(
     let body = Area::new(a.x + 10.0, a.y + 30.0, a.w - 20.0, a.h - 36.0);
     let fits = (body.h / LINE).floor().max(0.0) as usize;
     if lines.is_empty() {
-        return draw::text(ctx, s.lang.text(Text::Empty), body.x, body.y, mono, color::FAINT);
+        return draw::text(
+            ctx,
+            s.lang.text(Text::Empty),
+            body.x,
+            body.y,
+            mono,
+            color::FAINT,
+        );
     }
     ctx.save()?;
     ctx.clip_rect(body.rect())?;

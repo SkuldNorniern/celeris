@@ -80,7 +80,13 @@ pub fn text(
     ctx.draw_text_with_font(s, Point::new(x, y + font.size * 0.8), font, &fill_paint(c))
 }
 
-pub fn centred(ctx: &mut dyn DrawingContext, s: &str, area: Area, font: &Font, c: Color) -> AureaResult<()> {
+pub fn centred(
+    ctx: &mut dyn DrawingContext,
+    s: &str,
+    area: Area,
+    font: &Font,
+    c: Color,
+) -> AureaResult<()> {
     let w = ctx.measure_text(s, font)?.width;
     text(
         ctx,
