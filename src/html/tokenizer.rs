@@ -50,8 +50,7 @@ impl Tokenizer {
             return Some(Token::Text(text));
         }
 
-        self.consume_whitespace();
-
+        // Whitespace is text too: it separates words across inline elements.
         if self.position >= self.input.len() {
             return None;
         }

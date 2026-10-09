@@ -628,6 +628,24 @@ mod tests {
     }
 
     #[test]
+    fn a_space_after_a_link_is_kept() {
+        let html = "<html><body><p>Go <a href='x'>here</a> or <b>bold</b> <i>it</i>.</p></body></html>";
+        let all = items(html, 800);
+        let texts: Vec<(String, f32)> = all
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Text { content, x, .. } => Some((content.clone(), *x)),
+                _ => None,
+            })
+            .collect();
+        let width = |t: &str| t.chars().count() as f32 * 16.0 * 0.55;
+        let ends = |i: usize| texts[i].1 + width(&texts[i].0);
+        assert_eq!(texts.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["Go", "here", "or", "bold", "it", "."]);
+        assert!(texts[2].1 > ends(1) + 1.0, "space after the link: {texts:?}");
+        assert!(texts[4].1 > ends(3) + 1.0, "space between inline elements: {texts:?}");
+    }
+
+    #[test]
     fn br_starts_a_new_line() {
         let out = texts("<html><body><p>one<br>two</p></body></html>", 800);
         assert_eq!(out.len(), 2);

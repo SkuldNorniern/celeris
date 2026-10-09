@@ -76,7 +76,15 @@ impl Parser {
                     }
                 }
                 Token::Text(content) => {
-                    if !content.trim().is_empty() {
+                    // Whitespace between inline content is a space on the
+                    // page; directly under the document, html or head it
+                    // means nothing.
+                    let structural = stack.last().is_none_or(|parent| {
+                        ["#document", "html", "head"]
+                            .iter()
+                            .any(|name| node_is_element_named(parent, name))
+                    });
+                    if !content.trim().is_empty() || !structural {
                         log::trace!(target: "html", "Found text node: {}", 
                             content.chars().take(30).collect::<String>());
                         let text_node = Node::new(NodeType::Text(content));
