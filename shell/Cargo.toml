@@ -11,11 +11,10 @@ path = "src/main.rs"
 
 [dependencies]
 celeris = { path = ".." }
-aurea = { git = "https://github.com/SkuldNorniern/aurea", rev = "68f799a567320f4310633284a8689dd7310ac4b2" }
+aurea = { git = "https://github.com/SkuldNorniern/aurea", rev = "809cf09" }
 log = "0.4.22"
 rustls = { version = "0.23.20", features = ["ring"] }
 tokio = { version = "1.40", features = ["rt-multi-thread"] }
-sys-locale = "0.3"
 
 [lints.clippy]
 unwrap_used = "deny"
