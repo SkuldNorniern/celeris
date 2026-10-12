@@ -1,8 +1,8 @@
-use aurea::{KeyCode, MouseButton, WindowEvent};
+use aurea::{KeyCode, WindowEvent};
 
 use crate::lang::Lang;
 use crate::loader::Outcome;
-use crate::view::{self, Hit};
+use crate::view;
 use celeris::rendering::DisplayList;
 
 const MAX_LOGS: usize = 500;
@@ -46,12 +46,12 @@ pub enum PageState {
 pub struct Shared {
     pub lang: Lang,
     pub address: String,
-    pub editing: bool,
+    /// Ctrl+L asked for the address field; the UI takes it from here.
+    pub wants_address: bool,
     pub page: PageState,
     pub current_url: String,
     pub scroll: f32,
     pub content_height: f32,
-    pub mouse: (f32, f32),
     pub size: (f32, f32),
     pub dev_open: bool,
     pub logs: Vec<(LogLevel, String)>,
@@ -67,12 +67,11 @@ impl Default for Shared {
         Self {
             lang: Lang::detect(),
             address: String::new(),
-            editing: false,
+            wants_address: false,
             page: PageState::Blank,
             current_url: String::new(),
             scroll: 0.0,
             content_height: 0.0,
-            mouse: (0.0, 0.0),
             size: (1200.0, 800.0),
             dev_open: false,
             logs: Vec::new(),
@@ -118,7 +117,6 @@ impl Shared {
         }
         self.generation += 1;
         self.address = url.clone();
-        self.editing = false;
         self.current_url = url.clone();
         self.page = PageState::Loading;
         self.scroll = 0.0;
@@ -136,7 +134,7 @@ impl Shared {
         self.pending.take()
     }
 
-    fn request(&mut self, raw: &str, record: bool) {
+    pub fn request(&mut self, raw: &str, record: bool) {
         let navigation = self.navigate(raw, record);
         self.pending = Some(navigation);
     }
@@ -166,7 +164,7 @@ impl Shared {
         }
     }
 
-    fn go_back(&mut self) {
+    pub fn go_back(&mut self) {
         if self.can_go_back() {
             self.position -= 1;
             let url = self.history[self.position].clone();
@@ -174,7 +172,7 @@ impl Shared {
         }
     }
 
-    fn go_forward(&mut self) {
+    pub fn go_forward(&mut self) {
         if self.can_go_forward() {
             self.position += 1;
             let url = self.history[self.position].clone();
@@ -182,7 +180,7 @@ impl Shared {
         }
     }
 
-    fn reload(&mut self) {
+    pub fn reload(&mut self) {
         if !self.current_url.is_empty() {
             let url = self.current_url.clone();
             self.request(&url, false);
@@ -195,29 +193,11 @@ impl Shared {
         self.scroll = (self.scroll + dy).clamp(0.0, max);
     }
 
-    /// Handles one window event. Returns whether the canvas needs a redraw.
-    pub fn event(&mut self, event: &WindowEvent) -> bool {
-        if self.editing
-            && let Some(redraw) = self.address_event(event)
-        {
-            return redraw;
-        }
+    /// Handles one window event the toolbar did not need. `typing` is
+    /// whether the address field has the keyboard, which keeps the keys it
+    /// edits with. Returns whether the canvas needs a redraw.
+    pub fn event(&mut self, event: &WindowEvent, typing: bool) -> bool {
         match event {
-            WindowEvent::MouseMove { x, y, .. } => {
-                let before = self.hovered();
-                self.mouse = (*x as f32, *y as f32);
-                before != self.hovered()
-            }
-            WindowEvent::MouseButton {
-                button: MouseButton::Left,
-                pressed: true,
-                x,
-                y,
-                ..
-            } => {
-                self.mouse = (*x as f32, *y as f32);
-                self.click()
-            }
             WindowEvent::MouseWheel { delta_y, .. } => {
                 let before = self.scroll;
                 self.scroll_by(-(*delta_y as f32) * WHEEL_STEP);
@@ -227,37 +207,20 @@ impl Shared {
                 key,
                 pressed: true,
                 modifiers,
-            } => self.shortcut(*key, modifiers.ctrl, modifiers.alt),
+            } => self.shortcut(*key, modifiers.command(), modifiers.alt, typing),
             _ => false,
         }
     }
 
-    fn hovered(&self) -> Option<Hit> {
-        view::hit_test(self.size, self.dev_open, self.mouse)
-    }
-
-    fn click(&mut self) -> bool {
-        let was_editing = self.editing;
-        self.editing = false;
-        match self.hovered() {
-            Some(Hit::Back) => self.go_back(),
-            Some(Hit::Forward) => self.go_forward(),
-            Some(Hit::Reload) => self.reload(),
-            Some(Hit::DevTools) => self.dev_open = !self.dev_open,
-            Some(Hit::Address) => self.editing = true,
-            None => return was_editing,
-        }
-        true
-    }
-
-    fn shortcut(&mut self, key: KeyCode, ctrl: bool, alt: bool) -> bool {
+    fn shortcut(&mut self, key: KeyCode, command: bool, alt: bool, typing: bool) -> bool {
         match key {
             KeyCode::F12 => self.dev_open = !self.dev_open,
             KeyCode::F5 => self.reload(),
-            KeyCode::R if ctrl => self.reload(),
-            KeyCode::L if ctrl => self.editing = true,
+            KeyCode::R if command => self.reload(),
+            KeyCode::L if command => self.wants_address = true,
             KeyCode::Left if alt => self.go_back(),
             KeyCode::Right if alt => self.go_forward(),
+            _ if typing => return false,
             KeyCode::Up => self.scroll_by(-WHEEL_STEP),
             KeyCode::Down => self.scroll_by(WHEEL_STEP),
             KeyCode::PageUp => self.scroll_by(-view::page_area(self.size, self.dev_open).h),
@@ -269,58 +232,6 @@ impl Shared {
             _ => return false,
         }
         true
-    }
-
-    /// Typing into the address field. `None` lets the event fall through.
-    fn address_event(&mut self, event: &WindowEvent) -> Option<bool> {
-        match event {
-            WindowEvent::TextInput { text } => {
-                self.address.push_str(text);
-                Some(true)
-            }
-            WindowEvent::KeyInput {
-                key,
-                pressed: true,
-                modifiers,
-            } => match key {
-                KeyCode::Enter => {
-                    let address = self.address.trim().to_string();
-                    if !address.is_empty() {
-                        self.request(&address, true);
-                    }
-                    Some(true)
-                }
-                KeyCode::Escape => {
-                    self.editing = false;
-                    self.address = self.current_url.clone();
-                    Some(true)
-                }
-                KeyCode::Backspace => {
-                    if modifiers.ctrl {
-                        self.address.clear();
-                    } else {
-                        self.address.pop();
-                    }
-                    Some(true)
-                }
-                KeyCode::V if modifiers.ctrl => {
-                    if let Some(text) = aurea::clipboard_text() {
-                        self.address.push_str(text.trim());
-                    }
-                    Some(true)
-                }
-                KeyCode::C if modifiers.ctrl => {
-                    let _ = aurea::set_clipboard_text(&self.address);
-                    Some(false)
-                }
-                KeyCode::A if modifiers.ctrl => {
-                    self.address.clear();
-                    Some(true)
-                }
-                _ => None,
-            },
-            _ => None,
-        }
     }
 }
 

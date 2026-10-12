@@ -2,6 +2,7 @@
 
 use aurea::AureaResult;
 use aurea::render::{Color, DrawingContext, Font};
+use aurea::ui::{Button, TextField, Theme, Tone, Ui, UiState};
 use celeris::rendering::{DisplayItem, DisplayList};
 
 use crate::draw::{self, Area, color};
@@ -15,8 +16,9 @@ const LINE: f32 = 18.0;
 const PAGE_FONT: f32 = 16.0;
 const SCROLLBAR: f32 = 10.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Hit {
+/// The toolbar's widgets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Id {
     Back,
     Forward,
     Reload,
@@ -58,18 +60,21 @@ pub fn page_area(size: (f32, f32), dev_open: bool) -> Area {
     layout(size, dev_open).page
 }
 
-pub fn hit_test(size: (f32, f32), dev_open: bool, point: (f32, f32)) -> Option<Hit> {
-    let l = layout(size, dev_open);
-    [
-        (l.back, Hit::Back),
-        (l.forward, Hit::Forward),
-        (l.reload, Hit::Reload),
-        (l.address, Hit::Address),
-        (l.dev_tools, Hit::DevTools),
-    ]
-    .into_iter()
-    .find(|(area, _)| area.contains(point))
-    .map(|(_, hit)| hit)
+/// The shell's look: the chrome colours over Aurea's light theme.
+pub fn theme(family: &str) -> Theme {
+    let mut theme = Theme::light().with_accent(color::ACCENT, Color::rgb(255, 255, 255));
+    theme.font_family = family.to_string();
+    theme.text_size = 14.0;
+    theme.radius = 4.0;
+    let p = &mut theme.palette;
+    p.background = color::CHROME;
+    p.raised = color::FIELD;
+    p.hover = color::HOVER;
+    p.border = color::BORDER;
+    p.text = color::TEXT;
+    p.dim = color::DIM;
+    p.faint = color::FAINT;
+    theme
 }
 
 /// The bottom edge of the lowest item.
@@ -86,99 +91,75 @@ pub fn content_height(list: &DisplayList) -> f32 {
     })
 }
 
-pub fn draw(ctx: &mut dyn DrawingContext, s: &mut Shared) -> AureaResult<()> {
+pub fn draw(
+    ctx: &mut dyn DrawingContext,
+    s: &mut Shared,
+    state: &mut UiState<Id>,
+    theme: &Theme,
+) -> AureaResult<()> {
     let size = (ctx.width() as f32, ctx.height() as f32);
     s.size = size;
     let l = layout(size, s.dev_open);
-    let ui = Font::new(s.lang.font_family(), 14.0);
+    let ui_font = Font::new(s.lang.font_family(), 14.0);
 
     draw::fill(ctx, Area::new(0.0, 0.0, size.0, TOOLBAR), color::CHROME)?;
-    let hovered = hit_test(size, s.dev_open, s.mouse);
-    button(
-        ctx,
-        l.back,
-        "←",
-        s.can_go_back(),
-        hovered == Some(Hit::Back),
-        &ui,
-    )?;
-    button(
-        ctx,
-        l.forward,
-        "→",
-        s.can_go_forward(),
-        hovered == Some(Hit::Forward),
-        &ui,
-    )?;
-    let reload = if s.is_loading() { "×" } else { "↻" };
-    button(
-        ctx,
-        l.reload,
-        reload,
-        true,
-        hovered == Some(Hit::Reload),
-        &ui,
-    )?;
-    address(ctx, l.address, s, &ui)?;
-    button(
-        ctx,
-        l.dev_tools,
-        "⋮",
-        true,
-        hovered == Some(Hit::DevTools) || s.dev_open,
-        &ui,
-    )?;
     draw::fill(
         ctx,
         Area::new(0.0, TOOLBAR - 1.0, size.0, 1.0),
         color::BORDER,
     )?;
-
-    page(ctx, l.page, s, &ui)?;
+    page(ctx, l.page, s, &ui_font)?;
     if let Some(dev) = l.dev {
-        dev_panel(ctx, dev, s, &ui)?;
+        dev_panel(ctx, dev, s, &ui_font)?;
+    }
+    let mut ui = state.frame(ctx, theme);
+    toolbar(&mut ui, &l, s)
+}
+
+fn toolbar(ui: &mut Ui<'_, Id>, l: &Layout, s: &mut Shared) -> AureaResult<()> {
+    let tool = |label, enabled| Button::new(label).quiet().enabled(enabled);
+    if tool("←", s.can_go_back())
+        .show(ui, Id::Back, l.back.rect())?
+        .clicked
+    {
+        s.go_back();
+    }
+    if tool("→", s.can_go_forward())
+        .show(ui, Id::Forward, l.forward.rect())?
+        .clicked
+    {
+        s.go_forward();
+    }
+    let reload = if s.is_loading() { "×" } else { "↻" };
+    if tool(reload, true)
+        .show(ui, Id::Reload, l.reload.rect())?
+        .clicked
+    {
+        s.reload();
+    }
+    let placeholder = s.lang.text(Text::AddressPlaceholder);
+    let field = TextField::new(&mut s.address)
+        .placeholder(placeholder)
+        .show(ui, Id::Address, l.address.rect())?;
+    if field.submitted {
+        let address = s.address.trim().to_string();
+        if !address.is_empty() {
+            s.request(&address, true);
+        }
+        ui.clear_focus();
+    }
+    if field.cancelled {
+        s.address = s.current_url.clone();
+    }
+    let dev_tone = if s.dev_open { Tone::Normal } else { Tone::Quiet };
+    if Button::new("⋮")
+        .tone(dev_tone)
+        .show(ui, Id::DevTools, l.dev_tools.rect())?
+        .clicked
+    {
+        s.dev_open = !s.dev_open;
     }
     Ok(())
-}
-
-fn button(
-    ctx: &mut dyn DrawingContext,
-    a: Area,
-    label: &str,
-    enabled: bool,
-    hot: bool,
-    font: &Font,
-) -> AureaResult<()> {
-    if hot && enabled {
-        draw::fill(ctx, a, color::HOVER)?;
-    }
-    let c = if enabled { color::TEXT } else { color::FAINT };
-    draw::centred(ctx, label, a, font, c)
-}
-
-fn address(ctx: &mut dyn DrawingContext, a: Area, s: &Shared, font: &Font) -> AureaResult<()> {
-    draw::fill(ctx, a, color::FIELD)?;
-    if s.editing {
-        draw::outline(ctx, a, 2.0, color::ACCENT)?;
-    } else {
-        draw::outline(ctx, a, 1.0, color::BORDER)?;
-    }
-    let x = a.x + 10.0;
-    let y = a.y + (a.h - font.size) / 2.0;
-    if s.address.is_empty() && !s.editing {
-        let placeholder = s.lang.text(Text::AddressPlaceholder);
-        return draw::text(ctx, placeholder, x, y, font, color::FAINT);
-    }
-    let shown = if s.editing {
-        format!("{}|", s.address)
-    } else {
-        s.address.clone()
-    };
-    ctx.save()?;
-    ctx.clip_rect(a.rect())?;
-    let result = draw::text(ctx, &shown, x, y, font, color::TEXT);
-    ctx.restore()?;
-    result
 }
 
 fn page(ctx: &mut dyn DrawingContext, a: Area, s: &Shared, ui: &Font) -> AureaResult<()> {
