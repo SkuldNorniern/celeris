@@ -30,6 +30,25 @@ mod regression_tests {
         let Rule::StyleRule { declarations, .. } = &sheet.rules()[0] else { panic!("style rule") };
         assert_eq!(declarations.len(), 2);
     }
+
+    #[test]
+    fn unsupported_selectors_do_not_discard_following_rules() {
+        let mut input = String::new();
+        for _ in 0..20 { input.push_str(":is(a, b) { content: '}'; color: blue } "); }
+        input.push_str("p { color: red }");
+        let sheet = CssParser::new(input).parse();
+        assert_eq!(sheet.rules().len(), 1);
+        let Rule::StyleRule { selectors, .. } = &sheet.rules()[0] else { panic!("style rule") };
+        assert_eq!(selectors[0].components, vec![SelectorComponent::Type("p".into())]);
+    }
+
+    #[test]
+    fn media_rule_recovers_after_an_unsupported_child() {
+        let sheet = CssParser::new("@media screen { :is(a, b) { color: blue } p { color: red } } h1 { color: black }".into()).parse();
+        assert_eq!(sheet.rules().len(), 2);
+        let Rule::AtRule(super::super::AtRule::Media { rules, .. }) = &sheet.rules()[0] else { panic!("media rule") };
+        assert_eq!(rules.len(), 1);
+    }
 }
 
 impl CssParser {
@@ -38,45 +57,65 @@ impl CssParser {
     }
 
     pub fn parse(&mut self) -> StyleSheet {
-        log::trace!(target: "css", "Starting CSS parsing, input length: {}", self.input.len());
         let mut stylesheet = StyleSheet::new();
-        self.consume_whitespace();
-        let mut rule_count = 0;
-        const MAX_RULES: usize = 1000; // Prevent parsing too many rules
-        let mut consecutive_failures = 0;
-        const MAX_CONSECUTIVE_FAILURES: usize = 10; // Stop after too many failed rule parses
-
-        while self.position < self.input.len() && rule_count < MAX_RULES && consecutive_failures < MAX_CONSECUTIVE_FAILURES {
-            log::trace!(target: "css", "Parse loop: position={}, remaining={}", self.position, self.input.len() - self.position);
+        let mut skipped = 0;
+        const MAX_RULES: usize = 10000;
+        while !self.eof() && stylesheet.rules().len() < MAX_RULES {
+            self.consume_whitespace();
+            if self.eof() { break; }
+            let start = self.position;
             if let Some(rule) = self.parse_rule() {
                 stylesheet.add_rule(rule);
-                rule_count += 1;
-                consecutive_failures = 0; // Reset failure count on success
-                log::trace!(target: "css", "Parsed rule {}, total rules: {}", rule_count, stylesheet.rules().len());
             } else {
-                consecutive_failures += 1;
-                log::trace!(target: "css", "parse_rule returned None (failure #{})", consecutive_failures);
-
-                // Try to skip to next potential rule by consuming until we find whitespace or end
-                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
-                    log::warn!(target: "css", "Too many consecutive parse failures ({}), stopping", consecutive_failures);
-                    break;
-                }
-
-                // Skip problematic character and continue
-                if !self.eof() {
-                    self.next_char();
-                }
+                skipped += 1;
+                self.position = start;
+                self.skip_rule();
             }
-            self.consume_whitespace();
+            if self.position == start { self.next_char(); }
         }
-
-        if rule_count >= MAX_RULES {
-            log::warn!(target: "css", "Reached maximum rule limit ({}), stopping parsing", MAX_RULES);
+        if skipped > 0 {
+            log::warn!(target: "css", "Skipped {} unsupported or malformed rules; continued parsing", skipped);
         }
-
-        log::trace!(target: "css", "CSS parsing complete, {} rules parsed", stylesheet.rules().len());
+        if !self.eof() {
+            log::warn!(target: "css", "Reached maximum rule limit ({})", MAX_RULES);
+        }
         stylesheet
+    }
+
+    /// Skip a whole unsupported rule, preserving subsequent rules and strings.
+    fn skip_rule(&mut self) {
+        let mut braces = 0usize;
+        let mut parentheses = 0usize;
+        let mut quote = None;
+        while !self.eof() {
+            let ch = self.peek_char();
+            if let Some(delimiter) = quote {
+                self.next_char();
+                if ch == '\\' && !self.eof() { self.next_char(); }
+                else if ch == delimiter { quote = None; }
+                continue;
+            }
+            if self.input[self.position..].starts_with("/*") {
+                self.consume_whitespace();
+                continue;
+            }
+            match ch {
+                '\'' | '"' => { quote = Some(ch); }
+                '(' | '[' => parentheses += 1,
+                ')' | ']' => parentheses = parentheses.saturating_sub(1),
+                '{' if parentheses == 0 => braces += 1,
+                '}' if parentheses == 0 => {
+                    if braces == 0 { return; }
+                    braces -= 1;
+                    self.next_char();
+                    if braces == 0 { return; }
+                    continue;
+                }
+                ';' if braces == 0 && parentheses == 0 => { self.next_char(); return; }
+                _ => {}
+            }
+            self.next_char();
+        }
     }
 
     fn parse_rule(&mut self) -> Option<Rule> {
@@ -158,12 +197,17 @@ impl CssParser {
         const MAX_MEDIA_RULES: usize = 100; // Prevent excessive nested rules
 
         while self.peek_char() != '}' && !self.eof() && rule_iterations < MAX_MEDIA_RULES {
+            self.consume_whitespace();
+            if self.peek_char() == '}' || self.eof() { break; }
+            let start = self.position;
             if let Some(rule) = self.parse_rule() {
                 rules.push(Box::new(rule));
-                rule_iterations += 1;
             } else {
-                break; // Stop if we can't parse more rules
+                self.position = start;
+                self.skip_rule();
             }
+            rule_iterations += 1;
+            if self.position == start && self.peek_char() != '}' { self.next_char(); }
         }
 
         if rule_iterations >= MAX_MEDIA_RULES {
