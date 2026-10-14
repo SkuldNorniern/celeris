@@ -4,11 +4,37 @@ use super::{Color, Declaration, Rule, StyleSheet, Unit, Value};
 pub struct CssParser {
     input: String,
     position: usize,
+    function_depth: usize,
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn nested_functions_keep_all_arguments_and_following_declarations() {
+        let mut parser = CssParser::new("a { width: calc(100% - max(2px, 3px)); opacity: .5; margin-left: -2px; background: url(data:image/svg+xml;base64,AAA); color: red } b { display: block }".into());
+        let sheet = parser.parse();
+        assert_eq!(sheet.rules().len(), 2);
+        let Rule::StyleRule { declarations, .. } = &sheet.rules()[0] else { panic!("style rule") };
+        assert_eq!(declarations.len(), 5);
+        assert_eq!(declarations[2].value, Value::Length(-2.0, Unit::Px));
+        assert!(matches!(&declarations[3].value, Value::Function(name, args) if name == "url" && args == &vec![Value::String("data:image/svg+xml;base64,AAA".into())]));
+        assert_eq!(declarations[4].property, "color");
+    }
+
+    #[test]
+    fn utf8_before_comments_does_not_shift_comment_offsets() {
+        let mut parser = CssParser::new("a { content: '한'; /* note */ color: red }".into());
+        let sheet = parser.parse();
+        let Rule::StyleRule { declarations, .. } = &sheet.rules()[0] else { panic!("style rule") };
+        assert_eq!(declarations.len(), 2);
+    }
 }
 
 impl CssParser {
     pub fn new(input: String) -> Self {
-        Self { input, position: 0 }
+        Self { input, position: 0, function_depth: 0 }
     }
 
     pub fn parse(&mut self) -> StyleSheet {
@@ -484,7 +510,8 @@ impl CssParser {
 
         // Try to parse first value
         let first_value = match self.peek_char() {
-            '0'..='9' => self.parse_length(),
+            '0'..='9' | '.' => self.parse_length(),
+            '+' | '-' if self.input[self.position + 1..].chars().next().is_some_and(|c| c.is_ascii_digit() || c == '.') => self.parse_length(),
             '#' => self.parse_color(),
             '(' => self.parse_function(),
             'v' => self.parse_var_reference(),
@@ -522,7 +549,8 @@ impl CssParser {
 
     fn parse_single_value(&mut self) -> Option<Value> {
         match self.peek_char() {
-            '0'..='9' => self.parse_length(),
+            '0'..='9' | '.' => self.parse_length(),
+            '+' | '-' if self.input[self.position + 1..].chars().next().is_some_and(|c| c.is_ascii_digit() || c == '.') => self.parse_length(),
             '#' => self.parse_color(),
             '(' => {
                 // Anonymous function call (shouldn't happen in valid CSS, but handle gracefully)
@@ -554,74 +582,7 @@ impl CssParser {
                 
                 self.consume_whitespace();
                 if self.peek_char() == '(' {
-                    // It's a function call
-                    // We need to parse the function with the name we already consumed
-                    // Save the name and parse function
-                    let func_name = identifier;
-                    if !self.expect_char('(') {
-                        return Some(Value::Keyword(func_name));
-                    }
-                    self.consume_whitespace();
-
-                    let mut args = Vec::new();
-                    let mut iterations = 0;
-                    const MAX_FUNCTION_ARGS: usize = 100;
-                    let mut last_pos = self.position;
-
-                    while self.peek_char() != ')' && !self.eof() && iterations < MAX_FUNCTION_ARGS {
-                        iterations += 1;
-                        let pos_before = self.position;
-                        
-                        if let Some(arg) = self.parse_value() {
-                            args.push(arg);
-                            last_pos = self.position;
-                        } else {
-                            // If we didn't advance, try to skip problematic content
-                            if self.position == pos_before {
-                                // Skip until we find ',' or ')' or '/'
-                                while !self.eof() && self.peek_char() != ',' && self.peek_char() != ')' && self.peek_char() != '/' {
-                                    self.next_char();
-                                }
-                                // Handle '/' separator (e.g., rgb(59 130 246 / var(--opacity)))
-                                if self.peek_char() == '/' {
-                                    self.next_char();
-                                    self.consume_whitespace();
-                                    if let Some(arg) = self.parse_value() {
-                                        args.push(arg);
-                                    }
-                                }
-                            }
-                        }
-                        
-                        self.consume_whitespace();
-                        
-                        if self.peek_char() == ',' {
-                            self.next_char();
-                            self.consume_whitespace();
-                        } else if self.peek_char() == '/' {
-                            // Handle '/' separator for alpha channel
-                            self.next_char();
-                            self.consume_whitespace();
-                            if let Some(arg) = self.parse_value() {
-                                args.push(arg);
-                            }
-                            self.consume_whitespace();
-                        }
-                        
-                        // Safety check: if we're stuck, break
-                        if self.position == last_pos && iterations > 1 {
-                            log::warn!(target: "css", "Function parsing stuck, breaking");
-                            break;
-                        }
-                    }
-
-                    if !self.expect_char(')') {
-                        // Missing closing paren - return what we have
-                        log::warn!(target: "css", "Function {} missing closing parenthesis", func_name);
-                        return Some(Value::Function(func_name, args));
-                    }
-                    
-                    Some(Value::Function(func_name, args))
+                    self.parse_named_function(identifier)
                 } else {
                     // Just a keyword
                     Some(Value::Keyword(identifier))
@@ -668,26 +629,18 @@ impl CssParser {
     }
 
     fn parse_length(&mut self) -> Option<Value> {
-        let num = self
-            .consume_while(|c| c.is_ascii_digit() || c == '.')
-            .parse()
-            .ok()?;
-        
-        // Check for percentage first (it's a single character, not an identifier)
-        if self.peek_char() == '%' {
-            self.next_char();
-            return Some(Value::Length(num, Unit::Percent));
+        let numeric = self.consume_while(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-'));
+        let num: f32 = numeric.parse().ok()?;
+        if self.expect_char('%') { return Some(Value::Length(num, Unit::Percent)); }
+        let unit = self.parse_identifier().to_lowercase();
+        if unit.is_empty() {
+            return Some(if num == 0.0 { Value::Length(num, Unit::Px) }
+                else { Value::Keyword(numeric) });
         }
-        
-        // Otherwise, parse as identifier for other units
-        let unit_str = self.parse_identifier().to_lowercase();
-        let unit = match unit_str.as_str() {
-            "px" => Unit::Px,
-            "em" => Unit::Em,
-            "rem" => Unit::Rem,
-            _ => return None,
-        };
-        Some(Value::Length(num, unit))
+        Some(match Unit::from_string(&unit) {
+            Some(unit) => Value::Length(num, unit),
+            None => Value::Keyword(format!("{numeric}{unit}")),
+        })
     }
 
     fn parse_color(&mut self) -> Option<Value> {
@@ -712,81 +665,46 @@ impl CssParser {
     }
 
     fn parse_function(&mut self) -> Option<Value> {
-        // First, try to parse function name if we haven't consumed '(' yet
-        let func_name = if self.peek_char() != '(' {
-            let name = self.parse_identifier();
-            if name.is_empty() {
-                return None;
-            }
-            name
-        } else {
-            "unknown".to_string()
-        };
-        
-        if !self.expect_char('(') {
-            return None;
-        }
+        self.parse_named_function(String::new())
+    }
+
+    fn parse_named_function(&mut self, name: String) -> Option<Value> {
+        if self.function_depth >= 64 || !self.expect_char('(') { return None; }
+        self.function_depth += 1;
+        let result = self.parse_function_arguments(name);
+        self.function_depth -= 1;
+        result
+    }
+
+    fn parse_function_arguments(&mut self, name: String) -> Option<Value> {
         self.consume_whitespace();
-
+        if name.eq_ignore_ascii_case("url") && !matches!(self.peek_char(), '\'' | '"') {
+            let mut url = String::new();
+            while !self.eof() && !matches!(self.peek_char(), ')' | '}') {
+                let ch = self.next_char();
+                if ch == '\\' && !self.eof() { url.push(self.next_char()); }
+                else { url.push(ch); }
+            }
+            if !self.expect_char(')') { return None; }
+            return Some(Value::Function(name, vec![Value::String(url.trim().to_owned())]));
+        }
         let mut args = Vec::new();
-        let mut iterations = 0;
-        const MAX_FUNCTION_ARGS: usize = 100;
-        let mut last_pos = self.position;
-
-        while self.peek_char() != ')' && !self.eof() && iterations < MAX_FUNCTION_ARGS {
-            iterations += 1;
-            let pos_before = self.position;
-            
-            if let Some(arg) = self.parse_value() {
+        while !self.eof() && !matches!(self.peek_char(), ')' | ';' | '}') {
+            let before = self.position;
+            if matches!(self.peek_char(), ',' | '/') {
+                let separator = self.next_char();
+                if separator == '/' { args.push(Value::Keyword("/".to_owned())); }
+            } else if let Some(arg) = self.parse_single_value() {
                 args.push(arg);
-                last_pos = self.position;
             } else {
-                // If we didn't advance, try to skip problematic content
-                if self.position == pos_before {
-                    // Skip until we find ',' or ')' or '/'
-                    while !self.eof() && self.peek_char() != ',' && self.peek_char() != ')' && self.peek_char() != '/' {
-                        self.next_char();
-                    }
-                    // Handle '/' separator (e.g., rgb(59 130 246 / var(--opacity)))
-                    if self.peek_char() == '/' {
-                        self.next_char();
-                        self.consume_whitespace();
-                        if let Some(arg) = self.parse_value() {
-                            args.push(arg);
-                        }
-                    }
-                }
+                // Preserve operators and unsupported tokens inside the function.
+                args.push(Value::Keyword(self.next_char().to_string()));
             }
-            
             self.consume_whitespace();
-            
-            if self.peek_char() == ',' {
-                self.next_char();
-                self.consume_whitespace();
-            } else if self.peek_char() == '/' {
-                // Handle '/' separator for alpha channel
-                self.next_char();
-                self.consume_whitespace();
-                if let Some(arg) = self.parse_value() {
-                    args.push(arg);
-                }
-                self.consume_whitespace();
-            }
-            
-            // Safety check: if we're stuck, break
-            if self.position == last_pos && iterations > 1 {
-                log::warn!(target: "css", "Function parsing stuck, breaking");
-                break;
-            }
+            if self.position == before { return None; }
         }
-
-        if !self.expect_char(')') {
-            // Missing closing paren - return what we have
-            log::warn!(target: "css", "Function {} missing closing parenthesis", func_name);
-            return Some(Value::Function(func_name, args));
-        }
-        
-        Some(Value::Function(func_name, args))
+        if !self.expect_char(')') { return None; }
+        Some(Value::Function(name, args))
     }
 
     fn parse_var_reference(&mut self) -> Option<Value> {
@@ -872,7 +790,7 @@ impl CssParser {
             
             // Skip CSS comments /* ... */
             if self.peek_char() == '/' && self.position + 1 < self.input.len() {
-                let next_char = self.input.chars().nth(self.position + 1);
+                let next_char = self.input[self.position + 1..].chars().next();
                 if next_char == Some('*') {
                     // Found comment start, skip until */
                     self.next_char(); // consume '/'
@@ -883,7 +801,7 @@ impl CssParser {
                     
                     while !self.eof() && iterations < MAX_COMMENT_ITERATIONS {
                         if self.peek_char() == '*' && self.position + 1 < self.input.len() {
-                            let next = self.input.chars().nth(self.position + 1);
+                            let next = self.input[self.position + 1..].chars().next();
                             if next == Some('/') {
                                 self.next_char(); // consume '*'
                                 self.next_char(); // consume '/'
