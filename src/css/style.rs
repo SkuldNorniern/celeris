@@ -249,6 +249,9 @@ impl StyledNode {
             computed: Arc::clone(&self.computed),
         }
     }
+    pub fn style_for(&self, node: &Node, property: &str) -> Option<&Declaration> {
+        self.computed.get(&node.id())?.iter().rev().find(|d| d.property.eq_ignore_ascii_case(property))
+    }
     pub fn add_declarations(&mut self, declarations: Vec<Declaration>) {
         self.styles.extend(declarations);
     }

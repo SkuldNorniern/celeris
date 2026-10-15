@@ -37,7 +37,10 @@ enum Piece {
 }
 
 /// Flattens inline content into pieces, links passing their `href` down.
-fn flatten_inline(node: &crate::dom::Node, href: Option<&str>, out: &mut Vec<Piece>) {
+fn flatten_inline(node: &crate::dom::Node, styled: &StyledNode, href: Option<&str>, out: &mut Vec<Piece>) {
+    if styled.style_for(node, "display").is_some_and(|d| matches!(&d.value, crate::css::Value::Keyword(value) if value.eq_ignore_ascii_case("none"))) {
+        return;
+    }
     match node.node_type() {
         crate::dom::NodeType::Text(text) => {
             use crate::html::entities;
@@ -58,7 +61,7 @@ fn flatten_inline(node: &crate::dom::Node, href: Option<&str>, out: &mut Vec<Pie
             let own = if tag == "a" { node.get_attribute("href") } else { None };
             let href = own.or(href);
             for child in node.children() {
-                flatten_inline(child, href, out);
+                flatten_inline(child, styled, href, out);
             }
         }
         _ => {}
@@ -316,7 +319,7 @@ impl RenderTree {
                 }
                 let mut pieces = Vec::new();
                 for child in &children[start..i] {
-                    flatten_inline(child, None, &mut pieces);
+                    flatten_inline(child, styled_node, None, &mut pieces);
                 }
                 let size = computed.font_size;
                 let measure = |t: &str| layout_engine.text_width(t, size);
@@ -526,7 +529,7 @@ mod tests {
     #[test]
     fn stylesheet_colors_reach_paint_and_hidden_images_are_not_emitted() {
         let dom = crate::html::parser::Parser::new(
-            "<div><p>colored</p><img class='hidden' src='hidden.png'><div class='hidden'>secret</div></div>".into(),
+            "<div><p>colored<span class='hidden'>inline secret</span></p><img class='hidden' src='hidden.png'><div class='hidden'>secret</div></div>".into(),
         ).parse();
         let sheet = crate::css::parser::CssParser::new(
             "div { color: red } .hidden { display: none }".into(),
