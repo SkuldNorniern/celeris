@@ -13,6 +13,17 @@ mod regression_tests {
     use super::*;
 
     #[test]
+    fn hex_alpha_colors_use_shared_validation_and_keep_following_declarations() {
+        let sheet = CssParser::new("p{color:#0f08;background-color:#11223344} a{color:#fffx;width:12px}".into()).parse();
+        let Rule::StyleRule { declarations, .. } = &sheet.rules()[0] else { panic!("style") };
+        assert_eq!(declarations[0].value, Value::Color(Color::new(0,255,0,136)));
+        assert_eq!(declarations[1].value, Value::Color(Color::new(17,34,51,68)));
+        let Rule::StyleRule { declarations, .. } = &sheet.rules()[1] else { panic!("style") };
+        assert!(!declarations.iter().any(|d| d.property == "color"));
+        assert!(declarations.iter().any(|d| d.property == "width"));
+    }
+
+    #[test]
     fn nested_functions_keep_all_arguments_and_following_declarations() {
         let mut parser = CssParser::new("a { width: calc(100% - max(2px, 3px)); opacity: .5; margin-left: -2px; background: url(data:image/svg+xml;base64,AAA); color: red } b { display: block }".into());
         let sheet = parser.parse();
@@ -732,23 +743,10 @@ impl CssParser {
 
     fn parse_color(&mut self) -> Option<Value> {
         self.next_char(); // consume '#'
-        let hex = self.consume_while(|c| c.is_ascii_hexdigit());
-        
-        // Support both 3-digit (#fff) and 6-digit (#ffffff) hex colors
-        if hex.len() == 3 {
-            // Expand 3-digit to 6-digit: #fff -> #ffffff
-            let r = u8::from_str_radix(&format!("{}{}", &hex[0..1], &hex[0..1]), 16).ok()?;
-            let g = u8::from_str_radix(&format!("{}{}", &hex[1..2], &hex[1..2]), 16).ok()?;
-            let b = u8::from_str_radix(&format!("{}{}", &hex[2..3], &hex[2..3]), 16).ok()?;
-            Some(Value::Color(Color { r, g, b, a: 255 }))
-        } else if hex.len() == 6 {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            Some(Value::Color(Color { r, g, b, a: 255 }))
-        } else {
-            None
-        }
+        // Consume the whole hash token so an invalid suffix cannot turn an
+        // invalid color such as #fffx into the valid prefix #fff.
+        let hex = self.consume_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-') || !c.is_ascii());
+        Color::from_hex(&format!("#{hex}")).map(Value::Color)
     }
 
     fn parse_function(&mut self) -> Option<Value> {
