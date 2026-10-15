@@ -17,6 +17,9 @@ use crate::dom;
 pub type ConsoleSender = Sender<(String, String)>;
 
 pub trait ScriptEngine {
+    /// Shared interruption signal for the page's bytecode execution.
+    fn set_interrupt_flag(&mut self, _flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {}
+
     /// Forgets the previous page's scripts; called before a page's first one.
     fn begin_page(&mut self) {}
 
@@ -77,6 +80,7 @@ mod liora_engine {
     pub struct LioraEngine {
         console: Option<ConsoleSender>,
         realm: Realm,
+        interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     }
 
     impl Default for LioraEngine {
@@ -84,6 +88,7 @@ mod liora_engine {
             Self {
                 console: None,
                 realm: page_realm(),
+                interrupt: None,
             }
         }
     }
@@ -116,8 +121,14 @@ mod liora_engine {
     }
 
     impl ScriptEngine for LioraEngine {
+        fn set_interrupt_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+            self.realm.set_interrupt_flag(flag.clone());
+            self.interrupt = flag;
+        }
+
         fn begin_page(&mut self) {
             self.realm = page_realm();
+            self.realm.set_interrupt_flag(self.interrupt.clone());
         }
 
         fn run_script(&mut self, source: &str, origin: &str) -> Result<(), String> {
@@ -214,6 +225,17 @@ mod tests {
             .run_script("console.log('sum', 1 + 2);", "inline")
             .expect("script runs");
         assert_eq!(rx.try_recv().ok(), Some(("log".to_string(), "sum 3".to_string())));
+    }
+
+    #[cfg(feature = "liora")]
+    #[test]
+    fn interruption_survives_page_realm_replacement() {
+        let mut engine = default_engine();
+        engine.set_interrupt_flag(Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))));
+        engine.begin_page();
+        assert!(engine.run_script("var value = 42;", "cancelled.js").unwrap_err().contains("execution cancelled"));
+        engine.set_interrupt_flag(None);
+        engine.run_script("var value = 42;", "resumed.js").unwrap();
     }
 
     #[cfg(feature = "liora")]

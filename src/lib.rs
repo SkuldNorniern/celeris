@@ -62,6 +62,12 @@ impl Browser {
         self.renderer.set_viewport_size(width, height);
     }
 
+    /// Stops page bytecode at interpreter checkpoints when the host sets the
+    /// flag. Network futures must also be cancelled by the embedding host.
+    pub fn set_interrupt_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.script.set_interrupt_flag(flag);
+    }
+
     /// Rebuilds the current document's frame without fetching resources or
     /// re-running scripts. Returns None before a page has loaded.
     pub fn reflow(&mut self) -> Option<rendering::DisplayList> {
