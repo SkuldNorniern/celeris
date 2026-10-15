@@ -38,8 +38,8 @@ impl Selector {
         for component in components {
             match component {
                 SelectorComponent::Id(_) => ids += 1,
-                SelectorComponent::Class(_) => classes += 1,
-                SelectorComponent::Type(_) => types += 1,
+                SelectorComponent::Class(_) | SelectorComponent::Attribute(_, _) | SelectorComponent::PseudoClass(_) => classes += 1,
+                SelectorComponent::Type(_) | SelectorComponent::PseudoElement(_) => types += 1,
                 _ => {}
             }
         }

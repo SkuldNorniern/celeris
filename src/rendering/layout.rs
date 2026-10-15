@@ -611,7 +611,7 @@ impl LayoutEngine {
                 // For html/body, we want their children to start at y=0 (or the passed y)
                 let mut max_child_height: f32 = 0.0;
                 for child in node.node.children() {
-                    let styled_child = crate::css::style::StyledNode::new(child.clone());
+                    let styled_child = node.child(child.clone());
                     // Use the same current_y for all children of skipped elements
                     // For html/body, this ensures content starts at the top
                     let child_height: f32 = self.layout_node(&styled_child, x, current_y, display_list);
@@ -629,7 +629,7 @@ impl LayoutEngine {
         let mut max_child_height: f32 = 0.0;
         
         for (idx, child) in node.node.children().iter().enumerate() {
-            let styled_child = crate::css::style::StyledNode::new(child.clone());
+            let styled_child = node.child(child.clone());
             let child_computed = self.compute_style(&styled_child);
             
             // Real browsers: Apply top margin before positioning child
@@ -892,7 +892,7 @@ impl LayoutEngine {
                 let mut max_height: f32 = line_height;
                 
                 for child in node.node.children() {
-                    let styled_child = crate::css::style::StyledNode::new(child.clone());
+                    let styled_child = node.child(child.clone());
                     let child_computed = self.compute_style(&styled_child);
                     
                     match child.node_type() {

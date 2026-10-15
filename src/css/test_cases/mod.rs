@@ -268,33 +268,32 @@ mod tests {
         });
 
         // .bg-blue-500 { --tw-bg-opacity: 1; background-color: rgb(59 130 246 / var(--tw-bg-opacity)); }
-        // Note: Parser appears to skip CSS custom properties (--tw-bg-opacity) and only parses background-color
-        // TODO: Investigate why CSS custom properties starting with -- are not being parsed
         expected.add_rule(Rule::StyleRule {
             selectors: vec![Selector::new(vec![SelectorComponent::Class("bg-blue-500".to_string())])],
             declarations: vec![
-                Declaration::new("background-color".to_string(), Value::Function("rgb".to_string(), vec![Value::Variable("--tw-bg-opacity".to_string())])),
+                Declaration::new("--tw-bg-opacity".into(), Value::Keyword("1".into())),
+                Declaration::new("background-color".to_string(), Value::Function("rgb".to_string(), vec![Value::Keyword("59".into()), Value::Keyword("130".into()), Value::Keyword("246".into()), Value::Keyword("/".into()), Value::Variable("--tw-bg-opacity".into())])),
             ],
         });
 
         // .text-white { --tw-text-opacity: 1; color: rgb(255 255 255 / var(--tw-text-opacity)); }
-        // Note: Parser appears to skip CSS custom properties (--tw-text-opacity) and only parses color
         expected.add_rule(Rule::StyleRule {
             selectors: vec![Selector::new(vec![SelectorComponent::Class("text-white".to_string())])],
             declarations: vec![
-                Declaration::new("color".to_string(), Value::Function("rgb".to_string(), vec![Value::Variable("--tw-text-opacity".to_string())])),
+                Declaration::new("--tw-text-opacity".into(), Value::Keyword("1".into())),
+                Declaration::new("color".to_string(), Value::Function("rgb".to_string(), vec![Value::Keyword("255".into()), Value::Keyword("255".into()), Value::Keyword("255".into()), Value::Keyword("/".into()), Value::Variable("--tw-text-opacity".into())])),
             ],
         });
 
         // .hover\:bg-blue-600:hover { --tw-bg-opacity: 1; background-color: rgb(37 99 235 / var(--tw-bg-opacity)); }
-        // Note: Parser unescapes the backslash in class names and skips CSS custom properties
         expected.add_rule(Rule::StyleRule {
             selectors: vec![Selector::new(vec![
                 SelectorComponent::Class("hover:bg-blue-600".to_string()), // Parser unescapes the backslash
                 SelectorComponent::PseudoClass("hover".to_string()),
             ])],
             declarations: vec![
-                Declaration::new("background-color".to_string(), Value::Function("rgb".to_string(), vec![Value::Variable("--tw-bg-opacity".to_string())])),
+                Declaration::new("--tw-bg-opacity".into(), Value::Keyword("1".into())),
+                Declaration::new("background-color".into(), Value::Function("rgb".into(), vec![Value::Keyword("37".into()), Value::Keyword("99".into()), Value::Keyword("235".into()), Value::Keyword("/".into()), Value::Variable("--tw-bg-opacity".into())])),
             ],
         });
 
@@ -591,7 +590,7 @@ mod tests {
         // .shadow { box-shadow: ... !important; }
         expected.add_rule(Rule::StyleRule {
             selectors: vec![Selector::new(vec![SelectorComponent::Class("shadow".to_string())])],
-            declarations: vec![Declaration::new("box-shadow".to_string(), Value::Function("rgba".to_string(), vec![])).important(true)],
+            declarations: vec![Declaration::new("box-shadow".to_string(), Value::Multiple(vec![Value::Length(0.0, Unit::Px), Value::Length(0.125, Unit::Rem), Value::Length(0.25, Unit::Rem), Value::Function("rgba".into(), vec![Value::Length(0.0, Unit::Px), Value::Length(0.0, Unit::Px), Value::Length(0.0, Unit::Px), Value::Keyword("0.075".into())])])).important(true)],
         });
 
         // .position-relative { position: relative !important; }
@@ -736,7 +735,7 @@ mod tests {
             condition: "(prefers-color-scheme: dark)".to_string(),
             rules: vec![Box::new(Rule::StyleRule {
                 selectors: vec![Selector::new(vec![SelectorComponent::Class("dark-mode-toggle".to_string())])],
-                declarations: vec![], // Parser currently fails to parse this - should be: Declaration::new("opacity".to_string(), Value::Keyword("1".to_string()))
+                declarations: vec![Declaration::new("opacity".into(), Value::Keyword("1".into()))]
             })],
         }));
 
@@ -756,7 +755,7 @@ mod tests {
             condition: "(orientation: landscape)".to_string(),
             rules: vec![Box::new(Rule::StyleRule {
                 selectors: vec![Selector::new(vec![SelectorComponent::Class("hero-image".to_string())])],
-                declarations: vec![], // Parser currently fails to parse this - should be: Declaration::new("height".to_string(), Value::Length(60.0, Unit::Vh))
+                declarations: vec![Declaration::new("height".into(), Value::Length(60.0, Unit::Vh))]
             })],
         }));
 
@@ -927,7 +926,7 @@ mod tests {
                 SelectorComponent::Type("li".to_string()),
                 SelectorComponent::PseudoClass("first-child".to_string()),
             ])],
-            declarations: vec![Declaration::new("margin-top".to_string(), Value::Keyword("0".to_string()))],
+            declarations: vec![Declaration::new("margin-top".to_string(), Value::Length(0.0, Unit::Px))],
         });
 
         // .items > li:last-child { margin-bottom: 0; }
@@ -938,7 +937,7 @@ mod tests {
                 SelectorComponent::Type("li".to_string()),
                 SelectorComponent::PseudoClass("last-child".to_string()),
             ])],
-            declarations: vec![Declaration::new("margin-bottom".to_string(), Value::Keyword("0".to_string()))],
+            declarations: vec![Declaration::new("margin-bottom".to_string(), Value::Length(0.0, Unit::Px))],
         });
 
         // .nav-link:not(.active) { color: #6c757d; }
@@ -1034,91 +1033,29 @@ mod tests {
 
     // Helper to build expected rules for attribute_selectors.css
     fn expected_attribute_selectors() -> StyleSheet {
-        let mut expected = StyleSheet::new();
-        
-        // input[type="text"] { border: 1px solid #ccc; }
-        // Note: Parser includes the operator in the attribute value
-        // Parser correctly parses 3-character hex colors (#ccc) in border values
-        expected.add_rule(Rule::StyleRule {
-            selectors: vec![Selector::new(vec![
-                SelectorComponent::Type("input".to_string()),
-                SelectorComponent::Attribute("type".to_string(), Some("=text".to_string())), // Parser includes "="
-            ])],
-            declarations: vec![Declaration::new("border".to_string(), Value::Multiple(vec![
-                Value::Length(1.0, Unit::Px),
-                Value::Keyword("solid".to_string()),
-                Value::Color(Color::from_hex("#ccc").unwrap()), // Parser correctly includes the color
-            ]))],
+        use SelectorComponent::{Type, Attribute, PseudoClass, PseudoElement};
+        let mut sheet = StyleSheet::new();
+        let mut add = |components, declarations| sheet.add_rule(Rule::StyleRule {
+            selectors: vec![Selector::new(components)], declarations,
         });
-
-        // input[type="email"] { background-image: url("data:image/svg+xml,%3csvg..."); }
-        expected.add_rule(Rule::StyleRule {
-            selectors: vec![Selector::new(vec![
-                SelectorComponent::Type("input".to_string()),
-                SelectorComponent::Attribute("type".to_string(), Some("=email".to_string())), // Parser includes "="
-            ])],
-            declarations: vec![Declaration::new("background-image".to_string(), Value::Function("url".to_string(), vec![Value::String("data:image/svg+xml,%3csvg...".to_string())]))],
-        });
-
-        // a[href^="https://"]::after { content: "[SECURE]"; margin-left: 4px; }
-        // Note: Parser may fail to parse complex attribute selector with ^= operator
-        // It may only parse the ::after pseudo-element
-        expected.add_rule(Rule::StyleRule {
-            selectors: vec![Selector::new(vec![
-                SelectorComponent::PseudoElement("after".to_string()), // Parser only gets this part
-            ])],
-            declarations: vec![
-                Declaration::new("content".to_string(), Value::String("[SECURE]".to_string())),
-                Declaration::new("margin-left".to_string(), Value::Length(4.0, Unit::Px)),
-            ],
-        });
-
-        // img[alt] { border: 2px solid #007bff; }
-        expected.add_rule(Rule::StyleRule {
-            selectors: vec![Selector::new(vec![
-                SelectorComponent::Type("img".to_string()),
-                SelectorComponent::Attribute("alt".to_string(), None),
-            ])],
-            declarations: vec![Declaration::new("border".to_string(), Value::Multiple(vec![
-                Value::Length(2.0, Unit::Px),
-                Value::Keyword("solid".to_string()),
-                Value::Color(Color::from_hex("#007bff").unwrap()),
-            ]))],
-        });
-
-        // input[required] { border-left: 3px solid #dc3545; }
-        expected.add_rule(Rule::StyleRule {
-            selectors: vec![Selector::new(vec![
-                SelectorComponent::Type("input".to_string()),
-                SelectorComponent::Attribute("required".to_string(), None),
-            ])],
-            declarations: vec![Declaration::new("border-left".to_string(), Value::Multiple(vec![
-                Value::Length(3.0, Unit::Px),
-                Value::Keyword("solid".to_string()),
-                Value::Color(Color::from_hex("#dc3545").unwrap()),
-            ]))],
-        });
-
-        // Note: div[data-toggle~="collapse"] is skipped by parser (trouble with ~= operator)
-        
-        // button[data-bs-toggle="modal"] { background-color: #007bff; }
-        expected.add_rule(Rule::StyleRule {
-            selectors: vec![Selector::new(vec![
-                SelectorComponent::Type("button".to_string()),
-                SelectorComponent::Attribute("data-bs-toggle".to_string(), Some("=modal".to_string())), // Parser includes "="
-            ])],
-            declarations: vec![Declaration::new("background-color".to_string(), Value::Color(Color::from_hex("#007bff").unwrap()))],
-        });
-
-        // Note: The following rules are skipped by parser due to complex attribute operators or selectors:
-        // - input[value*="search"] (trouble with *= operator)
-        // - a[href$=".pdf"]::after (trouble with $= operator)
-        // - input[name|="phone"] (trouble with |= operator)
-        // - form[action*="login"] (trouble with *= operator)
-        // - input[type="text"][data-validation="required"] (trouble with multiple attributes)
-        // - a[href]:not([href^="mailto:"]) (trouble with :not() pseudo-class)
-
-        expected
+        let decl = |name: &str, value| Declaration::new(name.into(), value);
+        let color = |hex| Value::Color(Color::from_hex(hex).expect("color"));
+        let border = |width, hex| Value::Multiple(vec![Value::Length(width, Unit::Px), Value::Keyword("solid".into()), color(hex)]);
+        let url = |text: &str| Value::Function("url".into(), vec![Value::String(text.into())]);
+        add(vec![Type("input".into()), Attribute("type".into(), Some("=text".into()))], vec![decl("border", border(1.0, "#ccc"))]);
+        add(vec![Type("input".into()), Attribute("type".into(), Some("=email".into()))], vec![decl("background-image", url("data:image/svg+xml,%3csvg..."))]);
+        add(vec![Type("a".into()), Attribute("href".into(), Some("^=https://".into())), PseudoElement("after".into())], vec![decl("content", Value::String("[SECURE]".into())), decl("margin-left", Value::Length(4.0, Unit::Px))]);
+        add(vec![Type("img".into()), Attribute("alt".into(), None)], vec![decl("border", border(2.0, "#007bff"))]);
+        add(vec![Type("input".into()), Attribute("required".into(), None)], vec![decl("border-left", border(3.0, "#dc3545"))]);
+        add(vec![Type("div".into()), Attribute("data-toggle".into(), Some("~=collapse".into()))], vec![decl("cursor", Value::Keyword("pointer".into()))]);
+        add(vec![Type("button".into()), Attribute("data-bs-toggle".into(), Some("=modal".into()))], vec![decl("background-color", color("#007bff"))]);
+        add(vec![Type("input".into()), Attribute("value".into(), Some("*=search".into()))], vec![decl("background-image", url("search-icon.svg")), decl("background-repeat", Value::Keyword("no-repeat".into())), decl("background-position", Value::Multiple(vec![Value::Keyword("right".into()), Value::Length(10.0, Unit::Px), Value::Keyword("center".into())]))]);
+        add(vec![Type("a".into()), Attribute("href".into(), Some("$=.pdf".into())), PseudoElement("after".into())], vec![decl("content", Value::String("[PDF]".into()))]);
+        add(vec![Type("input".into()), Attribute("name".into(), Some("|=phone".into()))], vec![decl("width", Value::Length(200.0, Unit::Px))]);
+        add(vec![Type("form".into()), Attribute("action".into(), Some("*=login".into()))], vec![decl("border", border(2.0, "#28a745"))]);
+        add(vec![Type("input".into()), Attribute("type".into(), Some("=text".into())), Attribute("data-validation".into(), Some("=required".into()))], vec![decl("border-color", color("#dc3545"))]);
+        add(vec![Type("a".into()), Attribute("href".into(), None), PseudoClass("not([href^=\"mailto:\"])".into())], vec![decl("text-decoration", Value::Keyword("none".into()))]);
+        sheet
     }
 
     #[test]

@@ -208,6 +208,8 @@ pub struct RenderNode {
     line_height: f32,
     /// Lines of the inline content directly inside this block.
     fragments: Vec<Fragment>,
+    text_color: super::Color,
+    hidden: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -243,6 +245,7 @@ impl RenderTree {
         layout_engine: &mut crate::rendering::layout::LayoutEngine,
     ) -> f32 {
         let computed = layout_engine.compute_style(styled_node);
+        render_node.text_color = computed.color.clone();
         let line_height = match computed.line_height {
             crate::rendering::layout::LineHeight::Normal => computed.font_size * 1.5,
             crate::rendering::layout::LineHeight::Number(n) => computed.font_size * n,
@@ -274,6 +277,7 @@ impl RenderTree {
                 if NOT_RENDERED.contains(&tag.as_str())
                     || matches!(computed.display, crate::rendering::layout::Display::None)
                 {
+                    render_node.hidden = true;
                     render_node.set_bounds(Bounds { x, y, width: 0.0, height: 0.0 });
                     return 0.0;
                 }
@@ -327,7 +331,7 @@ impl RenderTree {
             }
             let child = &children[i];
             i += 1;
-            let styled_child = crate::css::style::StyledNode::new(child.clone());
+            let styled_child = styled_node.child(child.clone());
             let mut child_render_node = RenderNode::new(styled_child.clone());
             let outer = Self::build_render_node_recursive(&mut child_render_node, &styled_child, content_x, current_y, layout_engine);
             current_y += outer;
@@ -366,6 +370,8 @@ impl RenderNode {
             lines: Vec::new(),
             line_height: 0.0,
             fragments: Vec::new(),
+            text_color: TEXT_COLOR,
+            hidden: false,
         }
     }
     
@@ -390,6 +396,7 @@ impl RenderNode {
     }
     
     fn build_display_list(&self, display_list: &mut DisplayList) {
+        if self.hidden { return; }
         match self.node.node.node_type() {
             crate::dom::NodeType::Text(_) => {
                 for (i, line) in self.lines.iter().enumerate() {
@@ -397,7 +404,7 @@ impl RenderNode {
                         content: line.clone(),
                         x: self.bounds.x,
                         y: self.bounds.y + i as f32 * self.line_height,
-                        color: super::Color { r: 0, g: 0, b: 0, a: 255 },
+                        color: self.text_color.clone(),
                     });
                 }
             }
@@ -476,7 +483,9 @@ impl RenderNode {
                 }
                 
                 for f in &self.fragments {
-                    let color = if f.href.is_some() { LINK_COLOR } else { TEXT_COLOR };
+                    let color = if f.href.is_some() && self.node.get_style("color").is_none() {
+                        LINK_COLOR
+                    } else { self.text_color.clone() };
                     display_list.add_item(super::DisplayItem::Text {
                         content: f.text.clone(),
                         x: f.x,
@@ -513,6 +522,25 @@ impl RenderNode {
 mod tests {
     use super::*;
     use crate::rendering::DisplayItem;
+
+    #[test]
+    fn stylesheet_colors_reach_paint_and_hidden_images_are_not_emitted() {
+        let dom = crate::html::parser::Parser::new(
+            "<div><p>colored</p><img class='hidden' src='hidden.png'><div class='hidden'>secret</div></div>".into(),
+        ).parse();
+        let sheet = crate::css::parser::CssParser::new(
+            "div { color: red } .hidden { display: none }".into(),
+        ).parse();
+        let styled = crate::css::style::StyleEngine::new(sheet).apply_styles(dom.root().expect("root"));
+        let mut engine = crate::rendering::layout::LayoutEngine::new(800, 600);
+        let list = RenderTree::build_from_styled_node(&styled, 0.0, 0.0, &mut engine).build_display_list();
+        let painted: Vec<_> = list.items().iter().filter_map(|item| match item {
+            DisplayItem::Text { content, color, .. } => Some((content.as_str(), color.rgba())),
+            _ => None,
+        }).collect();
+        assert_eq!(painted, [("colored", (255, 0, 0, 255))]);
+        assert!(!list.items().iter().any(|item| matches!(item, DisplayItem::Image { .. })));
+    }
 
     fn texts(html: &str, viewport_width: u32) -> Vec<(String, f32)> {
         let mut parser = crate::html::parser::Parser::new(html.to_string());

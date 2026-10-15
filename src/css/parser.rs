@@ -34,7 +34,7 @@ mod regression_tests {
     #[test]
     fn unsupported_selectors_do_not_discard_following_rules() {
         let mut input = String::new();
-        for _ in 0..20 { input.push_str(":is(a, b) { content: '}'; color: blue } "); }
+        for _ in 0..20 { input.push_str("svg|a { content: '}'; color: blue } "); }
         input.push_str("p { color: red }");
         let sheet = CssParser::new(input).parse();
         assert_eq!(sheet.rules().len(), 1);
@@ -44,7 +44,7 @@ mod regression_tests {
 
     #[test]
     fn media_rule_recovers_after_an_unsupported_child() {
-        let sheet = CssParser::new("@media screen { :is(a, b) { color: blue } p { color: red } } h1 { color: black }".into()).parse();
+        let sheet = CssParser::new("@media screen { svg|a { color: blue } p { color: red } } h1 { color: black }".into()).parse();
         assert_eq!(sheet.rules().len(), 2);
         let Rule::AtRule(super::super::AtRule::Media { rules, .. }) = &sheet.rules()[0] else { panic!("media rule") };
         assert_eq!(rules.len(), 1);
@@ -379,7 +379,12 @@ impl CssParser {
                 break;
             }
 
+            let before_whitespace = self.position;
             self.consume_whitespace();
+            if self.position != before_whitespace && !components.is_empty()
+                && !matches!(components.last(), Some(SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent))
+                && !matches!(self.peek_char(), '{' | ',' | '>' | '+' | '}') && !self.eof()
+            { components.push(SelectorComponent::Descendant); }
             if self.eof() || self.peek_char() == '{' || self.peek_char() == ',' {
                 break;
             }
@@ -407,20 +412,33 @@ impl CssParser {
                 }
                 ':' => {
                     self.next_char();
-                    if self.peek_char() == ':' {
-                        // Pseudo-element
+                    let element = self.expect_char(':');
+                    let start = self.position;
+                    let name = self.parse_identifier();
+                    if name.is_empty() { return None; }
+                    if self.peek_char() == '(' {
                         self.next_char();
-                        let pseudo_name = self.parse_identifier();
-                        if !pseudo_name.is_empty() {
-                            components.push(SelectorComponent::PseudoElement(pseudo_name));
+                        let mut depth = 1;
+                        let mut quote = None;
+                        while !self.eof() && depth > 0 {
+                            let ch = self.next_char();
+                            if let Some(delimiter) = quote {
+                                if ch == '\\' { self.next_char(); }
+                                else if ch == delimiter { quote = None; }
+                            } else {
+                                match ch {
+                                    '\'' | '"' => quote = Some(ch),
+                                    '(' => depth += 1,
+                                    ')' => depth -= 1,
+                                    _ => {}
+                                }
+                            }
                         }
-                    } else {
-                        // Pseudo-class
-                        let pseudo_name = self.parse_identifier();
-                        if !pseudo_name.is_empty() {
-                            components.push(SelectorComponent::PseudoClass(pseudo_name));
-                        }
+                        if depth != 0 { return None; }
                     }
+                    let name = self.input[start..self.position].to_string();
+                    components.push(if element { SelectorComponent::PseudoElement(name) }
+                        else { SelectorComponent::PseudoClass(name) });
                 }
                 '[' => {
                     self.next_char();
@@ -431,7 +449,11 @@ impl CssParser {
                     self.consume_whitespace();
 
                     let attr_value = if self.peek_char() == '=' || self.peek_char() == '~' || self.peek_char() == '|' || self.peek_char() == '^' || self.peek_char() == '$' || self.peek_char() == '*' {
-                        let operator = self.next_char();
+                        let mut operator = self.next_char().to_string();
+                        if operator != "=" {
+                            if !self.expect_char('=') { return None; }
+                            operator.push('=');
+                        }
                         self.consume_whitespace();
                         if self.peek_char() == '"' || self.peek_char() == '\'' {
                             let quote_char = self.next_char();
@@ -451,9 +473,9 @@ impl CssParser {
                         None
                     };
 
-                    if self.expect_char(']') {
-                        components.push(SelectorComponent::Attribute(attr_name, attr_value));
-                    }
+                    self.consume_whitespace();
+                    if !self.expect_char(']') { return None; }
+                    components.push(SelectorComponent::Attribute(attr_name, attr_value));
                 }
                 c if c.is_ascii_alphabetic() => {
                     components.push(SelectorComponent::Type(self.parse_identifier()));
