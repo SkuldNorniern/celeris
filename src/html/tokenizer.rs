@@ -108,9 +108,9 @@ impl Tokenizer {
         // Check if self-closing (ends with />)
         let self_closing = self.peek_back(2) == Some('/') && self.peek_back(1) == Some('>');
 
-        // For script/style/svg/math tags, capture their content as raw text
+        // Only script/style use raw text here. SVG and MathML contain markup.
         let tag_lower = name.to_lowercase();
-        if tag_lower == "script" || tag_lower == "style" || tag_lower == "svg" || tag_lower == "math" {
+        if tag_lower == "script" || tag_lower == "style" {
             if let Some(text_content) = self.consume_raw_text(&tag_lower) {
                 // Store it to be returned as the next token
                 self.pending_text = Some(text_content);
@@ -400,6 +400,22 @@ mod tests {
             }
         }
         panic!("no start tag in {html}");
+    }
+
+    #[test]
+    fn svg_and_math_children_are_markup_not_raw_source_text() {
+        let mut tokenizer=Tokenizer::new("<svg><path d='M0 0' /><text>Label</text></svg><math><mi>x</mi></math><p>After</p>".into());
+        let mut starts=Vec::new();
+        let mut texts=Vec::new();
+        while let Some(token)=tokenizer.next_token() {
+            match token {
+                Token::StartTag{name,..} => starts.push(name),
+                Token::Text(text) => texts.push(text),
+                _=>(),
+            }
+        }
+        assert_eq!(starts,["svg","path","text","math","mi","p"]);
+        assert_eq!(texts,["Label","x","After"]);
     }
 
     #[test]

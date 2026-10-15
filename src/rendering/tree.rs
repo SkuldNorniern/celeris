@@ -588,6 +588,12 @@ mod tests {
     use crate::rendering::DisplayItem;
 
     #[test]
+    fn svg_paths_do_not_leak_source_markup_into_surrounding_links() {
+        let runs=texts("<p><a href='/repo'><svg><path d='M0 0 L10 10'/></svg>Repository</a></p><p>After</p>",800);
+        assert_eq!(runs.iter().map(|r|r.0.as_str()).collect::<Vec<_>>(),["Repository","After"]);
+    }
+
+    #[test]
     fn preformatted_code_keeps_lines_indentation_tabs_and_inline_styles() {
         let dom = crate::html::parser::Parser::new("<pre>if yes:\n  <span>print('ok')</span>\n\tend</pre>".into()).parse();
         let sheet = crate::css::parser::CssParser::new("pre {font-size:16px} span {color:red}".into()).parse();
