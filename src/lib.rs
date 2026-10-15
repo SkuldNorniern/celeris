@@ -117,8 +117,16 @@ impl Browser {
             println!("{}", "=".repeat(80));
         }
 
+        self.load_html(&raw_content, url).await
+    }
+
+    /// Loads supplied HTML through the normal script, style and layout pipeline.
+    /// Relative resources resolve against `base_url`. Useful for deterministic
+    /// embedders and fixtures without fetching the main document.
+    pub async fn load_html(&mut self, source: &str, base_url: &str) -> Result<(rendering::DisplayList, String), Box<dyn Error>> {
+        let url = base_url;
         // Use the full HTML content as-is - the parser should handle DOCTYPE, comments, etc.
-        let html_content = raw_content.to_string();
+        let html_content = source.to_string();
 
         log::trace!(target: "browser", "Parsed HTML content (first 500 chars): {}",
             html_content.chars().take(500).collect::<String>());
@@ -631,6 +639,24 @@ enum CssSource {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn supplied_html_uses_the_document_pipeline_without_a_main_request() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: cfg!(feature = "liora"),
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let (frame, text) = browser.load_html("<html><head><title>Fixture</title><style>p{color:red}</style></head><body><script>console.log('fixture');</script><p>Visible</p></body></html>", "https://fixture.invalid/page").await.unwrap();
+        assert_eq!(browser.title(), Some("Fixture"));
+        assert!(text.contains("Visible"));
+        assert!(frame.items().iter().any(|item| matches!(item, crate::rendering::DisplayItem::Text {content, color, ..} if content == "Visible" && color.rgba() == (255,0,0,255))));
+        #[cfg(feature = "liora")]
+        assert_eq!(rx.try_recv().unwrap().1, "fixture");
+        #[cfg(not(feature = "liora"))]
+        drop(rx);
+        assert!(browser.reflow().is_some());
+    }
+
     #[tokio::test]
     async fn reflow_retains_the_page_without_refetching_or_replaying_scripts() {
         use std::io::{Read, Write};
