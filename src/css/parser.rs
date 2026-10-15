@@ -5,6 +5,7 @@ pub struct CssParser {
     input: String,
     position: usize,
     function_depth: usize,
+    media_depth: usize,
 }
 
 #[cfg(test)]
@@ -49,11 +50,23 @@ mod regression_tests {
         let Rule::AtRule(super::super::AtRule::Media { rules, .. }) = &sheet.rules()[0] else { panic!("media rule") };
         assert_eq!(rules.len(), 1);
     }
+
+    #[test]
+    fn large_media_groups_and_selector_lists_keep_their_tail() {
+        let selectors = (0..75).map(|i| format!(".item{i}")).collect::<Vec<_>>().join(",");
+        let input = format!("@media screen {{ {} }} {selectors} {{ color: red }}", ".item { display: block }".repeat(150));
+        let sheet = CssParser::new(input).parse();
+        assert_eq!(sheet.rules().len(), 2);
+        let Rule::AtRule(super::super::AtRule::Media { rules, .. }) = &sheet.rules()[0] else { panic!("media") };
+        assert_eq!(rules.len(), 150);
+        let Rule::StyleRule { selectors, .. } = &sheet.rules()[1] else { panic!("style") };
+        assert_eq!(selectors.len(), 75);
+    }
 }
 
 impl CssParser {
     pub fn new(input: String) -> Self {
-        Self { input, position: 0, function_depth: 0 }
+        Self { input, position: 0, function_depth: 0, media_depth: 0 }
     }
 
     pub fn parse(&mut self) -> StyleSheet {
@@ -183,6 +196,14 @@ impl CssParser {
     }
 
     fn parse_media_rule(&mut self) -> Option<Rule> {
+        if self.media_depth >= 64 { return None; }
+        self.media_depth += 1;
+        let result = self.parse_media_contents();
+        self.media_depth -= 1;
+        result
+    }
+
+    fn parse_media_contents(&mut self) -> Option<Rule> {
         self.consume_whitespace();
         let condition = match self.parse_until_char('{') {
             Some(cond) => cond,
@@ -194,7 +215,7 @@ impl CssParser {
 
         let mut rules = Vec::new();
         let mut rule_iterations = 0;
-        const MAX_MEDIA_RULES: usize = 100; // Prevent excessive nested rules
+        const MAX_MEDIA_RULES: usize = 10000; // Prevent excessive nested rules
 
         while self.peek_char() != '}' && !self.eof() && rule_iterations < MAX_MEDIA_RULES {
             self.consume_whitespace();
@@ -338,7 +359,7 @@ impl CssParser {
     fn parse_selectors(&mut self) -> Option<Vec<Selector>> {
         let mut selectors = Vec::new();
         let mut iterations = 0;
-        const MAX_ITERATIONS: usize = 50; // Prevent too many selectors
+        const MAX_ITERATIONS: usize = 10000; // Prevent too many selectors
 
         loop {
             iterations += 1;
