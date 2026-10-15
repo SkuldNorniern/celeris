@@ -234,10 +234,8 @@ fn paint_item(
                 return Ok(());
             }
             let (r, g, b, alpha) = c.rgba();
-            let font = Font::new(&font.family, style.size).with_weight(
-                if style.weight >= 600 { aurea::render::FontWeight::Bold }
-                else { aurea::render::FontWeight::Normal }
-            );
+            let font = Font::new(&font.family, style.size)
+                .with_weight(aurea::render::FontWeight::from_number(style.weight));
             draw::text(ctx, content, *x, *y, &font, Color::rgba(r, g, b, alpha))
         }
         DisplayItem::Image {

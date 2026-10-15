@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 celeris = { path = ".." }
-aurea = { git = "https://github.com/SkuldNorniern/aurea", rev = "809cf09" }
+aurea = { git = "https://github.com/SkuldNorniern/aurea", rev = "6067682612e2a5657a0499fe8388a6fc3503fcbb" }
 log = "0.4.22"
 rustls = { version = "0.23.20", features = ["ring"] }
 tokio = { version = "1.40", features = ["rt-multi-thread"] }
