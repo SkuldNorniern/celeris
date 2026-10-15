@@ -18,6 +18,13 @@ pub struct Browser {
     script: Box<dyn script::ScriptEngine>,
     title: Option<String>,
     console: Option<std::sync::mpsc::Sender<(String, String)>>,
+    page: Option<Page>,
+}
+
+/// The loaded document stays owned by the browser after its first frame.
+struct Page {
+    root: std::rc::Rc<std::cell::RefCell<dom::Node>>,
+    styles: css::style::StyleEngine,
 }
 
 #[derive(Clone)]
@@ -37,6 +44,7 @@ impl Browser {
             script: script::default_engine(),
             title: None,
             console: None,
+            page: None,
         };
         
         // In headless mode, use a reasonable default viewport size for layout calculations
@@ -52,6 +60,14 @@ impl Browser {
 
     pub fn set_viewport_size(&mut self, width: u32, height: u32) {
         self.renderer.set_viewport_size(width, height);
+    }
+
+    /// Rebuilds the current document's frame without fetching resources or
+    /// re-running scripts. Returns None before a page has loaded.
+    pub fn reflow(&mut self) -> Option<rendering::DisplayList> {
+        let page = self.page.as_ref()?;
+        let styled = page.styles.apply_styles(&page.root.borrow());
+        Some(self.renderer.build_render_tree(&styled).build_display_list())
     }
 
     /// Measures text the way the embedder will draw it; without this,
@@ -166,21 +182,20 @@ impl Browser {
         let base_uri = crate::networking::Uri::parse(url).ok();
         let stylesheet = self.load_stylesheets(&*root, base_uri.as_ref()).await;
         log::info!(target: "browser", "Loaded stylesheet with {} rules", stylesheet.rules().len());
-        let style_engine = css::style::StyleEngine::new(stylesheet);
-        let styled_dom = style_engine.apply_styles(&*root);
-
-        // Create display list and render using RenderTree
-        // Log viewport size before layout
-        log::info!(target: "browser", "About to compute layout, viewport should be set");
-        let render_tree = self.renderer.build_render_tree(&styled_dom);
-        let display_list = render_tree.build_display_list();
+        drop(root);
+        self.page = Some(Page {
+            root: std::rc::Rc::clone(&shared_dom_root),
+            styles: css::style::StyleEngine::new(stylesheet),
+        });
+        let display_list = self.reflow().ok_or("No loaded document")?;
         self.renderer.paint(&display_list)?;
 
         // Print text content (trace level)
         log::trace!(target: "browser", "Page Content:");
-        self.extract_content(&*root);
+        let root = shared_dom_root.borrow();
+        self.extract_content(&root);
 
-        Ok((display_list, self.extract_text_content(&*root)))
+        Ok((display_list, self.extract_text_content(&root)))
     }
     
     pub fn extract_text_content(&self, node: &dom::Node) -> String {
@@ -610,6 +625,41 @@ enum CssSource {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn reflow_retains_the_page_without_refetching_or_replaying_scripts() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut request = [0; 4096];
+            stream.read(&mut request).unwrap();
+            let body = format!("<html><head><style>p {{color:red;font-size:20px}}</style></head><body><script>console.log('once');</script><p>{}</p></body></html>", "word ".repeat(60));
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: cfg!(feature = "liora"),
+        }).unwrap();
+        assert!(browser.reflow().is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.set_viewport_size(200, 600);
+        let (narrow, _) = browser.load_url(&format!("http://{address}/")).await.unwrap();
+        server.join().unwrap(); // The server no longer exists during reflow.
+        let lines = |list: &crate::rendering::DisplayList| list.items().iter().filter(|item| matches!(item, crate::rendering::DisplayItem::Text {..})).count();
+        browser.set_viewport_size(1000, 600);
+        let wide = browser.reflow().unwrap();
+        assert!(lines(&wide) < lines(&narrow));
+        browser.set_viewport_size(200, 600);
+        assert_eq!(lines(&browser.reflow().unwrap()), lines(&narrow));
+        assert!(wide.items().iter().any(|item| matches!(item, crate::rendering::DisplayItem::Text {color, style, ..} if color.rgba() == (255,0,0,255) && style.size == 20.0)));
+        #[cfg(feature = "liora")]
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [("log".to_string(), "once".to_string())]);
+        #[cfg(not(feature = "liora"))]
+        drop(rx);
+    }
+
     #[cfg(feature = "liora")]
     #[tokio::test]
     async fn runaway_script_reports_error_and_still_builds_styled_page() {
