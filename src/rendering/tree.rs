@@ -582,7 +582,7 @@ mod tests {
             }
         }
         let dom = crate::html::parser::Parser::new(
-            "<p>one <span>?</span> two</p><p>next</p>".into(),
+            "<p>one <span>\u{d070}</span> two</p><p>next</p>".into(),
         ).parse();
         let sheet = crate::css::parser::CssParser::new(
             "p { font-family: monospace; font-size: 10px; line-height: 1.5 } span { font-size: 30px; font-weight: 700; color: red }".into(),
@@ -596,7 +596,7 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(runs.len(), 4);
-        assert_eq!(runs[1].0, "?");
+        assert_eq!(runs[1].0, "\u{d070}");
         assert_eq!(runs[1].2.rgba(), (255, 0, 0, 255));
         assert_eq!(runs[1].3.size, 30.0);
         assert_eq!(runs[1].3.weight, 700);
