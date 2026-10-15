@@ -676,7 +676,7 @@ mod tests {
         assert!(updated.items().iter().any(|item| matches!(item,
             DisplayItem::Text { content, color, style, .. } if content == "updated" && color.rgba() == (0,0,255,255) && style.size == 24.0)));
         // Errors do not roll back successful preceding DOM changes.
-        assert!(browser.evaluate_script("target.setAttribute('style', 'color:#008000'); missingCall();", "partial.js").is_err());
+        assert!(browser.evaluate_script("target.setAttribute('style', 'color:green'); missingCall();", "partial.js").is_err());
         let partial = browser.reflow().unwrap();
         assert!(partial.items().iter().any(|item| matches!(item,
             DisplayItem::Text { content, color, .. } if content == "updated" && color.rgba() == (0,128,0,255))));

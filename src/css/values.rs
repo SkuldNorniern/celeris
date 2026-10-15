@@ -27,36 +27,15 @@ impl Color {
     }
 
     pub fn from_hex(hex: &str) -> Option<Self> {
-        if hex.starts_with('#') {
-            let hex = &hex[1..];
-            match hex.len() {
-                3 => {
-                    // Short hex: #RGB
-                    let r = u8::from_str_radix(&hex[0..1].repeat(2), 16).ok()?;
-                    let g = u8::from_str_radix(&hex[1..2].repeat(2), 16).ok()?;
-                    let b = u8::from_str_radix(&hex[2..3].repeat(2), 16).ok()?;
-                    Some(Self::new(r, g, b, 255))
-                }
-                6 => {
-                    // Full hex: #RRGGBB
-                    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                    Some(Self::new(r, g, b, 255))
-                }
-                8 => {
-                    // Full hex with alpha: #RRGGBBAA
-                    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                    let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-                    Some(Self::new(r, g, b, a))
-                }
-                _ => None,
-            }
-        } else {
-            None
-        }
+        let hex = hex.strip_prefix('#')?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        let channel = |start: usize, width: usize| {
+            u8::from_str_radix(&hex[start..start + width], 16).ok()
+                .map(|v| if width == 1 { v * 17 } else { v })
+        };
+        let width = match hex.len() { 3 | 4 => 1, 6 | 8 => 2, _ => return None };
+        let alpha = if hex.len() == width * 4 { channel(width * 3, width)? } else { 255 };
+        Some(Self::new(channel(0, width)?, channel(width, width)?, channel(width * 2, width)?, alpha))
     }
 
     pub fn from_named(name: &str) -> Option<Self> {
@@ -64,11 +43,18 @@ impl Color {
             "black" => Some(Self::new(0, 0, 0, 255)),
             "white" => Some(Self::new(255, 255, 255, 255)),
             "red" => Some(Self::new(255, 0, 0, 255)),
-            "green" => Some(Self::new(0, 255, 0, 255)),
+            "green" => Some(Self::new(0, 128, 0, 255)),
+            "lime" => Some(Self::new(0, 255, 0, 255)),
+            "silver" => Some(Self::new(192, 192, 192, 255)),
+            "maroon" => Some(Self::new(128, 0, 0, 255)),
+            "purple" => Some(Self::new(128, 0, 128, 255)),
+            "olive" => Some(Self::new(128, 128, 0, 255)),
+            "navy" => Some(Self::new(0, 0, 128, 255)),
+            "teal" => Some(Self::new(0, 128, 128, 255)),
             "blue" => Some(Self::new(0, 0, 255, 255)),
             "yellow" => Some(Self::new(255, 255, 0, 255)),
-            "cyan" => Some(Self::new(0, 255, 255, 255)),
-            "magenta" => Some(Self::new(255, 0, 255, 255)),
+            "cyan" | "aqua" => Some(Self::new(0, 255, 255, 255)),
+            "magenta" | "fuchsia" => Some(Self::new(255, 0, 255, 255)),
             "gray" | "grey" => Some(Self::new(128, 128, 128, 255)),
             "transparent" => Some(Self::new(0, 0, 0, 0)),
             _ => None,
@@ -126,5 +112,32 @@ impl Unit {
 impl Default for Unit {
     fn default() -> Self {
         Unit::Px
+    }
+}
+
+#[cfg(test)]
+mod color_tests {
+    use super::Color;
+
+    #[test]
+    fn hex_colors_expand_alpha_and_reject_non_ascii_without_panicking() {
+        assert_eq!(Color::from_hex("#0f08"), Some(Color::new(0, 255, 0, 136)));
+        assert_eq!(Color::from_hex("#aBc"), Some(Color::new(170, 187, 204, 255)));
+        assert_eq!(Color::from_hex("#AbCdEf80"), Some(Color::new(171, 205, 239, 128)));
+        assert_eq!(Color::from_hex("#008000"), Color::from_named("green"));
+        for invalid in ["#\u{d55c}", "#\u{e9}0", "#12g", "#12345", "#1234567", "#", "abcdef", "# 00000"] {
+            assert_eq!(Color::from_hex(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn basic_color_names_distinguish_green_from_lime_and_preserve_aliases() {
+        assert_eq!(Color::from_named("GREEN"), Some(Color::new(0, 128, 0, 255)));
+        assert_eq!(Color::from_named("lime"), Some(Color::new(0, 255, 0, 255)));
+        for (name, hex) in [("silver", "#c0c0c0"), ("maroon", "#800000"), ("purple", "#800080"),
+            ("olive", "#808000"), ("navy", "#000080"), ("teal", "#008080"),
+            ("aqua", "#00ffff"), ("fuchsia", "#ff00ff")] {
+            assert_eq!(Color::from_named(name), Color::from_hex(hex), "{name}");
+        }
     }
 }
