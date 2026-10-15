@@ -35,7 +35,7 @@ impl StyleEngine {
         type Rank = (bool, (u32, u32, u32), usize);
         let mut winners: HashMap<String, (Rank, Declaration)> = HashMap::new();
         let mut order = 0;
-        for rule in self.stylesheet.style_rules() {
+        for rule in self.stylesheet.rules() {
             let Rule::StyleRule {
                 selectors,
                 declarations,
