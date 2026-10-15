@@ -11,7 +11,7 @@ tokio-rustls = "0.26.1"
 webpki-roots = "0.26.7"
 # gzip/deflate decompression for HTTP responses
 flate2 = "1.0"
-liora = { git = "https://github.com/SkuldNorniern/liora", rev = "924c1d96988484fe0787ded9e6a98c33ab7ef6f8", optional = true }
+liora = { git = "https://github.com/SkuldNorniern/liora", rev = "f792de80cbfdcf8656d6ab315402e204d6ec9c8e", optional = true }
 
 [features]
 default = ["liora"]

@@ -212,6 +212,15 @@ impl Browser {
         Ok((display_list, self.extract_text_content(&root)))
     }
     
+    /// Execute a classic script against the retained page. Call `reflow` after
+    /// execution (including errors, which can follow partial DOM mutations).
+    /// This does not dispatch events or run an asynchronous browser event loop.
+    pub fn evaluate_script(&mut self, source: &str, origin: &str) -> Result<(), String> {
+        if self.page.is_none() { return Err("No loaded document".into()); }
+        if !self.config.enable_javascript { return Err("JavaScript is disabled".into()); }
+        self.script.run_script(source, origin)
+    }
+
     pub fn extract_text_content(&self, node: &dom::Node) -> String {
         let mut text = String::new();
         self.extract_text_content_recursive(node, &mut text);
@@ -639,6 +648,44 @@ enum CssSource {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "liora")]
+    #[tokio::test]
+    async fn live_script_mutations_reach_initial_and_subsequent_frames() {
+        use crate::rendering::DisplayItem;
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        assert!(browser.evaluate_script("console.log('no page');", "test").is_err());
+        let (initial, text) = browser.load_html(r#"
+            <html><head><style>.active{color:red;font-size:32px} .later{color:blue;font-size:24px}</style></head>
+            <body><p id="target">Original</p><script>
+                var target = document.getElementById('target');
+                target.setAttribute('class', 'active');
+                target.insertAdjacentText('beforeend', 'added');
+                console.log('once');
+            </script></body></html>
+        "#, "https://fixture.invalid/").await.unwrap();
+        assert!(text.contains("added"));
+        assert_eq!(rx.try_recv().unwrap().1, "once");
+        assert!(initial.items().iter().any(|item| matches!(item,
+            DisplayItem::Text { content, color, style, .. } if content == "added" && color.rgba() == (255,0,0,255) && style.size == 32.0)));
+        browser.evaluate_script("target.setAttribute('class', 'later'); target.insertAdjacentText('afterbegin', 'updated');", "later.js").unwrap();
+        let updated = browser.reflow().unwrap();
+        assert!(updated.items().iter().any(|item| matches!(item,
+            DisplayItem::Text { content, color, style, .. } if content == "updated" && color.rgba() == (0,0,255,255) && style.size == 24.0)));
+        // Errors do not roll back successful preceding DOM changes.
+        assert!(browser.evaluate_script("target.setAttribute('style', 'color:#008000'); missingCall();", "partial.js").is_err());
+        let partial = browser.reflow().unwrap();
+        assert!(partial.items().iter().any(|item| matches!(item,
+            DisplayItem::Text { content, color, .. } if content == "updated" && color.rgba() == (0,128,0,255))));
+        browser.set_viewport_size(200, 600);
+        assert!(browser.reflow().unwrap().items().iter().any(|item| matches!(item,
+            DisplayItem::Text { content, .. } if content == "updated")));
+        assert!(rx.try_recv().is_err(), "reflow must not replay scripts");
+    }
+
     #[tokio::test]
     async fn supplied_html_uses_the_document_pipeline_without_a_main_request() {
         let mut browser = super::Browser::new(super::BrowserConfig {

@@ -515,7 +515,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "liora"
 version = "0.1.0"
-source = "git+https://github.com/SkuldNorniern/liora?rev=924c1d96988484fe0787ded9e6a98c33ab7ef6f8#924c1d96988484fe0787ded9e6a98c33ab7ef6f8"
+source = "git+https://github.com/SkuldNorniern/liora?rev=f792de80cbfdcf8656d6ab315402e204d6ec9c8e#f792de80cbfdcf8656d6ab315402e204d6ec9c8e"
 dependencies = [
  "inksac",
  "lamina",

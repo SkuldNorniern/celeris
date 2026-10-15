@@ -2,8 +2,8 @@
 //! which JavaScript engine runs behind it is a build choice.
 //!
 //! - `liora` (default): Liora. Each page gets one realm its scripts share,
-//!   with `window` and `self` naming the global object. No DOM bindings
-//!   yet, so scripts that touch `document` fail and are logged.
+//!   with `window` and `self` naming the global object and initial live
+//!   document lookup, attribute and text-insertion methods.
 //! - `legacy-js`: the old built-in evaluator, kept until Liora has DOM host objects.
 //! - neither: scripts are skipped.
 
@@ -12,6 +12,9 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 
 use crate::dom;
+
+#[cfg(feature = "liora")]
+mod dom_host;
 
 /// `(level, message)` pairs from `console.*`.
 pub type ConsoleSender = Sender<(String, String)>;
@@ -74,12 +77,15 @@ fn plain(text: &str) -> String {
 mod liora_engine {
     use super::{ConsoleSender, ScriptEngine, plain};
     use liora::host::HostHooks;
+    use super::{dom_host::DocumentHost, dom, Rc, RefCell};
+    use liora::runtime::{Heap, Value};
 
     use liora::realm::Realm;
 
     pub struct LioraEngine {
         console: Option<ConsoleSender>,
         realm: Realm,
+        document: Option<Rc<DocumentHost>>,
         interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     }
 
@@ -88,6 +94,7 @@ mod liora_engine {
             Self {
                 console: None,
                 realm: page_realm(),
+                document: None,
                 interrupt: None,
             }
         }
@@ -108,9 +115,15 @@ mod liora_engine {
 
     struct ConsoleHost {
         console: Option<ConsoleSender>,
+        document: Option<Rc<DocumentHost>>,
     }
 
     impl HostHooks for ConsoleHost {
+        fn call(&self, binding: u32, this: &Value, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
+            self.document.as_ref().ok_or_else(|| Value::String("TypeError: document is unavailable".into()))?
+                .call(binding, this, args, heap)
+        }
+
         fn print(&self, args: &[&str]) {
             let message = args.join(" ");
             log::info!(target: "console", "{}", message);
@@ -127,6 +140,7 @@ mod liora_engine {
         }
 
         fn begin_page(&mut self) {
+            self.document = None;
             self.realm = page_realm();
             self.realm.set_interrupt_flag(self.interrupt.clone());
         }
@@ -134,11 +148,16 @@ mod liora_engine {
         fn run_script(&mut self, source: &str, origin: &str) -> Result<(), String> {
             let host = ConsoleHost {
                 console: self.console.clone(),
+                document: self.document.clone(),
             };
             // A realm runs page code on the interpreter only.
             self.realm
                 .run_script(&host, source)
                 .map_err(|e| format!("{}: {}", origin, plain(&e.to_string())))
+        }
+
+        fn bind_document(&mut self, document: Rc<RefCell<dom::Node>>) {
+            self.document = Some(Rc::new(DocumentHost::install(&mut self.realm, document)));
         }
 
         fn set_console_sender(&mut self, sender: ConsoleSender) {
@@ -205,6 +224,9 @@ impl ScriptEngine for NoScript {
 
     fn set_console_sender(&mut self, _sender: ConsoleSender) {}
 }
+
+#[cfg(all(test, feature = "liora"))]
+mod dom_host_tests;
 
 #[cfg(test)]
 mod tests {

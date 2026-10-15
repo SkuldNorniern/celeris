@@ -71,6 +71,10 @@ impl Node {
         &self.node_type
     }
 
+    pub(crate) fn node_type_mut(&mut self) -> &mut NodeType {
+        &mut self.node_type
+    }
+
     pub fn children(&self) -> &[Node] {
         &self.children
     }
