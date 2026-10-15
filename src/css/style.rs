@@ -98,6 +98,14 @@ impl StyleEngine {
             })
             .cloned()
             .collect();
+        // The UA default belongs to the pre element itself and overrides an
+        // inherited value. Author declarations on pre still take precedence.
+        if node.is_element("pre") && !winners.contains_key("white-space") {
+            styles.retain(|d| d.property != "white-space");
+            styles.push(Declaration {
+                property: "white-space".into(), value: super::Value::Keyword("pre".into()), important: false,
+            });
+        }
         let mut matched: Vec<_> = winners.into_values().collect();
         matched.sort_by_key(|(rank, _)| rank.2);
         styles.extend(matched.into_iter().map(|(_, declaration)| declaration));

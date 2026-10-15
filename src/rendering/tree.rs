@@ -33,7 +33,7 @@ fn is_inline(node: &crate::dom::Node) -> bool {
 
 /// A stretch of text with one style, from flattening an inline run.
 enum Piece {
-    Text { text: String, href: Option<String>, style: Arc<TextStyle>, color: super::Color },
+    Text { text: String, preserve: bool, href: Option<String>, style: Arc<TextStyle>, color: super::Color },
     Break,
 }
 
@@ -52,6 +52,7 @@ fn flatten_inline(node: &crate::dom::Node, styled: &StyledNode, href: Option<&st
             } else { computed.color.clone() };
             out.push(Piece::Text {
                 text: entities::decode_html_entities(text),
+                preserve: styled.style_for(node, "white-space").is_some_and(|d| matches!(&d.value, crate::css::Value::Keyword(value) if value.eq_ignore_ascii_case("pre"))),
                 href: href.map(str::to_string),
                 style: Arc::new(TextStyle::from(&computed)),
                 color,
@@ -107,7 +108,7 @@ fn layout_inline(
     let mut used = false;
     let mut space = false;
     for piece in pieces {
-        let (text, href, style, color) = match piece {
+        let (text, preserve, href, style, color) = match piece {
             Piece::Break => {
                 line_y += current_height;
                 current_height = line_height;
@@ -118,9 +119,43 @@ fn layout_inline(
                 used = true;
                 continue;
             }
-            Piece::Text { text, href, style, color } => (text, href, style, color),
+            Piece::Text { text, preserve, href, style, color } => (text, preserve, href, style, color),
         };
         let space_width = (width("a a", style) - width("aa", style)).max(0.0);
+        if *preserve {
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            for segment in normalized.split_inclusive(['\n', '\t']) {
+                let run = segment.strip_suffix(['\n', '\t']).unwrap_or(segment);
+                let run_ascent = style.size * 0.8;
+                if run_ascent > ascent {
+                    for f in &mut fragments[line_start..] { f.y += run_ascent - ascent; }
+                    ascent = run_ascent;
+                }
+                current_height = current_height.max(style.line_height).max(ascent + style.size * 0.2);
+                used = true;
+                if !run.is_empty() {
+                    let advance = width(run, style);
+                    fragments.push(Fragment {
+                        text: run.into(), x: cursor, y: line_y + ascent - run_ascent,
+                        width: advance, href: href.clone(), style: style.clone(), color: color.clone(),
+                    });
+                    cursor += advance;
+                }
+                if segment.ends_with('\t') {
+                    // Default tab stops are eight space advances from line start.
+                    let stop = (space_width * 8.0).max(1.0);
+                    cursor = x + (((cursor - x) / stop).floor() + 1.0) * stop;
+                } else if segment.ends_with('\n') {
+                    line_y += current_height;
+                    current_height = line_height;
+                    ascent = 0.0;
+                    line_start = fragments.len();
+                    cursor = x;
+                }
+            }
+            space = false;
+            continue;
+        }
         if text.starts_with(char::is_whitespace) { space = true; }
         let mut current: Option<usize> = None;
         for word in text.split_whitespace() {
@@ -551,6 +586,42 @@ impl RenderNode {
 mod tests {
     use super::*;
     use crate::rendering::DisplayItem;
+
+    #[test]
+    fn preformatted_code_keeps_lines_indentation_tabs_and_inline_styles() {
+        let dom = crate::html::parser::Parser::new("<pre>if yes:\n  <span>print('ok')</span>\n\tend</pre>".into()).parse();
+        let sheet = crate::css::parser::CssParser::new("pre {font-size:16px} span {color:red}".into()).parse();
+        let styled = crate::css::style::StyleEngine::new(sheet).apply_styles(dom.root().unwrap());
+        let mut engine = crate::rendering::layout::LayoutEngine::new(80,600);
+        let list = RenderTree::build_from_styled_node(&styled,0.0,0.0,&mut engine).build_display_list();
+        let runs: Vec<_> = list.items().iter().filter_map(|item| match item {
+            DisplayItem::Text {content,x,y,color,..} => Some((content.as_str(),*x,*y,color.rgba())),_=>None,
+        }).collect();
+        assert_eq!(runs.iter().map(|r|r.0).collect::<Vec<_>>(), ["if yes:","  ","print('ok')","end"]);
+        assert!(runs[1].2 > runs[0].2);
+        assert_eq!(runs[1].2,runs[2].2);
+        assert!(runs[2].1 > runs[1].1);
+        assert_eq!(runs[2].3,(255,0,0,255));
+        assert!(runs[3].2 > runs[2].2);
+        assert!((runs[3].1-runs[0].1-8.0*16.0*0.55).abs()<0.1);
+    }
+
+    #[test]
+    fn author_white_space_overrides_pre_default_and_inherits_to_spans() {
+        for (html,css,expected) in [
+            ("<pre>a\n  <span>b</span></pre>","pre{white-space:normal}",vec!["a","b"]),
+            ("<div>a\n  <span>b</span></div>","div{white-space:pre}",vec!["a","  ","b"]),
+        ] {
+            let dom = crate::html::parser::Parser::new(html.into()).parse();
+            let sheet = crate::css::parser::CssParser::new(css.into()).parse();
+            let styled=crate::css::style::StyleEngine::new(sheet).apply_styles(dom.root().unwrap());
+            let mut engine=crate::rendering::layout::LayoutEngine::new(800,600);
+            let list=RenderTree::build_from_styled_node(&styled,0.0,0.0,&mut engine).build_display_list();
+            let runs:Vec<_>=list.items().iter().filter_map(|i|match i{DisplayItem::Text{content,y,..}=>Some((content.as_str(),*y)),_=>None}).collect();
+            assert_eq!(runs.iter().map(|r|r.0).collect::<Vec<_>>(),expected);
+            if css.contains("normal") { assert_eq!(runs[0].1,runs[1].1); } else { assert!(runs[1].1>runs[0].1); }
+        }
+    }
 
     #[test]
     fn stylesheet_colors_reach_paint_and_hidden_images_are_not_emitted() {
