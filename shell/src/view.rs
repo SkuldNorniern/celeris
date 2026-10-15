@@ -81,7 +81,7 @@ pub fn theme(family: &str) -> Theme {
 pub fn content_height(list: &DisplayList) -> f32 {
     list.items().iter().fold(0.0f32, |max, item| {
         let bottom = match item {
-            DisplayItem::Text { y, .. } => *y + LINE,
+            DisplayItem::Text { y, style, .. } => *y + style.line_height.max(style.size),
             DisplayItem::Rectangle { y, height, .. }
             | DisplayItem::Image { y, height, .. }
             | DisplayItem::Button { y, height, .. }
@@ -228,12 +228,17 @@ fn paint_item(
             x,
             y,
             color: c,
+            style,
         } => {
-            if !visible(*y, LINE) || looks_like_code(content) {
+            if !visible(*y, style.line_height.max(style.size)) || looks_like_code(content) {
                 return Ok(());
             }
             let (r, g, b, alpha) = c.rgba();
-            draw::text(ctx, content, *x, *y, font, Color::rgba(r, g, b, alpha))
+            let font = Font::new(&font.family, style.size).with_weight(
+                if style.weight >= 600 { aurea::render::FontWeight::Bold }
+                else { aurea::render::FontWeight::Normal }
+            );
+            draw::text(ctx, content, *x, *y, &font, Color::rgba(r, g, b, alpha))
         }
         DisplayItem::Image {
             x,

@@ -192,6 +192,11 @@ impl LayoutEngine {
         self.measure = measure;
     }
 
+    /// Width using the font settings passed to the painter.
+    pub fn styled_text_width(&self, text: &str, style: &super::TextStyle) -> f32 {
+        self.measure.width_styled(text, style)
+    }
+
     /// Width of `text` at `font_size`, by the embedder's measure.
     pub fn text_width(&self, text: &str, font_size: f32) -> f32 {
         self.measure.width(text, font_size)
@@ -484,7 +489,7 @@ impl LayoutEngine {
                                 None
                             }
                         }).collect();
-                    } else if let Value::Keyword(kw) = &decl.value {
+                    } else if let Value::Keyword(kw) | Value::String(kw) = &decl.value {
                         font_family = vec![kw.clone()];
                     }
                 }
@@ -503,11 +508,18 @@ impl LayoutEngine {
                     }
                 }
                 "line-height" => {
-                    if let Value::Length(val, _) = &decl.value {
-                        line_height = LineHeight::Length(*val);
+                    if let Value::Length(val, unit) = &decl.value {
+                        line_height = match unit {
+                            Unit::Em => LineHeight::Number(*val),
+                            Unit::Percent => LineHeight::Number(*val / 100.0),
+                            Unit::Rem => LineHeight::Length(*val * 16.0),
+                            _ => LineHeight::Length(*val),
+                        };
                     } else if let Value::Keyword(kw) = &decl.value {
                         if kw.to_lowercase() == "normal" {
                             line_height = LineHeight::Normal;
+                        } else if let Ok(n) = kw.parse::<f32>() {
+                            if n >= 0.0 { line_height = LineHeight::Number(n); }
                         }
                     }
                 }
@@ -707,6 +719,7 @@ impl LayoutEngine {
                                 x: text_x,
                                 y: current_y, // Use current_y for proper positioning
                                 color: style.color.clone(),
+                                style: std::sync::Arc::new(super::TextStyle::from(style)),
                             });
                             // Update current_y for text (add line height)
                             current_y += line_height;
@@ -838,7 +851,8 @@ impl LayoutEngine {
                                 content: decoded,
                                 x,
                                 y,
-                                color: Color { r: 0, g: 0, b: 0, a: 255 },
+                                color: style.color.clone(),
+                                style: std::sync::Arc::new(super::TextStyle::from(style)),
                             });
                         }
                     }
@@ -905,7 +919,8 @@ impl LayoutEngine {
                                         content: decoded.clone(),
                                         x: current_x,
                                         y: inline_y, // Use inline_y which includes margin
-                                        color: Color { r: 0, g: 0, b: 0, a: 255 },
+                                        color: child_computed.color.clone(),
+                                        style: std::sync::Arc::new(super::TextStyle::from(&child_computed)),
                                     });
                                     current_x += decoded.len() as f32 * char_width;
                                 }

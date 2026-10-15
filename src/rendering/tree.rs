@@ -1,5 +1,6 @@
 use crate::css::style::StyledNode;
-use super::DisplayList;
+use super::{DisplayList, TextStyle};
+use std::sync::Arc;
 
 /// Elements whose content is never painted.
 const NOT_RENDERED: &[&str] = &[
@@ -32,21 +33,28 @@ fn is_inline(node: &crate::dom::Node) -> bool {
 
 /// A stretch of text with one style, from flattening an inline run.
 enum Piece {
-    Text { text: String, href: Option<String> },
+    Text { text: String, href: Option<String>, style: Arc<TextStyle>, color: super::Color },
     Break,
 }
 
 /// Flattens inline content into pieces, links passing their `href` down.
-fn flatten_inline(node: &crate::dom::Node, styled: &StyledNode, href: Option<&str>, out: &mut Vec<Piece>) {
+fn flatten_inline(node: &crate::dom::Node, styled: &StyledNode, href: Option<&str>, engine: &crate::rendering::layout::LayoutEngine, out: &mut Vec<Piece>) {
     if styled.style_for(node, "display").is_some_and(|d| matches!(&d.value, crate::css::Value::Keyword(value) if value.eq_ignore_ascii_case("none"))) {
         return;
     }
     match node.node_type() {
         crate::dom::NodeType::Text(text) => {
             use crate::html::entities;
+            let child = styled.child(node.clone());
+            let computed = engine.compute_style(&child);
+            let color = if href.is_some() && child.get_style("color").is_none() {
+                LINK_COLOR
+            } else { computed.color.clone() };
             out.push(Piece::Text {
                 text: entities::decode_html_entities(text),
                 href: href.map(str::to_string),
+                style: Arc::new(TextStyle::from(&computed)),
+                color,
             });
         }
         crate::dom::NodeType::Element { tag_name, .. } => {
@@ -61,7 +69,7 @@ fn flatten_inline(node: &crate::dom::Node, styled: &StyledNode, href: Option<&st
             let own = if tag == "a" { node.get_attribute("href") } else { None };
             let href = own.or(href);
             for child in node.children() {
-                flatten_inline(child, styled, href, out);
+                flatten_inline(child, styled, href, engine, out);
             }
         }
         _ => {}
@@ -76,6 +84,8 @@ pub struct Fragment {
     pub y: f32,
     pub width: f32,
     pub href: Option<String>,
+    pub style: Arc<TextStyle>,
+    pub color: super::Color,
 }
 
 /// Lays inline pieces out in lines from (`x`, `y`) up to `right`. Returns
@@ -85,71 +95,85 @@ fn layout_inline(
     x: f32,
     y: f32,
     right: f32,
-    width: &dyn Fn(&str) -> f32,
+    width: &dyn Fn(&str, &TextStyle) -> f32,
     line_height: f32,
 ) -> (Vec<Fragment>, f32) {
-    // A space as wide as the font makes it; some measures drop a lone one.
-    let space_width = {
-        let measured = width("a a") - width("aa");
-        if measured > 0.0 { measured } else { width("n") * 0.5 }
-    };
     let mut fragments: Vec<Fragment> = Vec::new();
     let mut cursor = x;
     let mut line_y = y;
+    let mut current_height = line_height;
+    let mut ascent = 0.0f32;
+    let mut line_start = 0;
     let mut used = false;
-    // Whether a space is owed before the next word on this line.
     let mut space = false;
     for piece in pieces {
-        let (text, href) = match piece {
+        let (text, href, style, color) = match piece {
             Piece::Break => {
-                line_y += line_height;
+                line_y += current_height;
+                current_height = line_height;
+                ascent = 0.0;
+                line_start = fragments.len();
                 cursor = x;
                 space = false;
                 used = true;
                 continue;
             }
-            Piece::Text { text, href } => (text, href),
+            Piece::Text { text, href, style, color } => (text, href, style, color),
         };
-        if text.starts_with(char::is_whitespace) {
-            space = true;
-        }
-        // Fragments of this piece on the current line, by index of start.
+        let space_width = (width("a a", style) - width("aa", style)).max(0.0);
+        if text.starts_with(char::is_whitespace) { space = true; }
         let mut current: Option<usize> = None;
         for word in text.split_whitespace() {
-            let word_width = width(word);
+            let word_width = width(word, style);
             let mut gap = if space && cursor > x { space_width } else { 0.0 };
-            if cursor > x && cursor + gap + word_width > right {
-                line_y += line_height;
+            let end = current.map_or(cursor + gap + word_width, |i| {
+                let fragment: &Fragment = &fragments[i];
+                let separator = if gap > 0.0 { " " } else { "" };
+                fragment.x + width(&format!("{}{separator}{word}", fragment.text), style)
+            });
+            if cursor > x && end > right {
+                line_y += current_height;
+                current_height = line_height;
+                ascent = 0.0;
+                line_start = fragments.len();
                 cursor = x;
                 gap = 0.0;
                 current = None;
             }
+            // Rune draws text at y + 0.8 * size. Align that baseline across
+            // differently sized runs and reserve enough height for the line.
+            let run_ascent = style.size * 0.8;
+            if run_ascent > ascent {
+                for f in &mut fragments[line_start..] { f.y += run_ascent - ascent; }
+                ascent = run_ascent;
+            }
+            current_height = current_height.max(style.line_height).max(ascent + style.size * 0.2);
             used = true;
             match current.and_then(|i| fragments.get_mut(i)) {
                 Some(fragment) => {
-                    if gap > 0.0 {
-                        fragment.text.push(' ');
-                    }
+                    if gap > 0.0 { fragment.text.push(' '); }
                     fragment.text.push_str(word);
-                    fragment.width += gap + word_width;
+                    // Measure the whole run: kerning and shaping are not
+                    // additive over independently measured words.
+                    fragment.width = width(&fragment.text, style);
+                    cursor = fragment.x + fragment.width;
                 }
                 None => {
                     fragments.push(Fragment {
-                        text: word.to_string(),
-                        x: cursor + gap,
-                        y: line_y,
-                        width: word_width,
-                        href: href.clone(),
+                        text: word.to_string(), x: cursor + gap,
+                        y: line_y + ascent - run_ascent,
+                        width: word_width, href: href.clone(),
+                        style: style.clone(), color: color.clone(),
                     });
                     current = Some(fragments.len() - 1);
+                    cursor += gap + word_width;
                 }
             }
-            cursor += gap + word_width;
             space = true;
         }
         space = text.ends_with(char::is_whitespace) || (space && text.trim().is_empty());
     }
-    let height = if used { line_y - y + line_height } else { 0.0 };
+    let height = if used { line_y - y + current_height } else { 0.0 };
     (fragments, height)
 }
 
@@ -212,6 +236,7 @@ pub struct RenderNode {
     /// Lines of the inline content directly inside this block.
     fragments: Vec<Fragment>,
     text_color: super::Color,
+    text_style: Option<Arc<TextStyle>>,
     hidden: bool,
 }
 
@@ -249,6 +274,8 @@ impl RenderTree {
     ) -> f32 {
         let computed = layout_engine.compute_style(styled_node);
         render_node.text_color = computed.color.clone();
+        let text_style = Arc::new(TextStyle::from(&computed));
+        render_node.text_style = Some(text_style.clone());
         let line_height = match computed.line_height {
             crate::rendering::layout::LineHeight::Normal => computed.font_size * 1.5,
             crate::rendering::layout::LineHeight::Number(n) => computed.font_size * n,
@@ -267,7 +294,7 @@ impl RenderTree {
                 use crate::html::entities;
                 let decoded = entities::decode_html_entities(&collapsed);
                 let size = computed.font_size;
-                let measure = |t: &str| layout_engine.text_width(t, size);
+                let measure = |t: &str| layout_engine.styled_text_width(t, &text_style);
                 let lines = wrap_text(&decoded, (right_edge - x).max(size), &measure);
                 let width = lines.iter().map(|l| measure(l)).fold(0.0f32, f32::max);
                 let height = lines.len() as f32 * line_height;
@@ -319,10 +346,9 @@ impl RenderTree {
                 }
                 let mut pieces = Vec::new();
                 for child in &children[start..i] {
-                    flatten_inline(child, styled_node, None, &mut pieces);
+                    flatten_inline(child, styled_node, None, layout_engine, &mut pieces);
                 }
-                let size = computed.font_size;
-                let measure = |t: &str| layout_engine.text_width(t, size);
+                let measure = |t: &str, style: &TextStyle| layout_engine.styled_text_width(t, style);
                 let (fragments, height) =
                     layout_inline(&pieces, content_x, current_y, right, &measure, line_height);
                 for f in &fragments {
@@ -374,6 +400,7 @@ impl RenderNode {
             line_height: 0.0,
             fragments: Vec::new(),
             text_color: TEXT_COLOR,
+            text_style: None,
             hidden: false,
         }
     }
@@ -408,6 +435,7 @@ impl RenderNode {
                         x: self.bounds.x,
                         y: self.bounds.y + i as f32 * self.line_height,
                         color: self.text_color.clone(),
+                        style: self.text_style.clone().expect("laid out text has a style"),
                     });
                 }
             }
@@ -486,14 +514,12 @@ impl RenderNode {
                 }
                 
                 for f in &self.fragments {
-                    let color = if f.href.is_some() && self.node.get_style("color").is_none() {
-                        LINK_COLOR
-                    } else { self.text_color.clone() };
                     display_list.add_item(super::DisplayItem::Text {
                         content: f.text.clone(),
                         x: f.x,
                         y: f.y,
-                        color,
+                        color: f.color.clone(),
+                        style: f.style.clone(),
                     });
                     if let Some(href) = &f.href {
                         display_list.add_item(super::DisplayItem::Link {
@@ -501,7 +527,7 @@ impl RenderNode {
                             x: f.x,
                             y: f.y,
                             width: f.width,
-                            height: self.line_height,
+                            height: f.style.line_height.max(f.style.size),
                         });
                     }
                 }
@@ -543,6 +569,54 @@ mod tests {
         }).collect();
         assert_eq!(painted, [("colored", (255, 0, 0, 255))]);
         assert!(!list.items().iter().any(|item| matches!(item, DisplayItem::Image { .. })));
+    }
+
+    #[test]
+    fn inline_styles_reach_measurement_paint_and_line_boxes() {
+        struct Measure;
+        impl super::super::TextMeasure for Measure {
+            fn width(&self, _: &str, _: f32) -> f32 { panic!("lost font metadata") }
+            fn width_styled(&self, text: &str, style: &TextStyle) -> f32 {
+                assert_eq!(style.families, ["monospace"]);
+                text.chars().count() as f32 * style.size
+            }
+        }
+        let dom = crate::html::parser::Parser::new(
+            "<p>one <span>?</span> two</p><p>next</p>".into(),
+        ).parse();
+        let sheet = crate::css::parser::CssParser::new(
+            "p { font-family: monospace; font-size: 10px; line-height: 1.5 } span { font-size: 30px; font-weight: 700; color: red }".into(),
+        ).parse();
+        let styled = crate::css::style::StyleEngine::new(sheet).apply_styles(dom.root().unwrap());
+        let mut engine = crate::rendering::layout::LayoutEngine::new(800, 600);
+        engine.set_text_measure(Arc::new(Measure));
+        let list = RenderTree::build_from_styled_node(&styled, 0.0, 0.0, &mut engine).build_display_list();
+        let runs: Vec<_> = list.items().iter().filter_map(|item| match item {
+            DisplayItem::Text { content, y, color, style, .. } => Some((content.as_str(), *y, color, style)),
+            _ => None,
+        }).collect();
+        assert_eq!(runs.len(), 4);
+        assert_eq!(runs[1].0, "?");
+        assert_eq!(runs[1].2.rgba(), (255, 0, 0, 255));
+        assert_eq!(runs[1].3.size, 30.0);
+        assert_eq!(runs[1].3.weight, 700);
+        assert_eq!(runs[1].3.line_height, 45.0);
+        assert_eq!(runs[0].1 + runs[0].3.size * 0.8, runs[1].1 + runs[1].3.size * 0.8);
+        assert!(runs[3].1 >= runs[1].1 + 45.0);
+    }
+
+    #[test]
+    fn large_inline_text_wraps_with_its_own_measurement() {
+        let dom = crate::html::parser::Parser::new("<p>a <span>big big</span></p>".into()).parse();
+        let sheet = crate::css::parser::CssParser::new("span { font-size: 40px }".into()).parse();
+        let styled = crate::css::style::StyleEngine::new(sheet).apply_styles(dom.root().unwrap());
+        let mut engine = crate::rendering::layout::LayoutEngine::new(100, 600);
+        let list = RenderTree::build_from_styled_node(&styled, 0.0, 0.0, &mut engine).build_display_list();
+        let ys: Vec<_> = list.items().iter().filter_map(|item| match item {
+            DisplayItem::Text { content, y, .. } if content == "big" => Some(*y), _ => None,
+        }).collect();
+        assert_eq!(ys.len(), 2);
+        assert!(ys[1] >= ys[0] + 60.0);
     }
 
     fn texts(html: &str, viewport_width: u32) -> Vec<(String, f32)> {

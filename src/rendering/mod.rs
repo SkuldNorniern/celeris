@@ -15,6 +15,41 @@ use std::sync::Arc;
 pub trait TextMeasure: Send + Sync {
     /// Width of `text` in pixels at `font_size`.
     fn width(&self, text: &str, font_size: f32) -> f32;
+
+    /// Embedders can use the same family and weight as their painter.
+    fn width_styled(&self, text: &str, style: &TextStyle) -> f32 {
+        self.width(text, style.size)
+    }
+}
+
+/// Font settings shared by layout and the embedder's text painter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextStyle {
+    pub families: Vec<String>,
+    pub size: f32,
+    pub weight: u16,
+    pub line_height: f32,
+}
+
+impl From<&layout::ComputedStyle> for TextStyle {
+    fn from(style: &layout::ComputedStyle) -> Self {
+        use layout::{FontWeight, LineHeight};
+        Self {
+            families: style.font_family.clone(),
+            size: style.font_size,
+            weight: match style.font_weight {
+                FontWeight::Bold | FontWeight::Bolder => 700,
+                FontWeight::Lighter => 300,
+                FontWeight::Number(n) => n,
+                FontWeight::Normal => 400,
+            },
+            line_height: match style.line_height {
+                LineHeight::Normal => style.font_size * 1.5,
+                LineHeight::Number(n) => style.font_size * n,
+                LineHeight::Length(h) => h,
+            },
+        }
+    }
 }
 
 /// A guess from character count, for when nothing better is given.
@@ -53,6 +88,7 @@ pub enum DisplayItem {
         x: f32,
         y: f32,
         color: Color,
+        style: Arc<TextStyle>,
     },
     Rectangle {
         x: f32,
@@ -87,7 +123,7 @@ pub enum DisplayItem {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Color {
     r: u8,
     g: u8,
