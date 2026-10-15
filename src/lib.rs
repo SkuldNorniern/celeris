@@ -610,6 +610,37 @@ enum CssSource {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "liora")]
+    #[tokio::test]
+    async fn runaway_script_reports_error_and_still_builds_styled_page() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut request = [0; 4096];
+            stream.read(&mut request).unwrap();
+            let body = "<html><head><style>p { font-size: 32px; line-height: 2; color: red }</style></head><body><script>while (true) {}</script><script>console.log('continued');</script><p>Visible</p></body></html>";
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let (list, _) = browser.load_url(&format!("http://{address}/")).await.unwrap();
+        server.join().unwrap();
+        let messages: Vec<_> = rx.try_iter().collect();
+        assert!(messages.iter().any(|(level, message)| level == "error" && message.contains("inline script") && message.contains("instruction limit exceeded")));
+        assert!(messages.iter().any(|(level, message)| level == "log" && message == "continued"));
+        assert!(list.items().iter().any(|item| matches!(item,
+            crate::rendering::DisplayItem::Text { content, color, style, .. }
+            if content == "Visible" && color.rgba() == (255, 0, 0, 255)
+                && style.size == 32.0 && style.line_height == 64.0
+        )));
+    }
+
     use super::*;
 
     #[test]

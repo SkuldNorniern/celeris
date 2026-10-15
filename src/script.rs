@@ -88,9 +88,12 @@ mod liora_engine {
         }
     }
 
+    const PAGE_SCRIPT_STEPS: u64 = 5_000_000;
+
     /// A realm whose global object is also `window`, `self` and friends.
     fn page_realm() -> Realm {
         let mut realm = Realm::new();
+        realm.set_instruction_limit(Some(PAGE_SCRIPT_STEPS));
         let global = realm.global();
         for name in ["window", "self", "frames", "parent", "top"] {
             realm.set_global(name, global.clone());
