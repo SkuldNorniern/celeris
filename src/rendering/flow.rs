@@ -778,7 +778,15 @@ impl<'a> Context<'a> {
                     "svg" => node.get_attribute("viewBox").or_else(|| node.get_attribute("viewbox")).and_then(|vb| {
                         let n: Vec<f32> = vb.split([' ', ',']).filter_map(|p| p.parse().ok()).collect();
                         (n.len() == 4 && n[2] > 0.0 && n[3] > 0.0).then(|| (n[2], n[3]))
-                    }).map(|(w, h)| if css_w.is_none() && css_h.is_none() && attr("width").is_none() && attr("height").is_none() { (300.0, 300.0 * h / w) } else { (w, h) }),
+                    }).map(|(w, h)| {
+                        // Only a view box: as wide as the containing block, like a block image.
+                        if css_w.is_none() && css_h.is_none() && attr("width").is_none() && attr("height").is_none() {
+                            let fill = if cb > 0.0 && cb < INFINITE { cb } else { 300.0 };
+                            (fill, fill * h / w)
+                        } else {
+                            (w, h)
+                        }
+                    }),
                     _ => Some((300.0, 150.0)),
                 });
                 let (aw, ah) = (attr("width"), attr("height"));

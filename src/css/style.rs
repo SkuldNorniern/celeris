@@ -322,6 +322,113 @@ fn cascade_node<'a>(node: &'a Node, ancestors: &mut Vec<&'a Node>, index: &RuleI
     ancestors.pop();
 }
 
+thread_local! {
+    /// Selector lists inside `:not()`, `:is()` and `:where()`, parsed once.
+    static INNER_SELECTORS: std::cell::RefCell<HashMap<String, Vec<Selector>>> = Default::default();
+}
+
+/// Whether a pseudo-class holds for `node`. User-action states (`:hover`,
+/// `:focus`, ...) never do on a page nobody interacts with yet.
+fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let (head, argument) = match lower.split_once('(') {
+        Some((head, rest)) => (head, Some(rest.strip_suffix(')').unwrap_or(rest).trim())),
+        None => (lower.as_str(), None),
+    };
+    let siblings = || -> Vec<&Node> {
+        ancestors
+            .last()
+            .map(|parent| parent.children().iter().filter(|c| matches!(c.node_type(), NodeType::Element { .. })).collect())
+            .unwrap_or_default()
+    };
+    let tag = match node.node_type() {
+        NodeType::Element { tag_name, .. } => tag_name.to_ascii_lowercase(),
+        _ => return false,
+    };
+    let position = |same_type: bool, from_end: bool| -> Option<(usize, usize)> {
+        let all = siblings();
+        let list: Vec<&Node> = all.into_iter().filter(|c| !same_type || c.is_element(&tag)).collect();
+        let index = list.iter().position(|c| c.id() == node.id())?;
+        Some(if from_end { (list.len() - index, list.len()) } else { (index + 1, list.len()) })
+    };
+    match head {
+        "root" => node.is_element("html") && ancestors.iter().all(|a| a.is_element("#document")),
+        "link" | "any-link" => tag == "a" && node.get_attribute("href").is_some(),
+        "first-child" => position(false, false).is_some_and(|(i, _)| i == 1),
+        "last-child" => position(false, true).is_some_and(|(i, _)| i == 1),
+        "only-child" => position(false, false).is_some_and(|(_, n)| n == 1),
+        "first-of-type" => position(true, false).is_some_and(|(i, _)| i == 1),
+        "last-of-type" => position(true, true).is_some_and(|(i, _)| i == 1),
+        "only-of-type" => position(true, false).is_some_and(|(_, n)| n == 1),
+        "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+            let Some(formula) = argument.and_then(|a| nth(a.split(" of ").next().unwrap_or(a))) else { return false };
+            position(head.ends_with("of-type"), head.contains("last")).is_some_and(|(i, _)| formula(i as i64))
+        }
+        "empty" => node.children().iter().all(|c| match c.node_type() {
+            NodeType::Text(t) => t.is_empty(),
+            NodeType::Comment(_) => true,
+            NodeType::Element { .. } => false,
+        }),
+        "checked" => node.get_attribute("checked").is_some() || node.get_attribute("selected").is_some(),
+        "disabled" => node.get_attribute("disabled").is_some(),
+        "enabled" => matches!(tag.as_str(), "input" | "button" | "select" | "textarea") && node.get_attribute("disabled").is_none(),
+        "required" => node.get_attribute("required").is_some(),
+        "optional" => matches!(tag.as_str(), "input" | "select" | "textarea") && node.get_attribute("required").is_none(),
+        "read-only" => node.get_attribute("readonly").is_some(),
+        "placeholder-shown" => node.get_attribute("placeholder").is_some() && node.get_attribute("value").is_none_or(str::is_empty),
+        "defined" | "scope" => true,
+        "not" | "is" | "where" | "matches" | "-webkit-any" => {
+            let Some(argument) = argument else { return false };
+            let any = INNER_SELECTORS.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                let list = cache.entry(argument.to_string()).or_insert_with(|| {
+                    super::parser::CssParser::new(format!("{argument} {{}}"))
+                        .parse()
+                        .style_rules()
+                        .into_iter()
+                        .find_map(|rule| match rule {
+                            Rule::StyleRule { selectors, .. } => Some(selectors.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default()
+                });
+                list.iter().any(|selector| matches_selector(node, ancestors, selector))
+            });
+            if head == "not" { !any } else { any }
+        }
+        _ => false,
+    }
+}
+
+/// `an+b`, `odd`, `even` or a number, as a test on 1-based positions.
+fn nth(formula: &str) -> Option<Box<dyn Fn(i64) -> bool>> {
+    let f = formula.replace(' ', "");
+    let (a, b) = match f.as_str() {
+        "odd" => (2, 1),
+        "even" => (2, 0),
+        _ => match f.split_once('n') {
+            Some((a, b)) => {
+                let a = match a {
+                    "" | "+" => 1,
+                    "-" => -1,
+                    n => n.parse().ok()?,
+                };
+                let b = if b.is_empty() { 0 } else { b.trim_start_matches('+').parse().ok()? };
+                (a, b)
+            }
+            None => (0, f.parse().ok()?),
+        },
+    };
+    Some(Box::new(move |i: i64| {
+        if a == 0 {
+            i == b
+        } else {
+            let k = (i - b) / a;
+            k >= 0 && (i - b) % a == 0
+        }
+    }))
+}
+
 pub(crate) fn matches_selector(node: &Node, ancestors: &[&Node], selector: &Selector) -> bool {
     matches_components(node, ancestors, &selector.components)
 }
@@ -335,9 +442,7 @@ fn matches_components(node: &Node, ancestors: &[&Node], components: &[SelectorCo
     });
     let right = split.map_or(components, |i| &components[i + 1..]);
     let simple = |c: &SelectorComponent| match c {
-        SelectorComponent::PseudoClass(p) if p.eq_ignore_ascii_case("root") => {
-            node.is_element("html") && ancestors.iter().all(|a| a.is_element("#document"))
-        }
+        SelectorComponent::PseudoClass(p) => pseudo_class(node, ancestors, p),
         _ => matches_simple(node, c),
     };
     if right.is_empty() || !right.iter().all(simple) {
@@ -481,5 +586,40 @@ impl StyledNode {
             .iter()
             .rev()
             .find(|decl| decl.property.eq_ignore_ascii_case(property))
+    }
+}
+
+#[cfg(test)]
+mod pseudo_tests {
+    use super::*;
+
+    fn matched(css: &str, html: &str) -> Vec<String> {
+        let dom = crate::html::parser::Parser::new(html.into()).parse();
+        let root = dom.root().expect("root").clone();
+        let sheet = crate::css::parser::CssParser::new(css.into()).parse();
+        let cascade = StyleEngine::new(sheet).cascade(&root, &Media { width: 800.0, height: 600.0 });
+        let mut out = Vec::new();
+        fn walk(node: &Node, cascade: &Cascade, out: &mut Vec<String>) {
+            if cascade.get(&node.id()).is_some_and(|d| d.iter().any(|d| d.property == "color")) {
+                out.push(node.get_attribute("id").unwrap_or("?").to_string());
+            }
+            for child in node.children() {
+                walk(child, cascade, out);
+            }
+        }
+        walk(&root, &cascade, &mut out);
+        out
+    }
+
+    #[test]
+    fn structural_and_negation_pseudo_classes_match() {
+        let html = "<html><body><ul><li id='a'>1</li><li id='b' class='x'>2</li><li id='c'>3</li></ul><p id='d'></p></body></html>";
+        assert_eq!(matched("li:first-child { color: red }", html), ["a"]);
+        assert_eq!(matched("li:last-child { color: red }", html), ["c"]);
+        assert_eq!(matched("li:nth-child(2n+1) { color: red }", html), ["a", "c"]);
+        assert_eq!(matched("li:not(.x) { color: red }", html), ["a", "c"]);
+        assert_eq!(matched("li:is(.x, #c) { color: red }", html), ["b", "c"]);
+        assert_eq!(matched("p:empty { color: red }", html), ["d"]);
+        assert!(matched("li:hover { color: red }", html).is_empty());
     }
 }
