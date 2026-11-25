@@ -118,7 +118,7 @@ impl StyleEngine {
     }
 }
 
-fn matches_selector(node: &Node, ancestors: &[&Node], selector: &Selector) -> bool {
+pub(crate) fn matches_selector(node: &Node, ancestors: &[&Node], selector: &Selector) -> bool {
     matches_components(node, ancestors, &selector.components)
 }
 

@@ -100,3 +100,87 @@ fn replacing_the_page_discards_wrappers_and_old_document_bindings() {
         .unwrap();
     assert_eq!(rx.try_recv().unwrap().1, "undefined undefined");
 }
+
+fn page(html: &str) -> (
+    Box<dyn ScriptEngine>,
+    Rc<RefCell<dom::Node>>,
+    std::sync::mpsc::Receiver<(String, String)>,
+) {
+    let mut parser = crate::html::parser::Parser::new(html.into());
+    let root = Rc::new(RefCell::new(parser.parse().root().unwrap().clone()));
+    let mut engine = default_engine();
+    let (tx, rx) = std::sync::mpsc::channel();
+    engine.set_console_sender(tx);
+    engine.begin_page();
+    engine.bind_document(root.clone());
+    (engine, root, rx)
+}
+
+fn logs(rx: &std::sync::mpsc::Receiver<(String, String)>) -> Vec<String> {
+    rx.try_iter().map(|(_, message)| message).collect()
+}
+
+#[test]
+fn scripts_build_and_edit_the_tree() {
+    let (mut engine, root, rx) = page("<html><head><title>T</title></head><body><h1 id='h'>Old &amp; plain</h1><ul id='list'></ul><p class='a b'>x</p></body></html>");
+    engine.run_script(r#"
+        var h = document.getElementById('h');
+        console.log(h.textContent, h.tagName, h.nodeType, h.parentNode === document.body);
+        h.textContent = 'New <b>';
+        var list = document.getElementById('list');
+        ['one', 'two'].forEach(function (word) {
+            var li = document.createElement('li');
+            li.textContent = word;
+            li.className = 'item';
+            list.appendChild(li);
+        });
+        console.log(list.children.length, list.firstElementChild.textContent, list.lastChild.textContent);
+        console.log(document.querySelectorAll('li.item').length, document.querySelector('ul > li').textContent);
+        var p = document.querySelector('p.a');
+        p.classList.add('c'); p.classList.remove('a'); p.classList.toggle('b');
+        p.style.color = 'green'; p.style.fontSize = '20px';
+        console.log(p.className, p.getAttribute('style'), p.style.color);
+        list.innerHTML = '<li>three</li><li>four</li>';
+        console.log(list.childElementCount, list.innerHTML);
+        list.lastChild.remove();
+        var fragment = document.createDocumentFragment();
+        fragment.appendChild(document.createTextNode('frag'));
+        document.body.appendChild(fragment);
+        console.log(document.title, document.body.lastChild.textContent, p.closest('body').tagName);
+    "#, "build.js").unwrap();
+    assert_eq!(logs(&rx), [
+        "Old & plain H1 1 true",
+        "2 one two",
+        "2 one",
+        "c color: green; font-size: 20px; green",
+        "2 <li>three</li><li>four</li>",
+        "T frag BODY",
+    ]);
+    let mut text = String::new();
+    super::dom_tree::text_content(&root.borrow(), &mut text);
+    assert!(text.contains("New <b>") && text.contains("three") && !text.contains("four") && text.ends_with("frag"), "{text}");
+}
+
+#[test]
+fn listeners_and_timers_run_when_the_page_loads() {
+    let (mut engine, _root, rx) = page("<html><body><div id='outer'><button id='b'>go</button></div></body></html>");
+    engine.run_script(r#"
+        document.addEventListener('DOMContentLoaded', function (e) { console.log('ready', document.readyState, e.type); });
+        window.addEventListener('load', function () { console.log('load'); });
+        setTimeout(function (n) { console.log('timeout', n); }, 10, 7);
+        setTimeout(function () { console.log('first'); }, 0);
+        var outer = document.getElementById('outer');
+        outer.addEventListener('click', function (e) { console.log('bubbled to', this.id, 'from', e.target.id); });
+        var button = document.getElementById('b');
+        button.onclick = function () { console.log('onclick'); };
+        button.addEventListener('click', function (e) { e.stopPropagation(); console.log('stopped'); }, { once: true });
+        button.dispatchEvent(new Event('click', { bubbles: true }));
+        button.dispatchEvent(new Event('click', { bubbles: true }));
+    "#, "events.js").unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(logs(&rx), [
+        "onclick", "stopped",
+        "onclick", "bubbled to outer from b",
+        "ready interactive DOMContentLoaded", "load", "first", "timeout 7",
+    ]);
+}

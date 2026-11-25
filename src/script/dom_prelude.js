@@ -1,0 +1,164 @@
+// Runs once per page, before the page's own scripts. Events and timers
+// live here as plain JavaScript; the host fires them by calling
+// __celeris_fire / __celeris_run_timers.
+(function () {
+  var listeners = [];
+  var timers = [];
+  var nextTimer = 1;
+
+  if (!console.error) console.error = console.log;
+  if (!console.warn) console.warn = console.log;
+  if (!console.info) console.info = console.log;
+  if (!console.debug) console.debug = console.log;
+
+  function Event(type, init) {
+    this.type = String(type);
+    this.bubbles = !!(init && init.bubbles);
+    this.cancelable = !!(init && init.cancelable);
+    this.defaultPrevented = false;
+    this.target = null;
+    this.currentTarget = null;
+    this.timeStamp = 0;
+    this.__stop = false;
+    this.__stopNow = false;
+  }
+  Event.prototype.preventDefault = function () {
+    if (this.cancelable) this.defaultPrevented = true;
+  };
+  Event.prototype.stopPropagation = function () { this.__stop = true; };
+  Event.prototype.stopImmediatePropagation = function () { this.__stop = true; this.__stopNow = true; };
+  function CustomEvent(type, init) {
+    Event.call(this, type, init);
+    this.detail = init && init.detail !== undefined ? init.detail : null;
+  }
+  CustomEvent.prototype = Object.create(Event.prototype);
+  window.Event = Event;
+  window.CustomEvent = CustomEvent;
+
+  function addEventListener(type, listener, options) {
+    if (!listener) return;
+    type = String(type);
+    for (var i = 0; i < listeners.length; i++) {
+      var entry = listeners[i];
+      if (entry.target === this && entry.type === type && entry.listener === listener) return;
+    }
+    listeners.push({
+      target: this,
+      type: type,
+      listener: listener,
+      once: !!(options && typeof options === 'object' && options.once)
+    });
+  }
+
+  function removeEventListener(type, listener) {
+    type = String(type);
+    for (var i = listeners.length - 1; i >= 0; i--) {
+      var entry = listeners[i];
+      if (entry.target === this && entry.type === type && entry.listener === listener) listeners.splice(i, 1);
+    }
+  }
+
+  function report(error) {
+    console.error('Uncaught ' + (error && error.message ? error.name + ': ' + error.message : String(error)));
+  }
+
+  function invoke(target, event) {
+    event.currentTarget = target;
+    var handler = target['on' + event.type];
+    if (typeof handler === 'function') {
+      try {
+        if (handler.call(target, event) === false) event.preventDefault();
+      } catch (error) { report(error); }
+    }
+    var current = listeners.slice();
+    for (var i = 0; i < current.length; i++) {
+      if (event.__stopNow) return;
+      var entry = current[i];
+      if (entry.target !== target || entry.type !== event.type) continue;
+      if (entry.once) removeEventListener.call(target, entry.type, entry.listener);
+      try {
+        if (typeof entry.listener === 'function') entry.listener.call(target, event);
+        else if (entry.listener && typeof entry.listener.handleEvent === 'function') entry.listener.handleEvent(event);
+      } catch (error) { report(error); }
+    }
+  }
+
+  function dispatchEvent(event) {
+    event.target = this;
+    var path = [this];
+    if (event.bubbles) {
+      var node = this;
+      while (node && node !== document && node !== window) {
+        node = node.parentNode;
+        if (node) path.push(node);
+      }
+      if (path[path.length - 1] === document) path.push(window);
+    }
+    for (var i = 0; i < path.length; i++) {
+      invoke(path[i], event);
+      if (event.__stop) break;
+    }
+    event.currentTarget = null;
+    return !event.defaultPrevented;
+  }
+
+  var targets = [Element.prototype, document, window];
+  for (var t = 0; t < targets.length; t++) {
+    targets[t].addEventListener = addEventListener;
+    targets[t].removeEventListener = removeEventListener;
+    targets[t].dispatchEvent = dispatchEvent;
+  }
+
+  window.__celeris_fire = function (target, type, bubbles) {
+    var event = new Event(type, { bubbles: !!bubbles, cancelable: true });
+    return dispatchEvent.call(target, event);
+  };
+
+  function addTimer(callback, delay, args, repeat) {
+    var id = nextTimer++;
+    if (typeof callback === 'function') {
+      timers.push({ id: id, callback: callback, delay: Number(delay) || 0, args: args, repeat: repeat, order: id });
+    }
+    return id;
+  }
+  function clearTimer(id) {
+    for (var i = timers.length - 1; i >= 0; i--) if (timers[i].id === id) timers.splice(i, 1);
+  }
+  function rest(args, from) {
+    var out = [];
+    for (var i = from; i < args.length; i++) out.push(args[i]);
+    return out;
+  }
+  window.setTimeout = function (callback, delay) {
+    return addTimer(callback, delay, rest(arguments, 2), false);
+  };
+  window.setInterval = function (callback, delay) {
+    return addTimer(callback, delay, rest(arguments, 2), true);
+  };
+  window.clearTimeout = clearTimer;
+  window.clearInterval = clearTimer;
+  window.requestAnimationFrame = function (callback) { return addTimer(callback, 16, [0], false); };
+  window.cancelAnimationFrame = clearTimer;
+  window.queueMicrotask = function (callback) { addTimer(callback, 0, [], false); };
+
+  // There is no clock yet: after the page loads, pending timers run in
+  // delay order, each interval once. Long delays are left for later.
+  window.__celeris_run_timers = function (limit, maxDelay) {
+    var ran = 0;
+    while (ran < limit) {
+      var best = -1;
+      for (var i = 0; i < timers.length; i++) {
+        var timer = timers[i];
+        if (timer.delay > maxDelay) continue;
+        if (best < 0 || timer.delay < timers[best].delay || (timer.delay === timers[best].delay && timer.order < timers[best].order)) best = i;
+      }
+      if (best < 0) break;
+      var next = timers.splice(best, 1)[0];
+      ran++;
+      try { next.callback.apply(window, next.args); } catch (error) { report(error); }
+    }
+    return ran;
+  };
+
+  document.readyState = 'loading';
+})();

@@ -1,6 +1,12 @@
-//! Initial live document methods. Wrappers point at IDs in the retained tree;
-//! the tree is never copied into JS objects. Navigation drops the whole registry.
+//! The live document as scripts see it. Wrappers point at node IDs in the
+//! retained tree; the tree is never copied into JS objects. Element
+//! wrappers share one prototype holding the methods and accessors, so a
+//! wrapper costs one small object. Navigation drops the whole registry.
+//!
+//! Events live in JavaScript (`dom_prelude.js`): listeners are plain JS
+//! functions and the host fires an event by running one line of script.
 
+use super::dom_tree::{self, FRAGMENT, Forest};
 use crate::dom::{Attribute, Node, NodeType};
 use liora::{
     realm::Realm,
@@ -8,161 +14,961 @@ use liora::{
 };
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
+// Methods.
 const GET_BY_ID: u32 = 0;
 const GET_ATTRIBUTE: u32 = 1;
 const HAS_ATTRIBUTE: u32 = 2;
 const SET_ATTRIBUTE: u32 = 3;
 const REMOVE_ATTRIBUTE: u32 = 4;
 const INSERT_TEXT: u32 = 5;
+const APPEND_CHILD: u32 = 6;
+const REMOVE_CHILD: u32 = 7;
+const INSERT_BEFORE: u32 = 8;
+const REMOVE: u32 = 9;
+const CONTAINS: u32 = 10;
+const CLONE_NODE: u32 = 11;
+const QUERY_SELECTOR: u32 = 12;
+const QUERY_SELECTOR_ALL: u32 = 13;
+const BY_TAG: u32 = 14;
+const BY_CLASS: u32 = 15;
+const MATCHES: u32 = 16;
+const CLOSEST: u32 = 17;
+const APPEND: u32 = 18;
+const PREPEND: u32 = 19;
+const INSERT_HTML: u32 = 20;
+const HAS_CHILD_NODES: u32 = 21;
+const NOTHING: u32 = 22;
+const RECT: u32 = 23;
+const REPLACE_CHILD: u32 = 24;
+const CREATE_ELEMENT: u32 = 30;
+const CREATE_TEXT: u32 = 31;
+const CREATE_COMMENT: u32 = 32;
+const CREATE_FRAGMENT: u32 = 33;
+// Accessors.
+const TEXT_GET: u32 = 100;
+const TEXT_SET: u32 = 101;
+const HTML_GET: u32 = 102;
+const HTML_SET: u32 = 103;
+const OUTER_HTML: u32 = 104;
+const TAG_NAME: u32 = 105;
+const NODE_NAME: u32 = 106;
+const NODE_TYPE: u32 = 107;
+const PARENT_NODE: u32 = 108;
+const PARENT_ELEMENT: u32 = 109;
+const CHILDREN: u32 = 110;
+const CHILD_NODES: u32 = 111;
+const FIRST_CHILD: u32 = 112;
+const LAST_CHILD: u32 = 113;
+const FIRST_ELEMENT: u32 = 114;
+const LAST_ELEMENT: u32 = 115;
+const NEXT_SIBLING: u32 = 116;
+const PREVIOUS_SIBLING: u32 = 117;
+const NEXT_ELEMENT: u32 = 118;
+const PREVIOUS_ELEMENT: u32 = 119;
+const ELEMENT_COUNT: u32 = 120;
+const STYLE: u32 = 121;
+const CLASS_LIST: u32 = 122;
+const DATA_GET: u32 = 123;
+const DATA_SET: u32 = 124;
+const OWNER_DOCUMENT: u32 = 125;
+const IS_CONNECTED: u32 = 126;
+const BODY: u32 = 200;
+const HEAD: u32 = 201;
+const DOCUMENT_ELEMENT: u32 = 202;
+const TITLE_GET: u32 = 203;
+const TITLE_SET: u32 = 204;
+const CSS_TEXT_GET: u32 = 300;
+const CSS_TEXT_SET: u32 = 301;
+const STYLE_SET_PROPERTY: u32 = 302;
+const STYLE_GET_PROPERTY: u32 = 303;
+const STYLE_REMOVE_PROPERTY: u32 = 304;
+const CLASS_ADD: u32 = 310;
+const CLASS_REMOVE: u32 = 311;
+const CLASS_TOGGLE: u32 = 312;
+const CLASS_CONTAINS: u32 = 313;
+const CLASS_LENGTH: u32 = 314;
+const REFLECT_GET: u32 = 1000;
+const REFLECT_SET: u32 = 2000;
+const FLAG_GET: u32 = 3000;
+const FLAG_SET: u32 = 4000;
+const STYLE_GET: u32 = 5000;
+const STYLE_SET: u32 = 6000;
+
+/// Properties that read and write an attribute of the same meaning.
+const REFLECTED: &[(&str, &str)] = &[
+    ("id", "id"),
+    ("className", "class"),
+    ("value", "value"),
+    ("href", "href"),
+    ("src", "src"),
+    ("title", "title"),
+    ("name", "name"),
+    ("type", "type"),
+    ("placeholder", "placeholder"),
+    ("alt", "alt"),
+    ("rel", "rel"),
+    ("lang", "lang"),
+    ("dir", "dir"),
+    ("action", "action"),
+    ("method", "method"),
+    ("target", "target"),
+    ("htmlFor", "for"),
+    ("role", "role"),
+    ("width", "width"),
+    ("height", "height"),
+];
+
+/// Properties that are true while an attribute is present.
+const FLAGS: &[(&str, &str)] = &[
+    ("hidden", "hidden"),
+    ("disabled", "disabled"),
+    ("checked", "checked"),
+    ("selected", "selected"),
+    ("required", "required"),
+    ("readOnly", "readonly"),
+    ("multiple", "multiple"),
+    ("open", "open"),
+];
+
+/// `element.style.<name>`; each writes the inline `style` attribute.
+const STYLE_PROPERTIES: &[&str] = &[
+    "color", "background", "backgroundColor", "backgroundImage", "border", "borderColor",
+    "borderWidth", "borderStyle", "borderRadius", "borderTop", "borderRight", "borderBottom",
+    "borderLeft", "display", "visibility", "opacity", "width", "height", "minWidth", "minHeight",
+    "maxWidth", "maxHeight", "margin", "marginTop", "marginRight", "marginBottom", "marginLeft",
+    "padding", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "font", "fontSize",
+    "fontWeight", "fontStyle", "fontFamily", "lineHeight", "textAlign", "textDecoration",
+    "textTransform", "whiteSpace", "position", "top", "right", "bottom", "left", "zIndex",
+    "overflow", "overflowX", "overflowY", "cursor", "cssFloat", "clear", "flex", "flexDirection",
+    "flexWrap", "justifyContent", "alignItems", "gap", "transform", "transition", "boxShadow",
+    "verticalAlign", "listStyle", "pointerEvents", "boxSizing", "letterSpacing", "wordBreak",
+];
 
 pub(super) struct DocumentHost {
     root: Rc<RefCell<Node>>,
+    detached: RefCell<Vec<Node>>,
     document: usize,
+    element_proto: usize,
+    style_proto: usize,
+    class_proto: usize,
+    /// Node ID -> wrapper object.
     wrappers: RefCell<HashMap<usize, usize>>,
+    /// Wrapper object -> node ID.
     nodes: RefCell<HashMap<usize, usize>>,
-    methods: Vec<(&'static str, Value)>,
+    /// `style` and `classList` objects -> the node they belong to.
+    styles: RefCell<HashMap<usize, usize>>,
+    class_lists: RefCell<HashMap<usize, usize>>,
+    style_of: RefCell<HashMap<usize, usize>>,
+    class_list_of: RefCell<HashMap<usize, usize>>,
+}
+
+fn methods(heap: &mut Heap, object: usize, list: &[(u32, &str, u16)]) {
+    for (binding, name, length) in list {
+        let function = heap.alloc_host_function(*binding, name, *length);
+        heap.set_prop(object, name, function);
+    }
+}
+
+fn accessors(heap: &mut Heap, object: usize, list: &[(&str, u32, Option<u32>)]) {
+    for (name, get, set) in list {
+        heap.define_host_accessor(object, name, Some(*get), *set);
+    }
 }
 
 impl DocumentHost {
     pub(super) fn install(realm: &mut Realm, root: Rc<RefCell<Node>>) -> Self {
         let heap = realm.heap_mut();
-        let document = heap.alloc_object();
-        let lookup = heap.alloc_host_function(GET_BY_ID, "getElementById", 1);
-        heap.set_prop(document, "getElementById", lookup);
-        let methods = [
+        let element_proto = heap.alloc_object();
+        methods(heap, element_proto, &[
             (GET_ATTRIBUTE, "getAttribute", 1),
             (HAS_ATTRIBUTE, "hasAttribute", 1),
             (SET_ATTRIBUTE, "setAttribute", 2),
             (REMOVE_ATTRIBUTE, "removeAttribute", 1),
             (INSERT_TEXT, "insertAdjacentText", 2),
-        ]
-        .into_iter()
-        .map(|(binding, name, length)| (name, heap.alloc_host_function(binding, name, length)))
-        .collect();
+            (INSERT_HTML, "insertAdjacentHTML", 2),
+            (APPEND_CHILD, "appendChild", 1),
+            (REMOVE_CHILD, "removeChild", 1),
+            (INSERT_BEFORE, "insertBefore", 2),
+            (REPLACE_CHILD, "replaceChild", 2),
+            (REMOVE, "remove", 0),
+            (CONTAINS, "contains", 1),
+            (CLONE_NODE, "cloneNode", 1),
+            (QUERY_SELECTOR, "querySelector", 1),
+            (QUERY_SELECTOR_ALL, "querySelectorAll", 1),
+            (BY_TAG, "getElementsByTagName", 1),
+            (BY_CLASS, "getElementsByClassName", 1),
+            (MATCHES, "matches", 1),
+            (CLOSEST, "closest", 1),
+            (APPEND, "append", 1),
+            (PREPEND, "prepend", 1),
+            (HAS_CHILD_NODES, "hasChildNodes", 0),
+            (NOTHING, "focus", 0),
+            (NOTHING, "blur", 0),
+            (NOTHING, "scrollIntoView", 0),
+            (RECT, "getBoundingClientRect", 0),
+        ]);
+        accessors(heap, element_proto, &[
+            ("textContent", TEXT_GET, Some(TEXT_SET)),
+            ("innerText", TEXT_GET, Some(TEXT_SET)),
+            ("innerHTML", HTML_GET, Some(HTML_SET)),
+            ("outerHTML", OUTER_HTML, None),
+            ("tagName", TAG_NAME, None),
+            ("nodeName", NODE_NAME, None),
+            ("nodeType", NODE_TYPE, None),
+            ("parentNode", PARENT_NODE, None),
+            ("parentElement", PARENT_ELEMENT, None),
+            ("children", CHILDREN, None),
+            ("childNodes", CHILD_NODES, None),
+            ("firstChild", FIRST_CHILD, None),
+            ("lastChild", LAST_CHILD, None),
+            ("firstElementChild", FIRST_ELEMENT, None),
+            ("lastElementChild", LAST_ELEMENT, None),
+            ("nextSibling", NEXT_SIBLING, None),
+            ("previousSibling", PREVIOUS_SIBLING, None),
+            ("nextElementSibling", NEXT_ELEMENT, None),
+            ("previousElementSibling", PREVIOUS_ELEMENT, None),
+            ("childElementCount", ELEMENT_COUNT, None),
+            ("style", STYLE, None),
+            ("classList", CLASS_LIST, None),
+            ("data", DATA_GET, Some(DATA_SET)),
+            ("nodeValue", DATA_GET, Some(DATA_SET)),
+            ("ownerDocument", OWNER_DOCUMENT, None),
+            ("isConnected", IS_CONNECTED, None),
+        ]);
+        for (index, (name, _)) in REFLECTED.iter().enumerate() {
+            let index = index as u32;
+            heap.define_host_accessor(element_proto, name, Some(REFLECT_GET + index), Some(REFLECT_SET + index));
+        }
+        for (index, (name, _)) in FLAGS.iter().enumerate() {
+            let index = index as u32;
+            heap.define_host_accessor(element_proto, name, Some(FLAG_GET + index), Some(FLAG_SET + index));
+        }
+
+        let style_proto = heap.alloc_object();
+        for (index, name) in STYLE_PROPERTIES.iter().enumerate() {
+            let index = index as u32;
+            heap.define_host_accessor(style_proto, name, Some(STYLE_GET + index), Some(STYLE_SET + index));
+        }
+        heap.define_host_accessor(style_proto, "cssText", Some(CSS_TEXT_GET), Some(CSS_TEXT_SET));
+        methods(heap, style_proto, &[
+            (STYLE_SET_PROPERTY, "setProperty", 2),
+            (STYLE_GET_PROPERTY, "getPropertyValue", 1),
+            (STYLE_REMOVE_PROPERTY, "removeProperty", 1),
+        ]);
+
+        let class_proto = heap.alloc_object();
+        methods(heap, class_proto, &[
+            (CLASS_ADD, "add", 1),
+            (CLASS_REMOVE, "remove", 1),
+            (CLASS_TOGGLE, "toggle", 1),
+            (CLASS_CONTAINS, "contains", 1),
+        ]);
+        heap.define_host_accessor(class_proto, "length", Some(CLASS_LENGTH), None);
+
+        let document = heap.alloc_object();
+        methods(heap, document, &[
+            (GET_BY_ID, "getElementById", 1),
+            (CREATE_ELEMENT, "createElement", 1),
+            (CREATE_TEXT, "createTextNode", 1),
+            (CREATE_COMMENT, "createComment", 1),
+            (CREATE_FRAGMENT, "createDocumentFragment", 0),
+            (QUERY_SELECTOR, "querySelector", 1),
+            (QUERY_SELECTOR_ALL, "querySelectorAll", 1),
+            (BY_TAG, "getElementsByTagName", 1),
+            (BY_CLASS, "getElementsByClassName", 1),
+            (CONTAINS, "contains", 1),
+        ]);
+        accessors(heap, document, &[
+            ("body", BODY, None),
+            ("head", HEAD, None),
+            ("documentElement", DOCUMENT_ELEMENT, None),
+            ("title", TITLE_GET, Some(TITLE_SET)),
+        ]);
+        heap.set_prop(document, "nodeType", Value::Int(9));
+        heap.set_prop(document, "nodeName", Value::String("#document".into()));
+
+        let element = heap.alloc_object();
+        heap.set_prop(element, "prototype", Value::Object(element_proto));
+        realm.set_global("Element", Value::Object(element));
+        realm.set_global("Node", Value::Object(element));
+        realm.set_global("HTMLElement", Value::Object(element));
         realm.set_global("document", Value::Object(document));
         Self {
             root,
+            detached: RefCell::new(Vec::new()),
             document,
-            methods,
+            element_proto,
+            style_proto,
+            class_proto,
             wrappers: RefCell::new(HashMap::new()),
             nodes: RefCell::new(HashMap::new()),
+            styles: RefCell::new(HashMap::new()),
+            class_lists: RefCell::new(HashMap::new()),
+            style_of: RefCell::new(HashMap::new()),
+            class_list_of: RefCell::new(HashMap::new()),
         }
     }
 
+    fn with_forest<R>(&self, work: impl FnOnce(&mut Forest<'_>) -> R) -> R {
+        let mut root = self.root.borrow_mut();
+        let mut detached = self.detached.borrow_mut();
+        work(&mut Forest { root: &mut root, detached: &mut detached })
+    }
+
+    /// Whether the tree's root is the document node itself rather than
+    /// its `<html>` element.
+    fn root_is_document(&self) -> bool {
+        self.root.borrow().is_element("#document")
+    }
+
     fn wrapper(&self, id: usize, heap: &mut Heap) -> Value {
+        if id == self.root.borrow().id() && self.root_is_document() {
+            return Value::Object(self.document);
+        }
         if let Some(object) = self.wrappers.borrow().get(&id) {
             return Value::Object(*object);
         }
-        let object = heap.alloc_object();
-        for (name, method) in &self.methods {
-            heap.set_prop(object, name, method.clone());
-        }
+        let object = heap.alloc_object_with_prototype(Some(self.element_proto));
         self.wrappers.borrow_mut().insert(id, object);
         self.nodes.borrow_mut().insert(object, id);
         Value::Object(object)
     }
 
-    pub(super) fn call(
-        &self,
-        binding: u32,
-        this: &Value,
-        args: &[Value],
-        heap: &mut Heap,
-    ) -> Result<Value, Value> {
+    fn wrap(&self, id: Option<usize>, heap: &mut Heap) -> Value {
+        id.map(|id| self.wrapper(id, heap)).unwrap_or(Value::Null)
+    }
+
+    fn list(&self, ids: Vec<usize>, heap: &mut Heap) -> Value {
+        let array = heap.alloc_array();
+        for id in ids {
+            let wrapper = self.wrapper(id, heap);
+            heap.array_push(array, wrapper);
+        }
+        Value::Array(array)
+    }
+
+    /// The node an argument wraps.
+    fn node_argument(&self, args: &[Value], index: usize) -> Result<usize, Value> {
+        match args.get(index) {
+            Some(Value::Object(object)) if *object == self.document => Ok(self.root.borrow().id()),
+            Some(Value::Object(object)) => self
+                .nodes
+                .borrow()
+                .get(object)
+                .copied()
+                .ok_or_else(|| type_error("Argument is not a node")),
+            _ => Err(type_error("Argument is not a node")),
+        }
+    }
+
+    /// A node from a node or, for `append`/`prepend`, a string.
+    fn node_or_text(&self, value: &Value) -> Result<usize, Value> {
+        match value {
+            Value::Object(_) => self.node_argument(std::slice::from_ref(value), 0),
+            other => {
+                let text = string_value(other)?;
+                let node = Node::new(NodeType::Text(text));
+                let id = node.id();
+                self.detached.borrow_mut().push(node);
+                Ok(id)
+            }
+        }
+    }
+
+    pub(super) fn call(&self, binding: u32, this: &Value, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
         let Value::Object(object) = this else {
             return Err(type_error("Illegal invocation"));
         };
-        if binding == GET_BY_ID {
-            if *object != self.document {
-                return Err(type_error("Illegal invocation"));
-            }
-            let id = string_argument(args, 0)?;
-            // An empty id attribute does not give an element an ID.
-            let node = if id.is_empty() {
-                None
-            } else {
-                find_id(&self.root.borrow(), &id).map(Node::id)
-            };
-            return Ok(node.map(|id| self.wrapper(id, heap)).unwrap_or(Value::Null));
+        let object = *object;
+        if object == self.document {
+            return self.document_call(binding, args, heap);
+        }
+        if let Some(owner) = self.styles.borrow().get(&object).copied() {
+            return self.style_call(owner, binding, args);
+        }
+        if let Some(owner) = self.class_lists.borrow().get(&object).copied() {
+            return self.class_call(owner, binding, args);
         }
         let id = self
             .nodes
             .borrow()
-            .get(object)
+            .get(&object)
             .copied()
             .ok_or_else(|| type_error("Illegal invocation"))?;
-        let name = string_argument(args, 0)?;
-        if binding == INSERT_TEXT {
-            let text = string_argument(args, 1)?;
-            let position = name.to_ascii_lowercase();
-            if !matches!(
-                position.as_str(),
-                "beforebegin" | "afterbegin" | "beforeend" | "afterend"
-            ) {
-                return Err(dom_exception(
-                    heap,
-                    "SyntaxError",
-                    "Invalid insertion position",
-                    12,
-                ));
-            }
-            if self.root.borrow().id() == id
-                && matches!(position.as_str(), "beforebegin" | "afterend")
-            {
-                return Err(dom_exception(
-                    heap,
-                    "HierarchyRequestError",
-                    "A document cannot contain text children",
-                    3,
-                ));
-            }
-            insert_text(&mut self.root.borrow_mut(), id, &position, &text);
-            return Ok(Value::Undefined);
-        }
-        let name = name.to_ascii_lowercase();
-        let mut root = self.root.borrow_mut();
-        let node = find_node(&mut root, id)
-            .ok_or_else(|| type_error("Element no longer belongs to this document"))?;
-        let NodeType::Element { attributes, .. } = node.node_type_mut() else {
-            return Err(type_error("Illegal invocation"));
-        };
+        self.node_call(id, binding, args, heap)
+    }
+
+    fn document_call(&self, binding: u32, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
+        let root_id = self.root.borrow().id();
         match binding {
-            GET_ATTRIBUTE => Ok(attributes
-                .iter()
-                .find(|a| a.name == name)
-                .map(|a| Value::String(a.value.clone()))
-                .unwrap_or(Value::Null)),
-            HAS_ATTRIBUTE => Ok(Value::Bool(attributes.iter().any(|a| a.name == name))),
-            SET_ATTRIBUTE => {
-                let value = string_argument(args, 1)?;
-                if name.is_empty()
-                    || name.chars().any(|c| {
-                        matches!(
-                            c,
-                            '\t' | '\n' | '\x0c' | '\r' | ' ' | '\0' | '/' | '=' | '>'
-                        )
-                    })
-                {
-                    return Err(dom_exception(
-                        heap,
-                        "InvalidCharacterError",
-                        "Invalid attribute name",
-                        5,
-                    ));
+            GET_BY_ID => {
+                let id = string_argument(args, 0)?;
+                // An empty id attribute does not give an element an ID.
+                let node = if id.is_empty() { None } else { find_id(&self.root.borrow(), &id).map(Node::id) };
+                Ok(self.wrap(node, heap))
+            }
+            CREATE_ELEMENT => {
+                let tag = string_argument(args, 0)?.to_ascii_lowercase();
+                if tag.is_empty() || !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':') {
+                    return Err(dom_exception(heap, "InvalidCharacterError", "Invalid tag name", 5));
                 }
-                if let Some(attribute) = attributes.iter_mut().find(|a| a.name == name) {
-                    attribute.value = value;
-                } else {
-                    attributes.push(Attribute { name, value });
+                Ok(self.create(element_node(&tag), heap))
+            }
+            CREATE_TEXT => Ok(self.create(Node::new(NodeType::Text(string_argument(args, 0)?)), heap)),
+            CREATE_COMMENT => Ok(self.create(Node::new(NodeType::Comment(string_argument(args, 0)?)), heap)),
+            CREATE_FRAGMENT => Ok(self.create(element_node(FRAGMENT), heap)),
+            BODY => Ok(self.wrap(self.first_tag(root_id, "body"), heap)),
+            HEAD => Ok(self.wrap(self.first_tag(root_id, "head"), heap)),
+            DOCUMENT_ELEMENT => {
+                let element = if self.root_is_document() { self.first_tag(root_id, "html") } else { Some(root_id) };
+                Ok(self.wrap(element, heap))
+            }
+            TITLE_GET => {
+                let title = self.first_tag(root_id, "title").map(|id| self.text_of(id)).unwrap_or_default();
+                Ok(Value::String(title.split_whitespace().collect::<Vec<_>>().join(" ")))
+            }
+            TITLE_SET => {
+                let text = string_argument(args, 0)?;
+                if let Some(title) = self.first_tag(root_id, "title") {
+                    self.with_forest(|forest| forest.get(title).map(|node| node.set_text_content(&text)));
                 }
                 Ok(Value::Undefined)
             }
-            REMOVE_ATTRIBUTE => {
-                attributes.retain(|a| a.name != name);
+            CONTAINS => {
+                let other = self.node_argument(args, 0)?;
+                Ok(Value::Bool(dom_tree::find_ref(&self.root.borrow(), other).is_some()))
+            }
+            QUERY_SELECTOR | QUERY_SELECTOR_ALL | BY_TAG | BY_CLASS => {
+                // The document's own element is a match candidate too.
+                let found = self.search(root_id, binding, args, heap, true)?;
+                Ok(found)
+            }
+            _ => Err(type_error("Illegal invocation")),
+        }
+    }
+
+    fn create(&self, node: Node, heap: &mut Heap) -> Value {
+        let id = node.id();
+        self.detached.borrow_mut().push(node);
+        self.wrapper(id, heap)
+    }
+
+    fn first_tag(&self, root: usize, tag: &str) -> Option<usize> {
+        let mut out = Vec::new();
+        self.with_forest(|forest| {
+            let node = forest.get_ref(root)?;
+            if node.is_element(tag) {
+                return Some(root);
+            }
+            dom_tree::descendants(node, &mut Vec::new(), &|n, _| n.is_element(tag), 1, &mut out);
+            out.first().copied()
+        })
+    }
+
+    fn text_of(&self, id: usize) -> String {
+        self.with_forest(|forest| {
+            let mut text = String::new();
+            if let Some(node) = forest.get_ref(id) {
+                dom_tree::text_content(node, &mut text);
+            }
+            text
+        })
+    }
+
+    /// `querySelector(All)`, `getElementsBy*` below `scope`.
+    fn search(&self, scope: usize, binding: u32, args: &[Value], heap: &mut Heap, include_scope: bool) -> Result<Value, Value> {
+        let query = string_argument(args, 0)?;
+        let first_only = binding == QUERY_SELECTOR;
+        let selectors = match binding {
+            QUERY_SELECTOR | QUERY_SELECTOR_ALL => Some(dom_tree::parse_selectors(&query).ok_or_else(|| {
+                dom_exception(heap, "SyntaxError", &format!("'{query}' is not a valid selector"), 12)
+            })?),
+            _ => None,
+        };
+        let tag = query.to_ascii_lowercase();
+        let classes: Vec<String> = query.split_whitespace().map(str::to_string).collect();
+        let keep = |node: &Node, ancestors: &[&Node]| match binding {
+            BY_TAG => tag == "*" || node.is_element(&tag),
+            BY_CLASS => {
+                let have = node.get_attribute("class").unwrap_or("");
+                !classes.is_empty() && classes.iter().all(|c| have.split_whitespace().any(|h| h == c))
+            }
+            _ => selectors.as_deref().is_some_and(|s| dom_tree::matches_any(node, ancestors, s)),
+        };
+        let limit = if first_only { 1 } else { usize::MAX };
+        let ids = self.with_forest(|forest| {
+            let mut out = Vec::new();
+            let Some(node) = forest.get_ref(scope) else { return out };
+            let mut ancestors = forest.ancestors(scope);
+            if include_scope && keep(node, &ancestors) {
+                out.push(scope);
+            }
+            dom_tree::descendants(node, &mut ancestors, &keep, limit.saturating_sub(out.len()).max(usize::from(out.is_empty())), &mut out);
+            out.truncate(limit);
+            out
+        });
+        if first_only {
+            Ok(self.wrap(ids.first().copied(), heap))
+        } else {
+            Ok(self.list(ids, heap))
+        }
+    }
+
+    fn node_call(&self, id: usize, binding: u32, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
+        match binding {
+            GET_ATTRIBUTE | HAS_ATTRIBUTE | SET_ATTRIBUTE | REMOVE_ATTRIBUTE => self.attribute_call(id, binding, args, heap),
+            INSERT_TEXT => self.insert_adjacent(id, args, heap, false),
+            INSERT_HTML => self.insert_adjacent(id, args, heap, true),
+            APPEND_CHILD => {
+                let child = self.node_argument(args, 0)?;
+                self.move_node(id, child, None, heap)?;
+                Ok(args[0].clone())
+            }
+            INSERT_BEFORE => {
+                let child = self.node_argument(args, 0)?;
+                let before = match args.get(1) {
+                    None | Some(Value::Null | Value::Undefined) => None,
+                    Some(_) => Some(self.node_argument(args, 1)?),
+                };
+                self.move_node(id, child, before, heap)?;
+                Ok(args[0].clone())
+            }
+            REPLACE_CHILD => {
+                let new = self.node_argument(args, 0)?;
+                let old = self.node_argument(args, 1)?;
+                self.move_node(id, new, Some(old), heap)?;
+                self.with_forest(|forest| forest.remove(old));
+                Ok(args[1].clone())
+            }
+            REMOVE_CHILD => {
+                let child = self.node_argument(args, 0)?;
+                let is_child = self.with_forest(|forest| forest.parent_of(child).is_some_and(|(parent, _)| parent == id));
+                if !is_child {
+                    return Err(dom_exception(heap, "NotFoundError", "The node is not a child of this node", 8));
+                }
+                self.with_forest(|forest| forest.remove(child));
+                Ok(args[0].clone())
+            }
+            REMOVE => {
+                self.with_forest(|forest| forest.parent_of(id).is_some().then(|| forest.remove(id)));
+                Ok(Value::Undefined)
+            }
+            APPEND | PREPEND => {
+                let first = if binding == PREPEND {
+                    self.with_forest(|forest| forest.get_ref(id).and_then(|n| n.children().first().map(Node::id)))
+                } else {
+                    None
+                };
+                for value in args {
+                    let child = self.node_or_text(value)?;
+                    self.move_node(id, child, first, heap)?;
+                }
+                Ok(Value::Undefined)
+            }
+            CONTAINS => {
+                let other = match args.first() {
+                    Some(Value::Object(_)) => self.node_argument(args, 0)?,
+                    _ => return Ok(Value::Bool(false)),
+                };
+                Ok(Value::Bool(self.with_forest(|forest| {
+                    forest.get_ref(id).is_some_and(|node| dom_tree::find_ref(node, other).is_some())
+                })))
+            }
+            CLONE_NODE => {
+                let deep = args.first().is_some_and(truthy);
+                let copy = self.with_forest(|forest| forest.get_ref(id).map(|node| dom_tree::clone_node(node, deep)));
+                Ok(copy.map(|node| self.create(node, heap)).unwrap_or(Value::Null))
+            }
+            QUERY_SELECTOR | QUERY_SELECTOR_ALL | BY_TAG | BY_CLASS => self.search(id, binding, args, heap, false),
+            MATCHES | CLOSEST => {
+                let query = string_argument(args, 0)?;
+                let selectors = dom_tree::parse_selectors(&query)
+                    .ok_or_else(|| dom_exception(heap, "SyntaxError", &format!("'{query}' is not a valid selector"), 12))?;
+                let found = self.with_forest(|forest| {
+                    let ancestors = forest.ancestors(id);
+                    let node = forest.get_ref(id)?;
+                    if dom_tree::matches_any(node, &ancestors, &selectors) {
+                        return Some(id);
+                    }
+                    if binding == MATCHES {
+                        return None;
+                    }
+                    (0..ancestors.len()).rev().find_map(|i| {
+                        dom_tree::matches_any(ancestors[i], &ancestors[..i], &selectors).then(|| ancestors[i].id())
+                    })
+                });
+                if binding == MATCHES {
+                    Ok(Value::Bool(found.is_some()))
+                } else {
+                    Ok(self.wrap(found, heap))
+                }
+            }
+            HAS_CHILD_NODES => Ok(Value::Bool(self.with_forest(|forest| forest.get_ref(id).is_some_and(|n| !n.children().is_empty())))),
+            NOTHING => Ok(Value::Undefined),
+            RECT => {
+                let rect = heap.alloc_object();
+                for key in ["x", "y", "top", "left", "right", "bottom", "width", "height"] {
+                    heap.set_prop(rect, key, Value::Int(0));
+                }
+                Ok(Value::Object(rect))
+            }
+            _ => self.node_accessor(id, binding, args, heap),
+        }
+    }
+
+    fn move_node(&self, parent: usize, child: usize, before: Option<usize>, heap: &mut Heap) -> Result<(), Value> {
+        self.with_forest(|forest| forest.insert(parent, child, before))
+            .map_err(|name| dom_exception(heap, name, "The node cannot be inserted here", if name == "NotFoundError" { 8 } else { 3 }))
+    }
+
+    fn node_accessor(&self, id: usize, binding: u32, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
+        let root_id = self.root.borrow().id();
+        match binding {
+            TEXT_GET => {
+                let is_comment = self.with_forest(|f| f.get_ref(id).is_some_and(|n| matches!(n.node_type(), NodeType::Comment(_))));
+                if is_comment {
+                    return self.node_accessor(id, DATA_GET, args, heap);
+                }
+                Ok(Value::String(self.text_of(id)))
+            }
+            TEXT_SET => {
+                let text = string_argument(args, 0)?;
+                self.with_forest(|forest| {
+                    let Some(node) = forest.get(id) else { return };
+                    if let NodeType::Text(value) | NodeType::Comment(value) = node.node_type_mut() {
+                        value.clear();
+                        value.push_str(&text);
+                        return;
+                    }
+                    node.clear_children();
+                    if !text.is_empty() {
+                        node.add_child(Node::new(NodeType::Text(text)));
+                    }
+                });
+                Ok(Value::Undefined)
+            }
+            HTML_GET | OUTER_HTML => Ok(Value::String(self.with_forest(|forest| {
+                let mut out = String::new();
+                if let Some(node) = forest.get_ref(id) {
+                    if binding == OUTER_HTML {
+                        dom_tree::serialize(node, &mut out);
+                    } else {
+                        dom_tree::serialize_children(node, &mut out);
+                    }
+                }
+                out
+            }))),
+            HTML_SET => {
+                let html = string_argument(args, 0)?;
+                let children = dom_tree::parse_fragment(&html);
+                self.with_forest(|forest| {
+                    if let Some(node) = forest.get(id)
+                        && matches!(node.node_type(), NodeType::Element { .. })
+                    {
+                        node.clear_children();
+                        for child in children {
+                            node.add_child(child);
+                        }
+                    }
+                });
+                Ok(Value::Undefined)
+            }
+            TAG_NAME | NODE_NAME => Ok(self.with_forest(|forest| match forest.get_ref(id).map(Node::node_type) {
+                Some(NodeType::Element { tag_name, .. }) if tag_name == FRAGMENT => Value::String(FRAGMENT.into()),
+                Some(NodeType::Element { tag_name, .. }) => Value::String(tag_name.to_ascii_uppercase()),
+                Some(NodeType::Text(_)) if binding == NODE_NAME => Value::String("#text".into()),
+                Some(NodeType::Comment(_)) if binding == NODE_NAME => Value::String("#comment".into()),
+                _ => Value::Undefined,
+            })),
+            NODE_TYPE => Ok(Value::Int(self.with_forest(|forest| match forest.get_ref(id) {
+                Some(node) if dom_tree::is_fragment(node) => 11,
+                Some(node) => match node.node_type() {
+                    NodeType::Element { .. } => 1,
+                    NodeType::Text(_) => 3,
+                    NodeType::Comment(_) => 8,
+                },
+                None => 0,
+            }))),
+            PARENT_NODE | PARENT_ELEMENT => {
+                if id == root_id {
+                    let parent = binding == PARENT_NODE && !self.root_is_document();
+                    return Ok(if parent { Value::Object(self.document) } else { Value::Null });
+                }
+                let parent = self.with_forest(|forest| forest.parent_of(id).map(|(parent, _)| parent));
+                Ok(self.wrap(parent, heap))
+            }
+            CHILDREN | CHILD_NODES => {
+                let ids = self.with_forest(|forest| {
+                    forest
+                        .get_ref(id)
+                        .map(|node| {
+                            node.children()
+                                .iter()
+                                .filter(|c| binding == CHILD_NODES || matches!(c.node_type(), NodeType::Element { .. }))
+                                .map(Node::id)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                });
+                Ok(self.list(ids, heap))
+            }
+            FIRST_CHILD | LAST_CHILD | FIRST_ELEMENT | LAST_ELEMENT => {
+                let found = self.with_forest(|forest| {
+                    let children = forest.get_ref(id)?.children();
+                    let wanted = |c: &&Node| matches!(binding, FIRST_CHILD | LAST_CHILD) || matches!(c.node_type(), NodeType::Element { .. });
+                    if matches!(binding, FIRST_CHILD | FIRST_ELEMENT) {
+                        children.iter().find(wanted).map(Node::id)
+                    } else {
+                        children.iter().rev().find(wanted).map(Node::id)
+                    }
+                });
+                Ok(self.wrap(found, heap))
+            }
+            NEXT_SIBLING | PREVIOUS_SIBLING | NEXT_ELEMENT | PREVIOUS_ELEMENT => {
+                let found = self.with_forest(|forest| {
+                    let (parent, index) = forest.parent_of(id)?;
+                    let siblings = forest.get_ref(parent)?.children();
+                    let elements_only = matches!(binding, NEXT_ELEMENT | PREVIOUS_ELEMENT);
+                    let ok = |c: &&Node| !elements_only || matches!(c.node_type(), NodeType::Element { .. });
+                    if matches!(binding, NEXT_SIBLING | NEXT_ELEMENT) {
+                        siblings[index + 1..].iter().find(ok).map(Node::id)
+                    } else {
+                        siblings[..index].iter().rev().find(ok).map(Node::id)
+                    }
+                });
+                Ok(self.wrap(found, heap))
+            }
+            ELEMENT_COUNT => Ok(Value::Int(self.with_forest(|forest| {
+                forest.get_ref(id).map_or(0, |n| n.children().iter().filter(|c| matches!(c.node_type(), NodeType::Element { .. })).count() as i32)
+            }))),
+            STYLE => Ok(self.companion(id, heap, &self.style_of, &self.styles, self.style_proto)),
+            CLASS_LIST => Ok(self.companion(id, heap, &self.class_list_of, &self.class_lists, self.class_proto)),
+            DATA_GET => Ok(self.with_forest(|forest| match forest.get_ref(id).map(Node::node_type) {
+                Some(NodeType::Text(text) | NodeType::Comment(text)) => Value::String(text.clone()),
+                _ => Value::Null,
+            })),
+            DATA_SET => {
+                let text = string_argument(args, 0)?;
+                self.with_forest(|forest| {
+                    if let Some(node) = forest.get(id)
+                        && let NodeType::Text(value) | NodeType::Comment(value) = node.node_type_mut()
+                    {
+                        value.clear();
+                        value.push_str(&text);
+                    }
+                });
+                Ok(Value::Undefined)
+            }
+            OWNER_DOCUMENT => Ok(Value::Object(self.document)),
+            IS_CONNECTED => Ok(Value::Bool(dom_tree::find_ref(&self.root.borrow(), id).is_some())),
+            b if (REFLECT_GET..REFLECT_GET + REFLECTED.len() as u32).contains(&b) => {
+                let attribute = REFLECTED[(b - REFLECT_GET) as usize].1;
+                Ok(Value::String(self.attribute(id, attribute).unwrap_or_default()))
+            }
+            b if (REFLECT_SET..REFLECT_SET + REFLECTED.len() as u32).contains(&b) => {
+                let attribute = REFLECTED[(b - REFLECT_SET) as usize].1;
+                self.set_attribute(id, attribute, Some(string_argument(args, 0)?));
+                Ok(Value::Undefined)
+            }
+            b if (FLAG_GET..FLAG_GET + FLAGS.len() as u32).contains(&b) => {
+                Ok(Value::Bool(self.attribute(id, FLAGS[(b - FLAG_GET) as usize].1).is_some()))
+            }
+            b if (FLAG_SET..FLAG_SET + FLAGS.len() as u32).contains(&b) => {
+                let on = args.first().is_some_and(truthy);
+                self.set_attribute(id, FLAGS[(b - FLAG_SET) as usize].1, on.then(String::new));
                 Ok(Value::Undefined)
             }
             _ => Err(type_error("Unknown document binding")),
         }
+    }
+
+    /// The node's `style` or `classList` object, made once.
+    fn companion(&self, id: usize, heap: &mut Heap, of: &RefCell<HashMap<usize, usize>>, owners: &RefCell<HashMap<usize, usize>>, proto: usize) -> Value {
+        if let Some(object) = of.borrow().get(&id) {
+            return Value::Object(*object);
+        }
+        let object = heap.alloc_object_with_prototype(Some(proto));
+        of.borrow_mut().insert(id, object);
+        owners.borrow_mut().insert(object, id);
+        Value::Object(object)
+    }
+
+    fn attribute(&self, id: usize, name: &str) -> Option<String> {
+        self.with_forest(|forest| forest.get_ref(id)?.get_attribute(name).map(str::to_string))
+    }
+
+    /// Sets, or with `None` removes, an attribute.
+    fn set_attribute(&self, id: usize, name: &str, value: Option<String>) {
+        self.with_forest(|forest| {
+            if let Some(node) = forest.get(id)
+                && let NodeType::Element { attributes, .. } = node.node_type_mut()
+            {
+                match value {
+                    Some(value) => match attributes.iter_mut().find(|a| a.name == name) {
+                        Some(attribute) => attribute.value = value,
+                        None => attributes.push(Attribute { name: name.to_string(), value }),
+                    },
+                    None => attributes.retain(|a| a.name != name),
+                }
+            }
+        });
+    }
+
+    fn attribute_call(&self, id: usize, binding: u32, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
+        let name = string_argument(args, 0)?.to_ascii_lowercase();
+        let is_element = self.with_forest(|forest| match forest.get_ref(id) {
+            Some(node) => Ok(matches!(node.node_type(), NodeType::Element { .. })),
+            None => Err(()),
+        });
+        match is_element {
+            Err(()) => return Err(type_error("Element no longer belongs to this document")),
+            Ok(false) => return Err(type_error("Illegal invocation")),
+            Ok(true) => {}
+        }
+        match binding {
+            GET_ATTRIBUTE => Ok(self.attribute(id, &name).map(Value::String).unwrap_or(Value::Null)),
+            HAS_ATTRIBUTE => Ok(Value::Bool(self.attribute(id, &name).is_some())),
+            SET_ATTRIBUTE => {
+                let value = string_argument(args, 1)?;
+                if name.is_empty() || name.chars().any(|c| matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ' | '\0' | '/' | '=' | '>')) {
+                    return Err(dom_exception(heap, "InvalidCharacterError", "Invalid attribute name", 5));
+                }
+                self.set_attribute(id, &name, Some(value));
+                Ok(Value::Undefined)
+            }
+            _ => {
+                self.set_attribute(id, &name, None);
+                Ok(Value::Undefined)
+            }
+        }
+    }
+
+    fn insert_adjacent(&self, id: usize, args: &[Value], heap: &mut Heap, html: bool) -> Result<Value, Value> {
+        let position = string_argument(args, 0)?.to_ascii_lowercase();
+        let text = string_argument(args, 1)?;
+        if !matches!(position.as_str(), "beforebegin" | "afterbegin" | "beforeend" | "afterend") {
+            return Err(dom_exception(heap, "SyntaxError", "Invalid insertion position", 12));
+        }
+        let outside = matches!(position.as_str(), "beforebegin" | "afterend");
+        if self.root.borrow().id() == id && outside {
+            return Err(dom_exception(heap, "HierarchyRequestError", "A document cannot contain text children", 3));
+        }
+        let nodes = if html { dom_tree::parse_fragment(&text) } else { vec![Node::new(NodeType::Text(text))] };
+        self.with_forest(|forest| {
+            let (parent, index) = if outside {
+                // No parent: inserting alongside a detached root has no effect.
+                let Some((parent, index)) = forest.parent_of(id) else { return };
+                (parent, index + usize::from(position == "afterend"))
+            } else {
+                let Some(node) = forest.get_ref(id) else { return };
+                (id, if position == "afterbegin" { 0 } else { node.children().len() })
+            };
+            if let Some(parent) = forest.get(parent) {
+                for (offset, node) in nodes.into_iter().enumerate() {
+                    parent.children_mut().insert(index + offset, node);
+                }
+            }
+        });
+        Ok(Value::Undefined)
+    }
+
+    fn style_call(&self, owner: usize, binding: u32, args: &[Value]) -> Result<Value, Value> {
+        let mut declarations = dom_tree::parse_inline_style(&self.attribute(owner, "style").unwrap_or_default());
+        let write = |declarations: &[(String, String)]| {
+            let text = dom_tree::serialize_inline_style(declarations);
+            self.set_attribute(owner, "style", (!text.is_empty()).then_some(text));
+        };
+        let set = |declarations: &mut Vec<(String, String)>, name: String, value: String| {
+            declarations.retain(|(n, _)| *n != name);
+            if !value.trim().is_empty() {
+                declarations.push((name, value.trim().to_string()));
+            }
+        };
+        match binding {
+            CSS_TEXT_GET => Ok(Value::String(dom_tree::serialize_inline_style(&declarations))),
+            CSS_TEXT_SET => {
+                write(&dom_tree::parse_inline_style(&string_argument(args, 0)?));
+                Ok(Value::Undefined)
+            }
+            STYLE_SET_PROPERTY => {
+                let name = string_argument(args, 0)?.to_ascii_lowercase();
+                let value = args.get(1).map(string_value).transpose()?.unwrap_or_default();
+                set(&mut declarations, name, value);
+                write(&declarations);
+                Ok(Value::Undefined)
+            }
+            STYLE_GET_PROPERTY | STYLE_REMOVE_PROPERTY => {
+                let name = string_argument(args, 0)?.to_ascii_lowercase();
+                let old = declarations.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()).unwrap_or_default();
+                if binding == STYLE_REMOVE_PROPERTY {
+                    declarations.retain(|(n, _)| *n != name);
+                    write(&declarations);
+                }
+                Ok(Value::String(old))
+            }
+            b if (STYLE_GET..STYLE_GET + STYLE_PROPERTIES.len() as u32).contains(&b) => {
+                let name = dom_tree::css_name(STYLE_PROPERTIES[(b - STYLE_GET) as usize]);
+                Ok(Value::String(declarations.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()).unwrap_or_default()))
+            }
+            b if (STYLE_SET..STYLE_SET + STYLE_PROPERTIES.len() as u32).contains(&b) => {
+                let name = dom_tree::css_name(STYLE_PROPERTIES[(b - STYLE_SET) as usize]);
+                let value = args.first().map(string_value).transpose()?.unwrap_or_default();
+                set(&mut declarations, name, value);
+                write(&declarations);
+                Ok(Value::Undefined)
+            }
+            _ => Err(type_error("Illegal invocation")),
+        }
+    }
+
+    fn class_call(&self, owner: usize, binding: u32, args: &[Value]) -> Result<Value, Value> {
+        let mut classes: Vec<String> = self.attribute(owner, "class").unwrap_or_default().split_whitespace().map(str::to_string).collect();
+        let write = |classes: &[String]| self.set_attribute(owner, "class", Some(classes.join(" ")));
+        match binding {
+            CLASS_LENGTH => Ok(Value::Int(classes.len() as i32)),
+            CLASS_CONTAINS => Ok(Value::Bool(classes.contains(&string_argument(args, 0)?))),
+            CLASS_ADD | CLASS_REMOVE => {
+                for value in args {
+                    let name = string_value(value)?;
+                    classes.retain(|c| *c != name);
+                    if binding == CLASS_ADD {
+                        classes.push(name);
+                    }
+                }
+                write(&classes);
+                Ok(Value::Undefined)
+            }
+            CLASS_TOGGLE => {
+                let name = string_argument(args, 0)?;
+                let on = match args.get(1) {
+                    Some(Value::Undefined) | None => !classes.contains(&name),
+                    Some(force) => truthy(force),
+                };
+                classes.retain(|c| *c != name);
+                if on {
+                    classes.push(name);
+                }
+                write(&classes);
+                Ok(Value::Bool(on))
+            }
+            _ => Err(type_error("Illegal invocation")),
+        }
+    }
+}
+
+fn element_node(tag: &str) -> Node {
+    Node::new(NodeType::Element { tag_name: tag.to_string(), attributes: Vec::new(), events: Vec::new() })
+}
+
+/// JavaScript truthiness for the primitive values the bindings read.
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Undefined | Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Int(n) => *n != 0,
+        Value::Number(n) => *n != 0.0 && !n.is_nan(),
+        Value::String(s) => !s.is_empty(),
+        _ => true,
     }
 }
 
@@ -179,23 +985,18 @@ fn dom_exception(heap: &mut Heap, name: &str, message: &str, code: i32) -> Value
     Value::Object(object)
 }
 
-fn string_argument(args: &[Value], index: usize) -> Result<String, Value> {
-    let value = args
-        .get(index)
-        .ok_or_else(|| type_error("Missing required argument"))?;
+fn string_value(value: &Value) -> Result<String, Value> {
     match value {
-        Value::Undefined
-        | Value::Null
-        | Value::Bool(_)
-        | Value::Int(_)
-        | Value::Number(_)
-        | Value::BigInt(_)
-        | Value::String(_) => Ok(value.to_string()),
+        Value::Undefined | Value::Null | Value::Bool(_) | Value::Int(_) | Value::Number(_) | Value::BigInt(_) | Value::String(_) => {
+            Ok(value.to_string())
+        }
         // Full ToPrimitive must invoke JS and is intentionally still unsupported.
-        _ => Err(type_error(
-            "DOM string conversion requires a primitive value",
-        )),
+        _ => Err(type_error("DOM string conversion requires a primitive value")),
     }
+}
+
+fn string_argument(args: &[Value], index: usize) -> Result<String, Value> {
+    string_value(args.get(index).ok_or_else(|| type_error("Missing required argument"))?)
 }
 
 fn find_id<'a>(node: &'a Node, id: &str) -> Option<&'a Node> {
@@ -203,40 +1004,4 @@ fn find_id<'a>(node: &'a Node, id: &str) -> Option<&'a Node> {
         return Some(node);
     }
     node.children().iter().find_map(|child| find_id(child, id))
-}
-
-fn find_node(node: &mut Node, id: usize) -> Option<&mut Node> {
-    if node.id() == id {
-        return Some(node);
-    }
-    node.children_mut()
-        .iter_mut()
-        .find_map(|child| find_node(child, id))
-}
-
-fn insert_text(node: &mut Node, id: usize, position: &str, text: &str) -> bool {
-    if node.id() == id {
-        match position {
-            "afterbegin" => node
-                .children_mut()
-                .insert(0, Node::new(NodeType::Text(text.to_string()))),
-            "beforeend" => node.add_child(Node::new(NodeType::Text(text.to_string()))),
-            _ => (), // No parent: inserting alongside the tree root has no effect.
-        }
-        return true;
-    }
-    if matches!(position, "beforebegin" | "afterend") {
-        if let Some(index) = node.children().iter().position(|child| child.id() == id) {
-            let offset = usize::from(position == "afterend");
-            node.children_mut()
-                .insert(index + offset, Node::new(NodeType::Text(text.to_string())));
-            return true;
-        }
-    }
-    for child in node.children_mut() {
-        if insert_text(child, id, position, text) {
-            return true;
-        }
-    }
-    false
 }

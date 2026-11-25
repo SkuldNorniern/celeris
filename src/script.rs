@@ -15,6 +15,7 @@ use crate::dom;
 
 #[cfg(feature = "liora")]
 mod dom_host;
+mod dom_tree;
 
 /// `(level, message)` pairs from `console.*`.
 pub type ConsoleSender = Sender<(String, String)>;
@@ -102,6 +103,13 @@ mod liora_engine {
 
     const PAGE_SCRIPT_STEPS: u64 = 5_000_000;
 
+    /// Events and timers for the page, in JavaScript.
+    const PRELUDE: &str = include_str!("script/dom_prelude.js");
+
+    /// The document finished parsing and its scripts ran: fire the load
+    /// events, then run the timers that are already due.
+    const LOADED: &str = "document.readyState = 'interactive'; __celeris_fire(document, 'DOMContentLoaded', true); document.readyState = 'complete'; __celeris_fire(window, 'load', false); __celeris_run_timers(1000, 5000);";
+
     /// A realm whose global object is also `window`, `self` and friends.
     fn page_realm() -> Realm {
         let mut realm = Realm::new();
@@ -158,6 +166,16 @@ mod liora_engine {
 
         fn bind_document(&mut self, document: Rc<RefCell<dom::Node>>) {
             self.document = Some(Rc::new(DocumentHost::install(&mut self.realm, document)));
+            if let Err(e) = self.run_script(PRELUDE, "dom prelude") {
+                log::error!(target: "javascript", "DOM prelude failed: {}", e);
+            }
+        }
+
+        fn dom_content_loaded(&mut self) -> Result<(), String> {
+            if self.document.is_none() {
+                return Ok(());
+            }
+            self.run_script(LOADED, "page load events")
         }
 
         fn set_console_sender(&mut self, sender: ConsoleSender) {
