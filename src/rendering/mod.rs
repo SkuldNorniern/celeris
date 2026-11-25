@@ -1,6 +1,7 @@
 use crate::css::style::StyledNode;
 use std::error::Error;
 
+pub mod computed;
 pub mod layout;
 pub mod painter;
 pub mod tree;
@@ -29,6 +30,7 @@ pub struct TextStyle {
     pub size: f32,
     pub weight: u16,
     pub line_height: f32,
+    pub italic: bool,
 }
 
 impl From<&layout::ComputedStyle> for TextStyle {
@@ -48,6 +50,7 @@ impl From<&layout::ComputedStyle> for TextStyle {
                 LineHeight::Number(n) => style.font_size * n,
                 LineHeight::Length(h) => h,
             },
+            italic: false,
         }
     }
 }
@@ -123,7 +126,7 @@ pub enum DisplayItem {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Color {
     r: u8,
     g: u8,
@@ -180,6 +183,10 @@ impl Painter {
 }
 
 impl Color {
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
     pub fn rgba(&self) -> (u8, u8, u8, u8) {
         (self.r, self.g, self.b, self.a)
     }
