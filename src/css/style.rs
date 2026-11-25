@@ -324,7 +324,7 @@ fn cascade_node<'a>(node: &'a Node, ancestors: &mut Vec<&'a Node>, index: &RuleI
 
 thread_local! {
     /// Selector lists inside `:not()`, `:is()` and `:where()`, parsed once.
-    static INNER_SELECTORS: std::cell::RefCell<HashMap<String, Vec<Selector>>> = Default::default();
+    static INNER_SELECTORS: std::cell::RefCell<HashMap<String, std::rc::Rc<Vec<Selector>>>> = Default::default();
 }
 
 /// Whether a pseudo-class holds for `node`. User-action states (`:hover`,
@@ -391,6 +391,7 @@ fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
                             Rule::StyleRule { selectors, .. } => Some(selectors.clone()),
                             _ => None,
                         })
+                        .map(std::rc::Rc::new)
                         .unwrap_or_default()
                 }).clone()
             });
