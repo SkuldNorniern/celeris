@@ -1,3 +1,4 @@
+mod cookies;
 mod error;
 mod http;
 mod pool;
@@ -7,6 +8,7 @@ mod user_agent;
 
 pub use error::NetworkError;
 pub use uri::Uri;
+use cookies::CookieJar;
 use pool::ConnectionPool;
 use tokio::sync::Mutex;
 use std::collections::HashMap;
@@ -236,95 +238,3 @@ fn freshness(response: &http::Response) -> Option<std::time::Duration> {
     max_age.filter(|&seconds| seconds > 0).map(std::time::Duration::from_secs)
 }
 
-// Simple in-memory cookie jar for session persistence
-struct CookieJar {
-    // Map: domain -> (name -> Cookie)
-    cookies: HashMap<String, HashMap<String, Cookie>>,
-}
-
-#[derive(Clone)]
-struct Cookie {
-    name: String,
-    value: String,
-    path: String,
-    // secure: bool, // For future: only send over HTTPS
-    // http_only: bool, // For future: not accessible via JS
-}
-
-impl CookieJar {
-    fn new() -> Self {
-        Self {
-            cookies: HashMap::new(),
-        }
-    }
-
-    // Extract cookies from Set-Cookie headers and store them
-    fn extract_cookies(&mut self, url: &str, headers: &http::Headers) {
-        let domain = match Uri::parse(url) {
-            Ok(uri) => uri.host().to_lowercase(),
-            Err(_) => return,
-        };
-
-        // Process all Set-Cookie headers (there can be multiple)
-        if let Some(set_cookies) = headers.get_all("set-cookie") {
-            for set_cookie in set_cookies {
-                if let Some(cookie) = parse_set_cookie(set_cookie, &domain) {
-                    self.cookies
-                        .entry(domain.clone())
-                        .or_default()
-                        .insert(cookie.name.clone(), cookie);
-                }
-            }
-        }
-    }
-
-    // Build Cookie header for a request
-    fn get_cookie_header(&self, url: &str) -> Option<String> {
-        let uri = Uri::parse(url).ok()?;
-        let domain = uri.host().to_lowercase();
-        let path = uri.path();
-
-        let domain_cookies = self.cookies.get(&domain)?;
-        if domain_cookies.is_empty() {
-            return None;
-        }
-
-        let cookies: Vec<String> = domain_cookies
-            .values()
-            .filter(|c| path.starts_with(&c.path))
-            .map(|c| format!("{}={}", c.name, c.value))
-            .collect();
-
-        if cookies.is_empty() {
-            None
-        } else {
-            Some(cookies.join("; "))
-        }
-    }
-}
-
-fn parse_set_cookie(header_value: &str, _default_domain: &str) -> Option<Cookie> {
-    // Format: name=value; Path=/; Domain=...; Secure; HttpOnly
-    let mut parts = header_value.split(';');
-    let name_value = parts.next()?.trim();
-    let (name, value) = name_value.split_once('=')?;
-
-    let mut path = "/".to_string();
-
-    for attr in parts {
-        let attr = attr.trim();
-        if let Some((key, val)) = attr.split_once('=') {
-            let key_lower = key.trim().to_lowercase();
-            if key_lower == "path" {
-                path = val.trim().to_string();
-            }
-            // We ignore Domain, Secure, HttpOnly, etc. for simplicity
-        }
-    }
-
-    Some(Cookie {
-        name: name.trim().to_string(),
-        value: value.trim().to_string(),
-        path,
-    })
-}
