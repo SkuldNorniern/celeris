@@ -3,6 +3,7 @@ mod dom;
 mod html;
 pub mod logger;
 mod networking;
+mod prefetch;
 pub mod rendering;
 #[cfg(feature = "legacy-js")]
 mod javascript;
@@ -176,13 +177,35 @@ impl Browser {
         use std::cell::RefCell;
         let shared_dom_root = Rc::new(RefCell::new(root_node.clone()));
 
+        // Everything the parsed document names starts downloading now.
+        let base_uri = crate::networking::Uri::parse(url).ok();
+        let mut prefetch = prefetch::Prefetch::new(self.networking.clone());
+        if let Some(base) = &base_uri {
+            let root = shared_dom_root.borrow();
+            let mut sources = Vec::new();
+            self.collect_css_sources(&root, &mut sources);
+            let scripts = if self.config.enable_javascript { page_scripts(&root) } else { Vec::new() };
+            let script_urls = scripts.iter().filter_map(|script| match script {
+                PageScript::External { src, .. } => Some(src.as_str()),
+                PageScript::Inline(_) => None,
+            });
+            let style_urls = sources.iter().filter_map(|source| match source {
+                CssSource::External(href) => Some(href.as_str()),
+                CssSource::Inline(_) => None,
+            });
+            for reference in script_urls.chain(style_urls) {
+                if let Ok(resolved) = base.resolve_reference(reference) {
+                    prefetch.start(&resolved);
+                }
+            }
+        }
+
         if self.config.enable_javascript {
             self.script.begin_page();
             self.script.bind_document(Rc::clone(&shared_dom_root));
 
             let scripts = page_scripts(&shared_dom_root.borrow());
-            let base_uri = crate::networking::Uri::parse(url).ok();
-            self.run_page_scripts(scripts, base_uri.as_ref()).await;
+            self.run_page_scripts(scripts, base_uri.as_ref(), &mut prefetch).await;
             if let Err(e) = self.script.dom_content_loaded() {
                 log::warn!(target: "javascript", "Error firing DOMContentLoaded: {}", e);
             }
@@ -207,8 +230,8 @@ impl Browser {
         debug!(target: "browser", "Found root node with {} children", root.children().len());
 
         // Parse CSS
-        let base_uri = crate::networking::Uri::parse(url).ok();
-        let stylesheet = self.load_stylesheets(&*root, base_uri.as_ref()).await;
+        let stylesheet = self.load_stylesheets(&*root, base_uri.as_ref(), &mut prefetch).await;
+        drop(prefetch);
         log::info!(target: "browser", "Loaded stylesheet with {} rules", stylesheet.rules().len());
         drop(root);
         self.page = Some(Page {
@@ -393,6 +416,7 @@ impl Browser {
         &mut self,
         scripts: Vec<PageScript>,
         base_uri: Option<&crate::networking::Uri>,
+        prefetch: &mut prefetch::Prefetch,
     ) {
         let (now, later): (Vec<_>, Vec<_>) = scripts.into_iter().partition(|s| !s.deferred());
         for script in now.into_iter().chain(later) {
@@ -408,13 +432,18 @@ impl Browser {
                     let Some(base_uri) = base_uri else {
                         continue;
                     };
-                    self.run_external_script(&src, base_uri).await;
+                    self.run_external_script(&src, base_uri, prefetch).await;
                 }
             }
         }
     }
 
-    async fn run_external_script(&mut self, src: &str, base_uri: &crate::networking::Uri) {
+    async fn run_external_script(
+        &mut self,
+        src: &str,
+        base_uri: &crate::networking::Uri,
+        prefetch: &mut prefetch::Prefetch,
+    ) {
         let resolved = match base_uri.resolve_reference(src) {
             Ok(u) => u,
             Err(e) => {
@@ -429,7 +458,7 @@ impl Browser {
             }
         };
         debug!(target: "browser", "Loading external JavaScript from {}", resolved);
-        let response = match self.networking.0.fetch(&resolved).await {
+        let response = match prefetch.take(&resolved).await {
             Ok(response) => response,
             Err(e) => {
                 log::warn!(target: "browser", "Failed to load external script {}: {}", resolved, e);
@@ -539,6 +568,7 @@ impl Browser {
         &self,
         root: &dom::Node,
         base_uri: Option<&crate::networking::Uri>,
+        prefetch: &mut prefetch::Prefetch,
     ) -> css::StyleSheet {
         const CSS_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -577,7 +607,7 @@ impl Browser {
                     // Fetch with timeout to avoid hanging on slow/broken CSS resources
                     let fetch_result = tokio::time::timeout(
                         CSS_FETCH_TIMEOUT,
-                        self.networking.0.fetch(&resolved)
+                        prefetch.take(&resolved)
                     ).await;
                     
                     let response = match fetch_result {
@@ -654,6 +684,59 @@ enum CssSource {
 
 #[cfg(test)]
 mod tests {
+    /// Serves `/<n>.js` after `delay`, as `console.log('<n>')`, one thread
+    /// per connection.
+    fn serve_slow_scripts(delay: std::time::Duration) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                    loop {
+                        let mut head = Vec::new();
+                        let mut byte = [0; 1];
+                        while !head.ends_with(b"\r\n\r\n") {
+                            if stream.read(&mut byte).unwrap_or(0) != 1 {
+                                return;
+                            }
+                            head.push(byte[0]);
+                        }
+                        let head = String::from_utf8_lossy(&head).to_string();
+                        let name = head.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/').trim_end_matches(".js").to_string();
+                        std::thread::sleep(delay);
+                        let body = format!("console.log('{name}');");
+                        if write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        base
+    }
+
+    #[cfg(feature = "liora")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_scripts_download_together_and_run_in_order() {
+        let delay = std::time::Duration::from_millis(300);
+        let base = serve_slow_scripts(delay);
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let html = "<html><head><script src='/1.js'></script><script src='/2.js'></script><script defer src='/3.js'></script></head><body><script src='/4.js'></script><p>x</p></body></html>";
+        let started = std::time::Instant::now();
+        browser.load_html(html, &format!("{base}/page")).await.unwrap();
+        let took = started.elapsed();
+        let order: Vec<String> = rx.try_iter().map(|(_, message)| message).collect();
+        assert_eq!(order, ["1", "2", "4", "3"]);
+        assert!(took < delay * 3, "four scripts took {took:?}, as if fetched one by one");
+    }
+
     #[cfg(feature = "liora")]
     #[tokio::test]
     async fn live_script_mutations_reach_initial_and_subsequent_frames() {

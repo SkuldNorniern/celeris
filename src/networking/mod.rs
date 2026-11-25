@@ -1,6 +1,6 @@
 mod cookies;
 mod error;
-mod http;
+pub(crate) mod http;
 mod pool;
 mod tcp;
 mod uri;

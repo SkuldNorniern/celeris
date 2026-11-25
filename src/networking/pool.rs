@@ -6,10 +6,15 @@ use std::time::{Duration, Instant};
 /// Default timeout for connection and request operations
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Simple connection pool for HTTP keep-alive connections.
-/// Keyed by host:port, stores idle connections with a TTL.
+/// Idle connections kept per host, as browsers open up to six.
+const IDLE_PER_HOST: usize = 6;
+/// Idle connections kept across all hosts.
+const IDLE_TOTAL: usize = 64;
+
+/// Keep-alive connections, idle ones kept per scheme, host and port for
+/// a while.
 pub struct ConnectionPool {
-    connections: Mutex<HashMap<String, PooledConnection>>,
+    connections: Mutex<HashMap<String, Vec<PooledConnection>>>,
     max_idle_time: Duration,
     connect_timeout: Duration,
 }
@@ -28,19 +33,19 @@ impl ConnectionPool {
         }
     }
 
-    /// A connection for `uri`: an idle one from the pool, or a new one.
-    /// Says whether it was reused, since the server may have closed it.
+    /// A connection for `uri`: the most recently used idle one, or a new
+    /// one. Says whether it was reused, since the server may have closed it.
     pub async fn get(&self, uri: &Uri) -> Result<(TcpConnection, bool), NetworkError> {
         let key = pool_key(uri);
-        
-        // Try to get an existing connection from the pool
         let mut pool = self.connections.lock().await;
-        if let Some(pooled) = pool.remove(&key) {
-            if pooled.last_used.elapsed() < self.max_idle_time {
-                log::debug!(target: "network", "Reusing pooled connection for {}", key);
-                return Ok((pooled.connection, true));
+        if let Some(idle) = pool.get_mut(&key) {
+            while let Some(pooled) = idle.pop() {
+                if pooled.last_used.elapsed() < self.max_idle_time {
+                    log::debug!(target: "network", "Reusing pooled connection for {}", key);
+                    return Ok((pooled.connection, true));
+                }
             }
-            log::debug!(target: "network", "Dropping expired connection for {}", key);
+            pool.remove(&key);
         }
         drop(pool);
         Ok((self.connect(uri).await?, false))
@@ -60,25 +65,24 @@ impl ConnectionPool {
     pub async fn put(&self, uri: &Uri, connection: TcpConnection) {
         let key = pool_key(uri);
         let mut pool = self.connections.lock().await;
-        
-        // Evict old connections if pool is getting large
-        if pool.len() >= 16 {
-            let now = Instant::now();
-            pool.retain(|_, v| now.duration_since(v.last_used) < self.max_idle_time);
-        }
-
-        pool.insert(key, PooledConnection {
-            connection,
-            last_used: Instant::now(),
-        });
-    }
-
-    /// Evict expired connections from the pool.
-    #[allow(dead_code)]
-    pub async fn evict_expired(&self) {
-        let mut pool = self.connections.lock().await;
         let now = Instant::now();
-        pool.retain(|_, v| now.duration_since(v.last_used) < self.max_idle_time);
+        if pool.values().map(Vec::len).sum::<usize>() >= IDLE_TOTAL {
+            for idle in pool.values_mut() {
+                idle.retain(|c| now.duration_since(c.last_used) < self.max_idle_time);
+            }
+            pool.retain(|_, idle| !idle.is_empty());
+            if pool.values().map(Vec::len).sum::<usize>() >= IDLE_TOTAL {
+                return;
+            }
+        }
+        let idle = pool.entry(key).or_default();
+        if idle.len() >= IDLE_PER_HOST {
+            idle.remove(0);
+        }
+        idle.push(PooledConnection {
+            connection,
+            last_used: now,
+        });
     }
 }
 
