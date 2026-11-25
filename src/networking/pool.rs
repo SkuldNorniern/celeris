@@ -28,8 +28,9 @@ impl ConnectionPool {
         }
     }
 
-    /// Get a connection for the given URI, either from the pool or by creating a new one.
-    pub async fn get(&self, uri: &Uri) -> Result<TcpConnection, NetworkError> {
+    /// A connection for `uri`: an idle one from the pool, or a new one.
+    /// Says whether it was reused, since the server may have closed it.
+    pub async fn get(&self, uri: &Uri) -> Result<(TcpConnection, bool), NetworkError> {
         let key = pool_key(uri);
         
         // Try to get an existing connection from the pool
@@ -37,13 +38,17 @@ impl ConnectionPool {
         if let Some(pooled) = pool.remove(&key) {
             if pooled.last_used.elapsed() < self.max_idle_time {
                 log::debug!(target: "network", "Reusing pooled connection for {}", key);
-                return Ok(pooled.connection);
+                return Ok((pooled.connection, true));
             }
             log::debug!(target: "network", "Dropping expired connection for {}", key);
         }
         drop(pool);
+        Ok((self.connect(uri).await?, false))
+    }
 
-        // Create a new connection with timeout
+    /// A new connection, bypassing the pool.
+    pub async fn connect(&self, uri: &Uri) -> Result<TcpConnection, NetworkError> {
+        let key = pool_key(uri);
         log::debug!(target: "network", "Creating new connection for {}", key);
         tokio::time::timeout(self.connect_timeout, TcpConnection::connect(uri))
             .await

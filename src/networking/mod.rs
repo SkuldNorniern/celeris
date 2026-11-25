@@ -65,18 +65,17 @@ impl NetworkManager {
     /// Also says whether any redirect was followed.
     async fn fetch_with_pool(&self, url: &str) -> Result<(http::Response, bool), NetworkError> {
         const MAX_REDIRECTS: usize = 10;
-        const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
         let mut current = url.to_string();
 
         for hop in 0..MAX_REDIRECTS {
             let uri = Uri::parse(&current)?;
             let cookie_header = self.cookies.lock().await.get_cookie_header(&current);
-            let mut connection = self.pool.get(&uri).await?;
+            let (mut connection, reused) = self.pool.get(&uri).await?;
 
             let mut builder = http::Request::new()
                 .method(http::Method::GET)
                 .uri(uri.request_target())
-                .header("Host", uri.host())
+                .header("Host", &host_header(&uri))
                 .header("Connection", "keep-alive")
                 .header("User-Agent", user_agent::user_agent())
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
@@ -91,18 +90,20 @@ impl NetworkManager {
 
             let request = builder.build()?;
             
-            // Wrap send_request with timeout
-            let response = tokio::time::timeout(
-                REQUEST_TIMEOUT,
-                connection.send_request(&request)
-            )
-            .await
-            .map_err(|_| NetworkError::Timeout("Request timed out".to_string()))??;
-
-            // Don't reuse connections for now - causes hangs when the response 
-            // reading leaves the connection in a bad state.
-            // TODO: Fix response reading to properly drain the connection before reuse.
-            drop(connection);
+            let response = match send(&mut connection, &request).await {
+                Ok(response) => response,
+                // An idle pooled connection the server already closed:
+                // try once more on a new one.
+                Err(error) if reused && !matches!(error, NetworkError::Timeout(_)) => {
+                    log::debug!(target: "network", "Pooled connection failed ({error}), reconnecting");
+                    connection = self.pool.connect(&uri).await?;
+                    send(&mut connection, &request).await?
+                }
+                Err(error) => return Err(error),
+            };
+            if connection.is_keep_alive() {
+                self.pool.put(&uri, connection).await;
+            }
             self.cookies.lock().await.extract_cookies(&current, &response.headers);
 
             if is_redirect_status(response.status.code) {
@@ -120,6 +121,24 @@ impl NetworkManager {
 
 #[cfg(test)]
 mod tests;
+
+/// Sends `request` and reads the response, within the request timeout.
+async fn send(connection: &mut tcp::TcpConnection, request: &http::Request) -> Result<http::Response, NetworkError> {
+    const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    tokio::time::timeout(REQUEST_TIMEOUT, connection.send_request(request))
+        .await
+        .map_err(|_| NetworkError::Timeout("Request timed out".to_string()))?
+}
+
+/// `Host` names the port too when it is not the scheme's default.
+fn host_header(uri: &Uri) -> String {
+    match uri.port() {
+        Some(port) if !(uri.scheme() == "https" && port == 443 || uri.scheme() == "http" && port == 80) => {
+            format!("{}:{}", uri.host(), port)
+        }
+        _ => uri.host().to_string(),
+    }
+}
 
 fn is_redirect_status(code: u16) -> bool {
     matches!(code, 301 | 302 | 303 | 307 | 308)

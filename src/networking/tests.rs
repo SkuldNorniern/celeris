@@ -112,3 +112,87 @@ fn responses_without_cache_headers_are_not_stored() {
     headers.append("Vary".into(), "Cookie".into());
     assert!(super::freshness(&response(&headers)).is_none());
 }
+
+/// Answers requests on each connection until `requests_per_connection`
+/// have been served, then closes it. Counts the connections it accepted.
+async fn serve_kept(
+    requests_per_connection: usize,
+    body: &'static [u8],
+    accepted: &'static std::sync::atomic::AtomicUsize,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                for _ in 0..requests_per_connection {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut byte).await {
+                            Ok(1) => head.push(byte[0]),
+                            _ => return,
+                        }
+                    }
+                    if stream.write_all(body).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    base
+}
+
+const KEPT: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nkept";
+
+/// A body whose data holds what looks like the last chunk.
+const TRICKY_CHUNKS: &[u8] =
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\na\r\n0\r\n\r\nb\r\n3\r\nend\r\n0\r\n\r\n";
+
+#[tokio::test]
+async fn connections_are_reused_between_requests() {
+    static ACCEPTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let base = serve_kept(usize::MAX, KEPT, &ACCEPTED).await;
+    let network = NetworkManager::new();
+    for path in ["a", "b", "c"] {
+        let response = network.fetch(&format!("{base}/{path}")).await.expect("fetch");
+        assert_eq!(response.body, b"kept");
+    }
+    assert_eq!(ACCEPTED.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_pooled_connection_the_server_closed_is_replaced() {
+    static ACCEPTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let base = serve_kept(1, KEPT, &ACCEPTED).await;
+    let network = NetworkManager::new();
+    for path in ["a", "b"] {
+        let response = network.fetch(&format!("{base}/{path}")).await.expect("fetch");
+        assert_eq!(response.body, b"kept");
+    }
+    assert_eq!(ACCEPTED.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn chunk_data_that_looks_like_the_end_is_kept() {
+    static ACCEPTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let base = serve_kept(usize::MAX, TRICKY_CHUNKS, &ACCEPTED).await;
+    let network = NetworkManager::new();
+    for path in ["a", "b"] {
+        let response = network.fetch(&format!("{base}/{path}")).await.expect("fetch");
+        assert_eq!(response.body, b"a\r\n0\r\n\r\nbend");
+    }
+    assert_eq!(ACCEPTED.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn chunked_bodies_end_after_the_last_chunk_and_trailers() {
+    use super::tcp::chunked_end;
+    assert_eq!(chunked_end(b"4\r\nwiki\r\n0\r\n\r\n").ok(), Some(Some(14)));
+    assert_eq!(chunked_end(b"4;ext=1\r\nwiki\r\n0\r\nX-T: 1\r\n\r\nrest").ok(), Some(Some(28)));
+    assert_eq!(chunked_end(b"4\r\nwik").ok(), Some(None));
+    assert_eq!(chunked_end(b"4\r\nwiki\r\n0\r\n").ok(), Some(None));
+    assert!(chunked_end(b"zz\r\n").is_err());
+}

@@ -166,20 +166,39 @@ impl TcpConnection {
 
         // Now read the body
         let body_start = header_end;
+        let status = header_str
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
 
-        if is_chunked {
-            // For chunked, we need to read until we see the terminating chunk (0\r\n\r\n)
-            // The terminator can appear anywhere after the body start, followed by optional trailers
-            while !has_chunked_terminator(&data[body_start..]) {
+        if (100..200).contains(&status) || status == 204 || status == 304 {
+            // No body, whatever the headers say.
+            if data.len() > body_start {
+                self.keep_alive = false;
+            }
+            data.truncate(body_start);
+        } else if is_chunked {
+            // Walk the chunks exactly; bytes after the last one belong to
+            // nothing we asked for, so the connection is not reused then.
+            loop {
+                if let Some(end) = chunked_end(&data[body_start..])? {
+                    if data.len() > body_start + end {
+                        self.keep_alive = false;
+                        data.truncate(body_start + end);
+                    }
+                    break;
+                }
                 let n = self.read_some(&mut buffer).await?;
                 if n == 0 {
                     log::debug!(target: "network", "EOF while reading chunked body");
+                    self.keep_alive = false;
                     break;
                 }
                 data.extend_from_slice(&buffer[..n]);
-                // Safety check for very large responses
                 if data.len() > Self::MAX_DECODED_BODY_BYTES + 1024 * 1024 {
                     log::warn!(target: "network", "Chunked body exceeds max size, truncating");
+                    self.keep_alive = false;
                     break;
                 }
             }
@@ -189,9 +208,14 @@ impl TcpConnection {
             while data.len() < target {
                 let n = self.read_some(&mut buffer).await?;
                 if n == 0 {
+                    self.keep_alive = false;
                     break;
                 }
                 data.extend_from_slice(&buffer[..n]);
+            }
+            if data.len() > target {
+                self.keep_alive = false;
+                data.truncate(target);
             }
         } else if connection_close {
             // No Content-Length and not chunked, but Connection: close - read until EOF
@@ -204,10 +228,15 @@ impl TcpConnection {
             }
             self.keep_alive = false;
         } else {
-            // No Content-Length, not chunked, and keep-alive - this is malformed.
-            // For HTTP/1.1 keep-alive, server MUST send Content-Length or chunked.
-            // Assume zero-length body and mark connection as non-reusable.
-            log::warn!(target: "network", "Keep-alive response missing Content-Length/chunked, assuming empty body");
+            // HTTP/1.1 without a length: the body runs to the end of the
+            // connection.
+            loop {
+                let n = self.read_some(&mut buffer).await?;
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buffer[..n]);
+            }
             self.keep_alive = false;
         }
 
@@ -388,53 +417,44 @@ fn find_header_end(data: &[u8]) -> Option<usize> {
     None
 }
 
-/// Check if chunked body contains the terminating chunk (0\r\n followed by trailers and \r\n)
-fn has_chunked_terminator(body: &[u8]) -> bool {
-    // Look for \r\n0\r\n which indicates start of terminating chunk
-    // The full terminator is: \r\n0\r\n(<trailers>)?\r\n
-    // We look for the simpler pattern of just ending with 0\r\n\r\n or having \r\n0\r\n\r\n
-    if body.is_empty() {
-        return false;
-    }
-    
-    // Check for terminator at end
-    if body.ends_with(b"0\r\n\r\n") || body.ends_with(b"\r\n0\r\n\r\n") {
-        return true;
-    }
-    
-    // Also look for the terminating chunk pattern within the data
-    // A chunked terminator is: CRLF "0" CRLF (optional-trailers) CRLF
-    // The key signature is CRLF "0" CRLF CRLF (no trailers) or CRLF "0" CRLF <header> CRLF CRLF
-    for i in 0..body.len().saturating_sub(4) {
-        // Look for \r\n0\r\n
-        if body.get(i..i+5) == Some(b"\r\n0\r\n") {
-            // Check if this is followed by another CRLF (end of trailers)
-            let trailer_start = i + 5;
-            let mut j = trailer_start;
-            // Skip any trailer lines
-            while j + 1 < body.len() {
-                if body[j] == b'\r' && body[j + 1] == b'\n' {
-                    // Found CRLF - either end of trailer line or end of trailers
-                    if j == trailer_start || (j > trailer_start && body.get(j-1) == Some(&b'\n')) {
-                        // Empty line = end of trailers
-                        return true;
-                    }
-                    // Look for the next CRLF to see if it's the end
-                    let next = j + 2;
-                    if next + 1 < body.len() && body[next] == b'\r' && body[next + 1] == b'\n' {
-                        return true;
-                    }
+/// Where a complete chunked body ends (after its last chunk and trailers),
+/// or `None` while more bytes are needed.
+pub(super) fn chunked_end(body: &[u8]) -> Result<Option<usize>, NetworkError> {
+    let mut pos = 0;
+    loop {
+        let Some(line_end) = find_crlf(body, pos) else {
+            return Ok(None);
+        };
+        let line = std::str::from_utf8(&body[pos..line_end])
+            .map_err(|_| NetworkError::ParseError("Invalid chunk size".to_string()))?;
+        let digits = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(digits, 16)
+            .map_err(|_| NetworkError::ParseError(format!("Invalid chunk size: {digits:?}")))?;
+        pos = line_end + 2;
+        if size == 0 {
+            // Trailer lines, then an empty line.
+            loop {
+                let Some(end) = find_crlf(body, pos) else {
+                    return Ok(None);
+                };
+                let empty = end == pos;
+                pos = end + 2;
+                if empty {
+                    return Ok(Some(pos));
                 }
-                j += 1;
-            }
-            // If we're at the very end, assume terminator
-            if j >= body.len().saturating_sub(2) {
-                return true;
             }
         }
+        let Some(after) = pos.checked_add(size).and_then(|p| p.checked_add(2)) else {
+            return Err(NetworkError::ParseError("Chunk too large".to_string()));
+        };
+        if body.len() < after {
+            return Ok(None);
+        }
+        if &body[after - 2..after] != b"\r\n" {
+            return Err(NetworkError::ParseError("Chunk not followed by CRLF".to_string()));
+        }
+        pos = after;
     }
-    
-    false
 }
 
 fn is_transfer_encoding_chunked(headers: &http::Headers) -> bool {
