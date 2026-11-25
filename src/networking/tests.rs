@@ -71,3 +71,44 @@ async fn a_shared_network_keeps_cookies_between_fetches() {
     let response = network.fetch(&format!("{base}/check")).await.expect("check");
     assert_eq!(String::from_utf8_lossy(&response.body), "cookie=seen=1");
 }
+
+static FRESH_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static UNCACHED_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[tokio::test]
+async fn only_responses_with_max_age_are_reused() {
+    use std::sync::atomic::Ordering;
+    let base = serve(|head| {
+        if head.starts_with("GET /fresh") {
+            FRESH_HITS.fetch_add(1, Ordering::SeqCst);
+            reply("200 OK", "Cache-Control: public, max-age=60\r\n", "fresh")
+        } else {
+            UNCACHED_HITS.fetch_add(1, Ordering::SeqCst);
+            reply("200 OK", "Cache-Control: no-store\r\n", "uncached")
+        }
+    })
+    .await;
+    let network = NetworkManager::new();
+    for _ in 0..3 {
+        network.fetch(&format!("{base}/fresh")).await.expect("fresh");
+        network.fetch(&format!("{base}/other")).await.expect("other");
+    }
+    assert_eq!(FRESH_HITS.load(Ordering::SeqCst), 1);
+    assert_eq!(UNCACHED_HITS.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn responses_without_cache_headers_are_not_stored() {
+    let mut headers = super::http::Headers::new();
+    let response = |headers: &super::http::Headers| super::http::Response {
+        version: super::http::Version::Http11,
+        status: super::http::Status { code: 200, text: "OK".into() },
+        headers: headers.clone(),
+        body: Vec::new(),
+    };
+    assert!(super::freshness(&response(&headers)).is_none());
+    headers.append("Cache-Control".into(), "max-age=10".into());
+    assert!(super::freshness(&response(&headers)).is_some());
+    headers.append("Vary".into(), "Cookie".into());
+    assert!(super::freshness(&response(&headers)).is_none());
+}

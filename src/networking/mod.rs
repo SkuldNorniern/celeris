@@ -37,9 +37,10 @@ impl NetworkManager {
         
         for attempt in 0..MAX_RETRIES {
             match self.fetch_with_pool(url).await {
-                Ok(response) => {
-                    // Cache successful response
-                    self.cache.lock().await.insert(url, &response);
+                Ok((response, redirected)) => {
+                    if !redirected {
+                        self.cache.lock().await.insert(url, &response);
+                    }
                     return Ok(response);
                 }
                 Err(e) => {
@@ -61,12 +62,13 @@ impl NetworkManager {
 
     /// Follows redirects. Each hop sends the cookies for its own URL and
     /// keeps the cookies its response sets, as login redirects need.
-    async fn fetch_with_pool(&self, url: &str) -> Result<http::Response, NetworkError> {
+    /// Also says whether any redirect was followed.
+    async fn fetch_with_pool(&self, url: &str) -> Result<(http::Response, bool), NetworkError> {
         const MAX_REDIRECTS: usize = 10;
         const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
         let mut current = url.to_string();
 
-        for _ in 0..MAX_REDIRECTS {
+        for hop in 0..MAX_REDIRECTS {
             let uri = Uri::parse(&current)?;
             let cookie_header = self.cookies.lock().await.get_cookie_header(&current);
             let mut connection = self.pool.get(&uri).await?;
@@ -109,7 +111,7 @@ impl NetworkManager {
                     continue;
                 }
             }
-            return Ok(response);
+            return Ok((response, hop > 0));
         }
 
         Err(NetworkError::TooManyRedirects)
@@ -123,47 +125,96 @@ fn is_redirect_status(code: u16) -> bool {
     matches!(code, 301 | 302 | 303 | 307 | 308)
 }
 
+/// Responses HTTP says may be reused, until they go stale. Only
+/// `Cache-Control: max-age` makes a response fresh; there is no
+/// revalidation yet, so anything else is fetched again.
 struct ResponseCache {
-    entries: HashMap<String, http::Response>,
+    entries: HashMap<String, CachedResponse>,
+    /// Insertion order, oldest first, for eviction.
+    order: std::collections::VecDeque<String>,
     current_body_bytes: usize,
     max_body_bytes: usize,
     max_entry_body_bytes: usize,
+}
+
+struct CachedResponse {
+    response: http::Response,
+    expires: std::time::Instant,
 }
 
 impl ResponseCache {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
             current_body_bytes: 0,
             max_body_bytes: 16 * 1024 * 1024, // 16 MiB
             max_entry_body_bytes: 2 * 1024 * 1024, // 2 MiB
         }
     }
 
-    fn get(&self, url: &str) -> Option<http::Response> {
-        self.entries.get(url).cloned()
+    fn get(&mut self, url: &str) -> Option<http::Response> {
+        let entry = self.entries.get(url)?;
+        if entry.expires > std::time::Instant::now() {
+            return Some(entry.response.clone());
+        }
+        self.remove(url);
+        None
+    }
+
+    fn remove(&mut self, url: &str) {
+        if let Some(old) = self.entries.remove(url) {
+            self.current_body_bytes = self.current_body_bytes.saturating_sub(old.response.body.len());
+            self.order.retain(|key| key != url);
+        }
     }
 
     fn insert(&mut self, url: &str, response: &http::Response) {
-        // Keep cache simple and safe: only cache reasonably sized bodies.
-        if response.body.len() > self.max_entry_body_bytes {
+        let Some(lifetime) = freshness(response) else {
+            return;
+        };
+        let size = response.body.len();
+        if size > self.max_entry_body_bytes {
             return;
         }
-
-        // If we'd exceed the total budget, clear the cache (no LRU yet).
-        if self.current_body_bytes.saturating_add(response.body.len()) > self.max_body_bytes {
-            self.entries.clear();
-            self.current_body_bytes = 0;
+        self.remove(url);
+        while self.current_body_bytes.saturating_add(size) > self.max_body_bytes {
+            let Some(oldest) = self.order.pop_front() else { break };
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.current_body_bytes = self.current_body_bytes.saturating_sub(old.response.body.len());
+            }
         }
-
-        // Replacing an existing entry: subtract old size first.
-        if let Some(old) = self.entries.get(url) {
-            self.current_body_bytes = self.current_body_bytes.saturating_sub(old.body.len());
-        }
-
-        self.entries.insert(url.to_string(), response.clone());
-        self.current_body_bytes = self.current_body_bytes.saturating_add(response.body.len());
+        self.entries.insert(url.to_string(), CachedResponse {
+            response: response.clone(),
+            expires: std::time::Instant::now() + lifetime,
+        });
+        self.order.push_back(url.to_string());
+        self.current_body_bytes = self.current_body_bytes.saturating_add(size);
     }
+}
+
+/// How long `response` may be reused, or `None` if it may not be stored.
+fn freshness(response: &http::Response) -> Option<std::time::Duration> {
+    if response.status.code != 200 || response.headers.get("set-cookie").is_some() {
+        return None;
+    }
+    if let Some(vary) = response.headers.get("vary") {
+        if vary.split(',').any(|field| !field.trim().eq_ignore_ascii_case("accept-encoding")) {
+            return None;
+        }
+    }
+    let control = response.headers.get_all("cache-control")?;
+    let mut max_age = None;
+    for directive in control.iter().flat_map(|value| value.split(',')) {
+        let directive = directive.trim().to_ascii_lowercase();
+        if directive == "no-store" || directive == "no-cache" {
+            return None;
+        }
+        if let Some(seconds) = directive.strip_prefix("max-age=") {
+            max_age = seconds.trim_matches('"').parse::<u64>().ok();
+        }
+    }
+    max_age.filter(|&seconds| seconds > 0).map(std::time::Duration::from_secs)
 }
 
 // Simple in-memory cookie jar for session persistence
