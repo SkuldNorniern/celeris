@@ -654,7 +654,7 @@ impl<'a> Context<'a> {
                     (true, true) => left = laid.margin[3] + free / 2.0,
                     (true, false) => left = laid.margin[3] + free,
                     _ => {
-                        if style.align == Align::Center && child_style.width.resolve(width).is_some() && free > 0.0 && tag(child) == "table" {
+                        if style.center_blocks && free > 0.0 {
                             left += free / 2.0;
                         }
                     }
@@ -1471,7 +1471,7 @@ impl<'a> Context<'a> {
     /// Rows of a table, cells sized by their content.
     #[allow(clippy::too_many_arguments)]
     fn layout_table(&self, node: &Node, style: &Style, width: f32, measure: bool, frag: &mut Frag, x: f32, y: f32) -> (f32, f32, Option<f32>) {
-        let spacing = 2.0;
+        let spacing = style.cell_spacing.unwrap_or(2.0);
         let mut rows: Vec<(&Node, Rc<Style>, Rc<Style>)> = Vec::new();
         let mut captions: Vec<(&Node, Rc<Style>)> = Vec::new();
         for child in node.children() {
@@ -1987,3 +1987,4 @@ mod tests {
         assert_eq!(all[1].0, "  c");
     }
 }
+

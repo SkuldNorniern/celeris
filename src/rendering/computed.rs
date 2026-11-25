@@ -183,6 +183,11 @@ pub struct Style {
     pub basis: Len,
     pub order: i32,
     pub vertical_middle: bool,
+    /// `<center>` and `align="center"`: block children are centred too.
+    pub center_blocks: bool,
+    /// Table `cellspacing` and cells' `cellpadding`, from attributes.
+    pub cell_spacing: Option<f32>,
+    pub cell_padding: Option<f32>,
 }
 
 /// What lengths are measured against while computing.
@@ -248,6 +253,9 @@ impl Style {
             basis: Len::Auto,
             order: 0,
             vertical_middle: false,
+            center_blocks: false,
+            cell_spacing: None,
+            cell_padding: None,
         }
     }
 
@@ -262,6 +270,7 @@ impl Style {
             italic: self.italic,
             line_height: self.line_height,
             align: self.align,
+            center_blocks: self.center_blocks,
             pre: self.pre,
             nowrap: self.nowrap,
             underline: self.underline,
@@ -312,6 +321,7 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
         return style;
     };
     user_agent(&tag, node, &mut style, parent);
+    presentational_hints(&tag, node, &mut style, parent, viewport);
     // Custom properties first: they may be used by any other declaration.
     let custom: Vec<&Declaration> = own.iter().filter(|d| d.property.starts_with("--")).collect();
     if !custom.is_empty() {
@@ -781,6 +791,119 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
             style.color = Color::new(0, 0, 0, 255);
         }
     }
+}
+
+/// What old HTML attributes mean for style; author CSS overrides them.
+fn presentational_hints(tag: &str, node: &Node, style: &mut Style, parent: &Style, viewport: Viewport) {
+    let attr = |name: &str| node.get_attribute(name).map(str::trim).filter(|v| !v.is_empty());
+    let dimension = |value: &str| -> Option<Len> {
+        if let Some(p) = value.strip_suffix('%') {
+            return p.trim().parse().ok().map(|pct| Len::Fixed { px: 0.0, pct });
+        }
+        value.trim_end_matches("px").parse().ok().map(Len::px)
+    };
+    if matches!(tag, "table" | "td" | "th" | "col" | "hr" | "div" | "iframe" | "object" | "embed" | "video" | "canvas") {
+        if let Some(w) = attr("width").and_then(dimension) {
+            style.width = w;
+        }
+        if let Some(h) = attr("height").and_then(dimension) {
+            style.height = h;
+        }
+    }
+    if let Some(color) = attr("bgcolor").and_then(|c| html_color(c)) {
+        style.background = Some(color);
+    }
+    match attr("align").map(|a| a.to_ascii_lowercase()).as_deref() {
+        Some("center") | Some("middle") if tag != "img" => {
+            style.align = Align::Center;
+            style.center_blocks = true;
+            if tag == "table" {
+                style.margin[1] = Len::Auto;
+                style.margin[3] = Len::Auto;
+            }
+        }
+        Some("right") if tag != "img" => style.align = Align::End,
+        Some("left") if tag != "img" => style.align = Align::Start,
+        Some("left") | Some("right") if tag == "img" => {
+            style.float = true;
+            style.float_right = attr("align").is_some_and(|a| a.eq_ignore_ascii_case("right"));
+        }
+        _ => {}
+    }
+    if tag == "center" {
+        style.align = Align::Center;
+        style.center_blocks = true;
+        style.display = Display::Block;
+    }
+    if attr("valign").is_some_and(|v| v.eq_ignore_ascii_case("middle") || v.eq_ignore_ascii_case("center")) {
+        style.vertical_middle = true;
+    } else if attr("valign").is_some() {
+        style.vertical_middle = false;
+    }
+    if matches!(tag, "td" | "th") && node.get_attribute("nowrap").is_some() {
+        style.nowrap = true;
+    }
+    if tag == "table" {
+        style.cell_spacing = attr("cellspacing").and_then(|v| v.parse().ok());
+        style.cell_padding = attr("cellpadding").and_then(|v| v.parse().ok());
+        if let Some(b) = attr("border").and_then(|v| v.parse::<f32>().ok()).filter(|b| *b > 0.0) {
+            style.border = [b; 4];
+            style.border_color = [Color::new(128, 128, 128, 255); 4];
+        }
+    }
+    if matches!(tag, "td" | "th") {
+        if let Some(p) = parent.cell_padding {
+            style.padding = [Len::px(p); 4];
+        }
+    }
+    if matches!(tag, "tr" | "tbody" | "thead" | "tfoot") {
+        style.cell_padding = parent.cell_padding;
+    }
+    if tag == "font" {
+        if let Some(color) = attr("color").and_then(|c| html_color(c)) {
+            style.color = color;
+        }
+        if let Some(face) = attr("face") {
+            style.families = face.split(',').map(|f| f.trim().to_string()).collect();
+        }
+        if let Some(size) = attr("size") {
+            let base = 3i32;
+            let n = if let Some(rel) = size.strip_prefix('+') {
+                base + rel.parse::<i32>().unwrap_or(0)
+            } else if let Some(rel) = size.strip_prefix('-') {
+                base - rel.parse::<i32>().unwrap_or(0)
+            } else {
+                size.parse().unwrap_or(base)
+            };
+            style.font_size = [10.0, 13.0, 16.0, 18.0, 24.0, 32.0, 48.0][(n.clamp(1, 7) - 1) as usize];
+        }
+    }
+    if tag == "body" {
+        if let Some(color) = attr("text").and_then(|c| html_color(c)) {
+            style.color = color;
+        }
+        for (name, i) in [("topmargin", 0), ("rightmargin", 1), ("bottommargin", 2), ("leftmargin", 3), ("marginheight", 0), ("marginwidth", 3)] {
+            if let Some(px) = attr(name).and_then(|v| v.parse::<f32>().ok()) {
+                style.margin[i] = Len::px(px);
+                if name == "marginheight" {
+                    style.margin[2] = Len::px(px);
+                } else if name == "marginwidth" {
+                    style.margin[1] = Len::px(px);
+                }
+            }
+        }
+    }
+    let _ = viewport;
+}
+
+/// An HTML colour attribute: a name or hex, with or without `#`.
+fn html_color(value: &str) -> Option<Color> {
+    let value = value.trim();
+    if let Some(c) = color(&Value::Keyword(value.to_string()), Color::new(0, 0, 0, 255)) {
+        return Some(c);
+    }
+    let hex = value.trim_start_matches('#');
+    crate::css::Color::from_hex(&format!("#{hex}")).map(|c| Color::new(c.r, c.g, c.b, c.a))
 }
 
 fn edges4<T: Copy>(values: &[T]) -> Option<[T; 4]> {
