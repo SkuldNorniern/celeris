@@ -524,6 +524,11 @@ impl Browser {
                 return;
             }
         };
+        if let Some(reason) = unusable(&response, "javascript") {
+            log::warn!(target: "browser", "Not running script {}: {}", resolved, reason);
+            self.report_script_error(&format!("{resolved}: {reason}"));
+            return;
+        }
         if response.body.len() > MAX_EXTERNAL_SCRIPT_BYTES {
             log::warn!(
                 target: "javascript",
@@ -540,6 +545,20 @@ impl Browser {
             self.report_script_error(&e);
         }
     }
+}
+
+/// Why a fetched script or stylesheet must not be used: an error status,
+/// or an HTML page (an error or login page) where `kind` was expected.
+fn unusable(response: &networking::http::Response, kind: &str) -> Option<String> {
+    let status = response.status.code;
+    if !(200..300).contains(&status) {
+        return Some(format!("status {status}"));
+    }
+    let content_type = response.headers.get("content-type").map(|t| t.to_ascii_lowercase()).unwrap_or_default();
+    if content_type.starts_with("text/html") || (kind == "css" && content_type.contains("javascript")) {
+        return Some(format!("served as {content_type}"));
+    }
+    None
 }
 
 /// Image sources in the document, in tree order.
@@ -748,6 +767,10 @@ impl Browser {
                         }
                     };
                     
+                    if let Some(reason) = unusable(&response, "css") {
+                        log::warn!(target: "browser", "Not using stylesheet {}: {}", resolved, reason);
+                        continue;
+                    }
                     let css = String::from_utf8_lossy(&response.body).to_string();
                     log::debug!(target: "browser", "Parsing external CSS from {} ({} chars)", resolved, css.len());
                     let mut parser = css::parser::CssParser::new(css.clone());
