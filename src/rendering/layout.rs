@@ -710,7 +710,7 @@ impl LayoutEngine {
                     let looks_like_code = looks_like_js || looks_like_css || (trimmed.contains("{") && trimmed.contains("}") && trimmed.len() > 50);
                     
                     if !looks_like_code {
-                        let decoded = entities::decode_html_entities(trimmed);
+                        let decoded = trimmed.to_string();
                         if !decoded.trim().is_empty() {
                             // Calculate proper x position: add left padding and margin
                             let text_x = x + left_padding + style.margin.left;
@@ -845,7 +845,7 @@ impl LayoutEngine {
                                        (trimmed.contains(";") && trimmed.contains(":") && trimmed.len() > 20);
                     let looks_like_code = looks_like_js || looks_like_css || (trimmed.contains("{") && trimmed.contains("}") && trimmed.len() > 50);
                     if !looks_like_code {
-                        let decoded = entities::decode_html_entities(trimmed);
+                        let decoded = trimmed.to_string();
                         if !decoded.trim().is_empty() {
                             display_list.add_item(DisplayItem::Text {
                                 content: decoded,
@@ -913,7 +913,7 @@ impl LayoutEngine {
                         crate::dom::NodeType::Text(text) => {
                             let trimmed = text.trim();
                             if !trimmed.is_empty() {
-                                let decoded = entities::decode_html_entities(trimmed);
+                                let decoded = trimmed.to_string();
                                 if !decoded.trim().is_empty() {
                                     display_list.add_item(DisplayItem::Text {
                                         content: decoded.clone(),

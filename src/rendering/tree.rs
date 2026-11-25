@@ -51,7 +51,7 @@ fn flatten_inline(node: &crate::dom::Node, styled: &StyledNode, href: Option<&st
                 LINK_COLOR
             } else { computed.color.clone() };
             out.push(Piece::Text {
-                text: entities::decode_html_entities(text),
+                text: text.clone(),
                 preserve: styled.style_for(node, "white-space").is_some_and(|d| matches!(&d.value, crate::css::Value::Keyword(value) if value.eq_ignore_ascii_case("pre"))),
                 href: href.map(str::to_string),
                 style: Arc::new(TextStyle::from(&computed)),
@@ -327,7 +327,7 @@ impl RenderTree {
                     return 0.0;
                 }
                 use crate::html::entities;
-                let decoded = entities::decode_html_entities(&collapsed);
+                let decoded = collapsed.clone();
                 let size = computed.font_size;
                 let measure = |t: &str| layout_engine.styled_text_width(t, &text_style);
                 let lines = wrap_text(&decoded, (right_edge - x).max(size), &measure);

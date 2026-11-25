@@ -153,7 +153,9 @@ impl Tokenizer {
         if text.is_empty() {
             None
         } else {
-            Some(Token::Text(text))
+            // Character references belong to the text itself; raw script
+            // and style content arrives through `pending_text` untouched.
+            Some(Token::Text(super::entities::decode_html_entities(&text)))
         }
     }
 
