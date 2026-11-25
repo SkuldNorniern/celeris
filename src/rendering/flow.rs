@@ -11,7 +11,7 @@
 //! boxes) use max-content and min-content widths, measured by laying the
 //! subtree out in measuring mode; both are cached per element.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -60,6 +60,8 @@ pub fn layout(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpor
         max_content: RefCell::new(HashMap::new()),
         min_content: RefCell::new(HashMap::new()),
         widths: RefCell::new(HashMap::new()),
+        floats: RefCell::new(vec![Vec::new()]),
+        origin: Cell::new((0.0, 0.0)),
     };
     let initial = Rc::new(Style::initial());
     let mut list = DisplayList::new();
@@ -91,6 +93,14 @@ pub fn layout(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpor
     let mut frag = laid.frag;
     frag.x += laid.margin[3];
     frag.y += laid.margin[0];
+    let page_h = (frag.h + laid.margin[0] + laid.margin[2]).max(viewport.height);
+    let html_positioned = style.position != Position::Static;
+    for (node, s) in context.escaped(node, true).into_iter().filter(|(_, s)| !html_positioned || s.position == Position::Fixed) {
+        let mut placed = context.layout_absolute(node, &s, viewport.width, if s.position == Position::Fixed { viewport.height } else { page_h }, 0.0, 0.0);
+        placed.x -= frag.x;
+        placed.y -= frag.y;
+        frag.overlays.push(placed);
+    }
     flatten(&frag, 0.0, 0.0, &mut list);
     list
 }
@@ -104,6 +114,22 @@ struct Context<'a> {
     max_content: RefCell<HashMap<usize, f32>>,
     min_content: RefCell<HashMap<usize, f32>>,
     widths: RefCell<HashMap<(String, u32, u16, bool, String), f32>>,
+    /// Floats of each open block formatting context, innermost last, in
+    /// that context's coordinates.
+    floats: RefCell<Vec<Vec<FloatBox>>>,
+    /// Border-box origin of the box being laid out, in its formatting
+    /// context's coordinates.
+    origin: Cell<(f32, f32)>,
+}
+
+/// A placed float's margin box.
+#[derive(Clone, Copy)]
+struct FloatBox {
+    right: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
 }
 
 /// A laid-out box. Coordinates are relative to the parent's border box.
@@ -332,6 +358,13 @@ impl<'a> Context<'a> {
         let mut frag = Frag::default();
         let content_x = border[3] + padding[3];
         let content_y = border[0] + padding[0];
+        // Floats inside a new formatting context stay inside it.
+        let new_context = sizing.measure || in_line || establishes_context(style, &tag);
+        let saved_origin = self.origin.get();
+        if new_context {
+            self.floats.borrow_mut().push(Vec::new());
+            self.origin.set((0.0, 0.0));
+        }
         let explicit_h = sizing.height.map(|h| (h - frame_h).max(0.0)).or_else(|| {
             definite(style.height, if style.height.has_percent() { INFINITE } else { 0.0 }).map(|h| if style.border_box { (h - frame_h).max(0.0) } else { h })
         });
@@ -341,12 +374,23 @@ impl<'a> Context<'a> {
             Display::TableRow => self.layout_row(node, style, content_w, sizing.measure, &mut frag, content_x, content_y),
             _ => self.layout_flow(node, style, content_w, sizing.measure, &mut frag, content_x, content_y),
         };
+        let mut content_h = content_h;
+        let mut extent = extent;
+        if new_context {
+            let floats = self.floats.borrow_mut().pop().unwrap_or_default();
+            for f in &floats {
+                content_h = content_h.max(f.y + f.h - content_y);
+                extent = extent.max(f.x + f.w - content_x);
+            }
+            self.origin.set(saved_origin);
+        }
         if w.is_none() {
             w = Some((extent + frame_w).max(min_w).min(max_w.unwrap_or(f32::MAX)).max(min_w));
         }
         let w = w.unwrap_or(0.0);
-        let min_h = definite(style.min_height, 0.0).unwrap_or(0.0);
-        let max_h = definite(style.max_height, 0.0);
+        let to_content_h = |h: f32| if style.border_box { (h - frame_h).max(0.0) } else { h };
+        let min_h = definite(style.min_height, 0.0).map(to_content_h).unwrap_or(0.0);
+        let max_h = definite(style.max_height, 0.0).map(to_content_h);
         let mut h = explicit_h.unwrap_or(content_h).max(min_h);
         if let Some(max) = max_h {
             h = h.min(max);
@@ -357,8 +401,71 @@ impl<'a> Context<'a> {
             self.marker(node, style, &mut frag, content_x, content_y);
         }
         self.decorate(&mut frag, style);
+        if !sizing.measure && style.position != Position::Static {
+            // Absolutely positioned descendants with insets belong to this box.
+            let (pw, ph) = (frag.w - border[1] - border[3], frag.h - border[0] - border[2]);
+            for (child, s) in self.escaped(node, false) {
+                let mut placed = self.layout_absolute(child, &s, pw, ph, 0.0, 0.0);
+                placed.x += border[3];
+                placed.y += border[0];
+                frag.overlays.push(placed);
+            }
+        }
         let baseline = baseline.map(|b| margin[0] + content_y + b);
         Laid { frag, margin, auto_margin, baseline }
+    }
+
+    /// Absolutely positioned descendants whose containing block is `node`:
+    /// those with an inset, not inside a nearer positioned box. With
+    /// `fixed`, fixed boxes anywhere below too (the root's job).
+    fn escaped<'n>(&self, node: &'n Node, fixed: bool) -> Vec<(&'n Node, Rc<Style>)> {
+        let mut out = Vec::new();
+        let styles = self.styles.borrow();
+        fn walk<'n>(node: &'n Node, styles: &HashMap<usize, Rc<Style>>, fixed: bool, positioned_above: bool, out: &mut Vec<(&'n Node, Rc<Style>)>) {
+            for child in node.children() {
+                let Some(s) = styles.get(&child.id()) else { continue };
+                if s.display == Display::None {
+                    continue;
+                }
+                if escapes(s) && (s.position == Position::Fixed && fixed || s.position == Position::Absolute && !positioned_above) {
+                    out.push((child, Rc::clone(s)));
+                    continue;
+                }
+                let positioned = s.position != Position::Static;
+                if positioned && !fixed {
+                    continue;
+                }
+                walk(child, styles, fixed, positioned_above || positioned, out);
+            }
+        }
+        walk(node, &styles, fixed, false, &mut out);
+        out
+    }
+
+    /// The left and right edges free of floats for a band of the current
+    /// formatting context, within `[left, right]`.
+    fn free_band(&self, top: f32, bottom: f32, left: f32, right: f32) -> (f32, f32) {
+        let floats = self.floats.borrow();
+        let Some(current) = floats.last() else { return (left, right) };
+        let (mut l, mut r) = (left, right);
+        for f in current {
+            if f.y < bottom && f.y + f.h > top {
+                if f.right {
+                    r = r.min(f.x);
+                } else {
+                    l = l.max(f.x + f.w);
+                }
+            }
+        }
+        (l, r.max(l))
+    }
+
+    /// The bottom of the floats on `sides` (bit 1 left, bit 2 right).
+    fn floats_bottom(&self, sides: u8) -> f32 {
+        let floats = self.floats.borrow();
+        floats.last().map_or(0.0, |current| {
+            current.iter().filter(|f| sides & if f.right { 2 } else { 1 } != 0).map(|f| f.y + f.h).fold(0.0, f32::max)
+        })
     }
 
     /// Background and borders of a box, unless it is hidden.
@@ -428,7 +535,9 @@ impl<'a> Context<'a> {
             if run.is_empty() {
                 return;
             }
-            let (lines, height, used, first) = self.layout_inline(run, style, width, measure);
+            let origin = self.origin.get();
+            let band = (!measure).then_some((origin.0 + x, origin.1 + y + *cursor + *previous_margin));
+            let (lines, height, used, first) = self.layout_inline(run, style, width, measure, band);
             run.clear();
             if height <= 0.0 {
                 return;
@@ -460,7 +569,40 @@ impl<'a> Context<'a> {
                 continue;
             }
             if child_style.is_out_of_flow() {
-                absolutes.push((child, child_style, cursor + previous_margin));
+                if !escapes(&child_style) {
+                    absolutes.push((child, child_style, cursor + previous_margin));
+                }
+                continue;
+            }
+            if child_style.float && !measure {
+                flush_run(&mut run, &mut cursor, &mut extent, &mut baseline, &mut previous_margin, frag);
+                let mut laid = self.layout_box(child, &child_style, width, width, Sizing::fill(), true);
+                let (w, h) = (laid.frag.w + laid.margin[1] + laid.margin[3], laid.frag.h + laid.margin[0] + laid.margin[2]);
+                let origin = self.origin.get();
+                let (left, right) = (origin.0 + x, origin.0 + x + width);
+                let mut top = origin.1 + y + cursor + previous_margin;
+                if child_style.clear != 0 {
+                    top = top.max(self.floats_bottom(child_style.clear));
+                }
+                // Lower the float until it fits beside the floats already there.
+                let (fx, fy) = loop {
+                    let (l, r) = self.free_band(top, top + h.max(1.0), left, right);
+                    if r - l >= w || (l <= left && r >= right) {
+                        break (if child_style.float_right { r - w } else { l }, top);
+                    }
+                    let next = self.floats.borrow().last().map(|fs| fs.iter().map(|f| f.y + f.h).filter(|b| *b > top).fold(f32::INFINITY, f32::min)).unwrap_or(f32::INFINITY);
+                    if !next.is_finite() {
+                        break (if child_style.float_right { right - w } else { left }, top);
+                    }
+                    top = next;
+                };
+                if let Some(current) = self.floats.borrow_mut().last_mut() {
+                    current.push(FloatBox { right: child_style.float_right, x: fx, y: fy, w, h });
+                }
+                laid.frag.x = fx - origin.0 + laid.margin[3];
+                laid.frag.y = fy - origin.1 + laid.margin[0];
+                extent = extent.max(w);
+                frag.children.push(laid.frag);
                 continue;
             }
             if child_style.display.is_inline_level() || child_style.float {
@@ -468,7 +610,20 @@ impl<'a> Context<'a> {
                 continue;
             }
             flush_run(&mut run, &mut cursor, &mut extent, &mut baseline, &mut previous_margin, frag);
+            if child_style.clear != 0 && !measure {
+                let below = self.floats_bottom(child_style.clear) - self.origin.get().1 - y;
+                if below > cursor + previous_margin {
+                    cursor = below;
+                    previous_margin = 0.0;
+                }
+            }
+            // The child's position in the formatting context, for floats.
+            let child_margin = resolve_edges(&child_style.margin, width);
+            let child_gap = if cursor == 0.0 && previous_margin == 0.0 { child_margin[0] } else { previous_margin.max(child_margin[0]) };
+            let saved_origin = self.origin.get();
+            self.origin.set((saved_origin.0 + x + child_margin[3], saved_origin.1 + y + cursor + child_gap));
             let mut laid = self.layout_box(child, &child_style, width, width, if measure { Sizing::measure() } else { Sizing::fill() }, false);
+            self.origin.set(saved_origin);
             if child_style.display == Display::ListItem && child_style.list_style == ListStyle::Decimal && !measure {
                 // Number the marker now that the position is known.
                 for item in laid.frag.items.iter_mut() {
@@ -711,7 +866,7 @@ impl<'a> Context<'a> {
     /// Inline content of `nodes` in line boxes of `width`. Returns the line
     /// fragments (relative to the content box), height, widest line and the
     /// first baseline.
-    fn layout_inline(&self, nodes: &[&Node], parent: &Style, width: f32, measure: bool) -> (Vec<Frag>, f32, f32, Option<f32>) {
+    fn layout_inline(&self, nodes: &[&Node], parent: &Style, width: f32, measure: bool, band: Option<(f32, f32)>) -> (Vec<Frag>, f32, f32, Option<f32>) {
         let mut atoms = Vec::new();
         let mut boxes = Vec::new();
         for node in nodes {
@@ -720,7 +875,17 @@ impl<'a> Context<'a> {
         if !atoms.iter().any(|a| matches!(a, Atom::Word { .. } | Atom::Box { .. } | Atom::Break { .. } | Atom::Edge { .. })) {
             return (Vec::new(), 0.0, 0.0, None);
         }
-        let lines = break_lines(&atoms, width, parent);
+        let line_estimate = parent.line_px().max(1.0);
+        let room = |top: f32| -> (f32, f32) {
+            match band {
+                Some((bx, by)) => {
+                    let (l, r) = self.free_band(by + top, by + top + line_estimate, bx, bx + width);
+                    (l - bx, r - l)
+                }
+                None => (0.0, width),
+            }
+        };
+        let lines = break_lines(&atoms, &room, line_estimate, parent);
         let mut out = Vec::new();
         let mut y = 0.0f32;
         let mut widest = 0.0f32;
@@ -760,12 +925,12 @@ impl<'a> Context<'a> {
             if first_baseline.is_none() {
                 first_baseline = Some(baseline);
             }
-            let shift_x = if measure || width >= INFINITE {
+            let shift_x = line.offset + if measure || width >= INFINITE {
                 0.0
             } else {
                 match parent.align {
-                    Align::Center => ((width - line.width) / 2.0).max(0.0),
-                    Align::End => (width - line.width).max(0.0),
+                    Align::Center => ((line.room - line.width) / 2.0).max(0.0),
+                    Align::End => (line.room - line.width).max(0.0),
                     _ => 0.0,
                 }
             };
@@ -1011,7 +1176,9 @@ impl<'a> Context<'a> {
                         continue;
                     }
                     if s.is_out_of_flow() {
-                        absolutes.push((child, s));
+                        if !escapes(&s) {
+                            absolutes.push((child, s));
+                        }
                         continue;
                     }
                     items.push((child, s));
@@ -1040,14 +1207,14 @@ impl<'a> Context<'a> {
     /// Lays out a flex item (an element, or text as an anonymous block).
     fn flex_item(&self, node: &Node, style: &Style, parent: &Style, cb: f32, sizing: Sizing) -> Laid {
         if let NodeType::Text(_) = node.node_type() {
-            let (lines, h, used, baseline) = self.layout_inline(&[node], parent, sizing.width.unwrap_or(cb), sizing.measure);
+            let (lines, h, used, baseline) = self.layout_inline(&[node], parent, sizing.width.unwrap_or(cb), sizing.measure, None);
             let mut frag = Frag { w: sizing.width.unwrap_or(used), h, children: lines, ..Frag::default() };
             if sizing.measure {
                 frag.w = used;
             }
             return Laid { frag, margin: [0.0; 4], auto_margin: [false; 4], baseline };
         }
-        self.layout_box(node, style, cb, sizing.width.map(|w| w + resolve_edges(&style.margin, cb)[1] + resolve_edges(&style.margin, cb)[3]).unwrap_or(cb), sizing, false)
+        self.layout_box(node, style, cb, sizing.width.map(|w| w + resolve_edges(&style.margin, cb)[1] + resolve_edges(&style.margin, cb)[3]).unwrap_or(cb), sizing, true)
     }
 
     fn item_max_content(&self, node: &Node, style: &Style, parent: &Style) -> f32 {
@@ -1454,6 +1621,23 @@ impl<'a> Context<'a> {
     }
 }
 
+/// Whether a box starts its own block formatting context.
+fn establishes_context(style: &Style, tag: &str) -> bool {
+    style.float
+        || style.is_out_of_flow()
+        || style.overflow_hidden
+        || matches!(style.display, Display::InlineBlock | Display::Flex | Display::InlineFlex | Display::TableCell | Display::Table)
+        || tag == "html"
+        || tag == "#document"
+}
+
+/// Whether an out-of-flow box is placed by its containing block rather
+/// than where it would have been: fixed boxes, and absolute ones with an
+/// inset.
+fn escapes(style: &Style) -> bool {
+    style.position == Position::Fixed || (style.position == Position::Absolute && style.inset.iter().any(|i| !i.is_auto()))
+}
+
 fn style_for_text(parent: &Style) -> Style {
     let mut s = parent.clone();
     s.display = Display::Inline;
@@ -1509,6 +1693,9 @@ struct Line {
     /// Atom index and x.
     placed: Vec<(usize, f32)>,
     width: f32,
+    /// Left edge and room of the line beside floats.
+    offset: f32,
+    room: f32,
     /// Ended by a `<br>` or newline: present even when empty.
     forced: bool,
 }
@@ -1534,16 +1721,20 @@ impl Strut {
 }
 
 /// Greedy line breaking with collapsible spaces.
-fn break_lines(atoms: &[Atom], width: f32, parent: &Style) -> Vec<Line> {
-    let mut lines = Vec::new();
-    let mut line = Line { placed: Vec::new(), width: 0.0, forced: false };
+fn break_lines(atoms: &[Atom], room: &dyn Fn(f32) -> (f32, f32), line_estimate: f32, parent: &Style) -> Vec<Line> {
+    let mut lines: Vec<Line> = Vec::new();
+    let (offset, width) = room(0.0);
+    let mut line = Line { placed: Vec::new(), width: 0.0, offset, room: width, forced: false };
+    let mut width = width;
     let mut x = 0.0f32;
     let mut pending_space: Option<(usize, f32)> = None;
     let nowrap = parent.nowrap;
-    let finish = |line: &mut Line, x: f32, forced: bool, lines: &mut Vec<Line>| {
+    let finish = |line: &mut Line, x: f32, forced: bool, lines: &mut Vec<Line>, width: &mut f32| {
         line.width = x;
         line.forced = forced;
-        lines.push(std::mem::replace(line, Line { placed: Vec::new(), width: 0.0, forced: false }));
+        let (offset, room_w) = room((lines.len() + 1) as f32 * line_estimate);
+        *width = room_w;
+        lines.push(std::mem::replace(line, Line { placed: Vec::new(), width: 0.0, offset, room: room_w, forced: false }));
     };
     let mut i = 0;
     while i < atoms.len() {
@@ -1557,7 +1748,7 @@ fn break_lines(atoms: &[Atom], width: f32, parent: &Style) -> Vec<Line> {
             }
             Atom::Break { .. } => {
                 pending_space = None;
-                finish(&mut line, x, true, &mut lines);
+                finish(&mut line, x, true, &mut lines, &mut width);
                 x = 0.0;
                 i += 1;
             }
@@ -1593,7 +1784,7 @@ fn break_lines(atoms: &[Atom], width: f32, parent: &Style) -> Vec<Line> {
                 let space = pending_space.map(|(_, w)| w).unwrap_or(0.0);
                 if !nowrap && !line.placed.is_empty() && x + space + unit > width + 0.01 {
                     pending_space = None;
-                    finish(&mut line, x, false, &mut lines);
+                    finish(&mut line, x, false, &mut lines, &mut width);
                     x = 0.0;
                 }
                 if let Some((si, sw)) = pending_space.take() {
@@ -1615,7 +1806,7 @@ fn break_lines(atoms: &[Atom], width: f32, parent: &Style) -> Vec<Line> {
         }
     }
     if !line.placed.is_empty() {
-        finish(&mut line, x, false, &mut lines);
+        finish(&mut line, x, false, &mut lines, &mut width);
     }
     lines
 }
@@ -1749,6 +1940,43 @@ mod tests {
             _ => None,
         }).expect("link");
         assert_eq!(link, ("/x".to_string(), 3.0 * 8.0));
+    }
+
+    #[test]
+    fn floats_sit_at_the_edges_and_text_wraps_beside_them() {
+        let items = render("<html><body><div class='box'>B</div><p>aaa bbb ccc ddd</p><p class='c'>after</p></body></html>",
+            "body{margin:0} p{margin:0} .box{float:right;width:100px;height:40px;background:#f00} .c{clear:both}", 200.0);
+        let rects: Vec<(f32, f32)> = items.iter().filter_map(|i| match i {
+            DisplayItem::Rectangle { x, y, color, .. } if color.rgba() == (255, 0, 0, 255) => Some((*x, *y)),
+            _ => None,
+        }).collect();
+        assert_eq!(rects, [(100.0, 0.0)]);
+        // 100px beside the float holds "aaa bbb ccc" (88px), not "ddd" too.
+        let all = texts(&items);
+        assert_eq!(all[1].0, "aaa bbb ccc", "{all:?}");
+        assert_eq!(all[1].1, 0.0);
+        let (_, after_y) = text_at(&items, "after");
+        assert!(after_y >= 40.0, "cleared below the float: {after_y}");
+    }
+
+    #[test]
+    fn absolute_boxes_use_the_nearest_positioned_ancestor() {
+        let items = render("<html><body><div class='outer'><div><span class='tag'>X</span></div></div></body></html>",
+            "body{margin:0} .outer{position:relative;margin-left:50px;margin-top:30px;width:200px;height:100px} .tag{position:absolute;right:10px;top:5px}", 400.0);
+        let (x, y) = text_at(&items, "X");
+        assert_eq!(x, 50.0 + 200.0 - 10.0 - 8.0);
+        assert!((y - 35.0).abs() < 6.0, "{y}");
+    }
+
+    #[test]
+    fn border_box_min_height_counts_padding() {
+        let items = render("<html><body><a class='b' href='/x'>Login</a></body></html>",
+            "body{margin:0} .b{display:inline-block;box-sizing:border-box;min-height:40px;padding:10px 24px;line-height:18px;background:#00f}", 400.0);
+        let h = items.iter().find_map(|i| match i {
+            DisplayItem::Rectangle { height, color, .. } if color.rgba() == (0, 0, 255, 255) => Some(*height),
+            _ => None,
+        }).expect("button");
+        assert_eq!(h, 40.0);
     }
 
     #[test]

@@ -133,6 +133,9 @@ pub struct Style {
     pub position: Position,
     pub inset: [Len; 4],
     pub float: bool,
+    pub float_right: bool,
+    /// `clear`: bit 1 left, bit 2 right.
+    pub clear: u8,
     pub visible: bool,
     pub opacity: f32,
     pub width: Len,
@@ -199,6 +202,8 @@ impl Style {
             position: Position::Static,
             inset: [Len::Auto; 4],
             float: false,
+            float_right: false,
+            clear: 0,
             visible: true,
             opacity: 1.0,
             width: Len::Auto,
@@ -915,7 +920,18 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                 style.inset = e;
             }
         }
-        "float" => style.float = matches!(k.as_deref(), Some("left") | Some("right")),
+        "float" => {
+            style.float = matches!(k.as_deref(), Some("left") | Some("right") | Some("inline-start") | Some("inline-end"));
+            style.float_right = matches!(k.as_deref(), Some("right") | Some("inline-end"));
+        }
+        "clear" => {
+            style.clear = match k.as_deref() {
+                Some("left") | Some("inline-start") => 1,
+                Some("right") | Some("inline-end") => 2,
+                Some("both") => 3,
+                _ => 0,
+            }
+        }
         "visibility" => style.visible = !matches!(k.as_deref(), Some("hidden") | Some("collapse")),
         "opacity" => {
             if let Some(n) = number(value) {
