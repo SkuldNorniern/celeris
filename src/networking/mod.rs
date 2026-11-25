@@ -18,12 +18,12 @@ pub struct NetworkManager {
 }
 
 impl NetworkManager {
-    pub fn new() -> Result<Self, NetworkError> {
-        Ok(Self {
+    pub fn new() -> Self {
+        Self {
             cache: Mutex::new(ResponseCache::new()),
             cookies: Mutex::new(CookieJar::new()),
             pool: ConnectionPool::new(),
-        })
+        }
     }
 
     pub async fn fetch(&self, url: &str) -> Result<http::Response, NetworkError> {

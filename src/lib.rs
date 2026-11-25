@@ -11,9 +11,26 @@ mod script;
 use log::{debug, info, trace};
 use std::error::Error;
 
+/// Cookies, cached responses and connections. Clones share them, so every
+/// browser of one profile uses one; a private window gets its own.
+#[derive(Clone)]
+pub struct Network(std::sync::Arc<networking::NetworkManager>);
+
+impl Network {
+    pub fn new() -> Self {
+        Self(std::sync::Arc::new(networking::NetworkManager::new()))
+    }
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct Browser {
     config: BrowserConfig,
-    networking: networking::NetworkManager,
+    networking: Network,
     renderer: rendering::Renderer,
     script: Box<dyn script::ScriptEngine>,
     title: Option<String>,
@@ -35,11 +52,17 @@ pub struct BrowserConfig {
 }
 
 impl Browser {
+    /// A browser with a network of its own.
     pub fn new(config: BrowserConfig) -> Result<Self, Box<dyn Error>> {
+        Self::with_network(config, Network::new())
+    }
+
+    /// A browser sharing `network` with others.
+    pub fn with_network(config: BrowserConfig, network: Network) -> Result<Self, Box<dyn Error>> {
         let config_clone = config.clone();
         let mut browser = Self {
             config,
-            networking: networking::NetworkManager::new()?,
+            networking: network,
             renderer: rendering::Renderer::new(config_clone.headless)?,
             script: script::default_engine(),
             title: None,
@@ -104,7 +127,7 @@ impl Browser {
         println!("\n[*] Loading: {}", url);
         info!(target: "browser", "Starting request for URL: {}", url);
 
-        let response = self.networking.fetch(url).await?;
+        let response = self.networking.0.fetch(url).await?;
         println!("[+] Status: {}", response.status.code);
 
         let raw_content = String::from_utf8_lossy(&response.body);
@@ -423,7 +446,7 @@ impl Browser {
             }
         };
         debug!(target: "browser", "Loading external JavaScript from {}", resolved);
-        let response = match self.networking.fetch(&resolved).await {
+        let response = match self.networking.0.fetch(&resolved).await {
             Ok(response) => response,
             Err(e) => {
                 log::warn!(target: "browser", "Failed to load external script {}: {}", resolved, e);
@@ -571,7 +594,7 @@ impl Browser {
                     // Fetch with timeout to avoid hanging on slow/broken CSS resources
                     let fetch_result = tokio::time::timeout(
                         CSS_FETCH_TIMEOUT,
-                        self.networking.fetch(&resolved)
+                        self.networking.0.fetch(&resolved)
                     ).await;
                     
                     let response = match fetch_result {
