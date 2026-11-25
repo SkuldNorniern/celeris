@@ -379,9 +379,10 @@ fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
         "defined" | "scope" => true,
         "not" | "is" | "where" | "matches" | "-webkit-any" => {
             let Some(argument) = argument else { return false };
-            let any = INNER_SELECTORS.with(|cache| {
+            // Cloned out so nested `:not(:is(..))` can use the cache too.
+            let list = INNER_SELECTORS.with(|cache| {
                 let mut cache = cache.borrow_mut();
-                let list = cache.entry(argument.to_string()).or_insert_with(|| {
+                cache.entry(argument.to_string()).or_insert_with(|| {
                     super::parser::CssParser::new(format!("{argument} {{}}"))
                         .parse()
                         .style_rules()
@@ -391,9 +392,9 @@ fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
                             _ => None,
                         })
                         .unwrap_or_default()
-                });
-                list.iter().any(|selector| matches_selector(node, ancestors, selector))
+                }).clone()
             });
+            let any = list.iter().any(|selector| matches_selector(node, ancestors, selector));
             if head == "not" { !any } else { any }
         }
         _ => false,
