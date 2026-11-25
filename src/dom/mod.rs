@@ -75,6 +75,19 @@ impl Node {
         &mut self.node_type
     }
 
+    /// Appends the text of this node and its descendants.
+    pub fn collect_text(&self, out: &mut String) {
+        match &self.node_type {
+            NodeType::Text(text) => out.push_str(text),
+            NodeType::Element { .. } => {
+                for child in &self.children {
+                    child.collect_text(out);
+                }
+            }
+            NodeType::Comment(_) => {}
+        }
+    }
+
     pub fn children(&self) -> &[Node] {
         &self.children
     }

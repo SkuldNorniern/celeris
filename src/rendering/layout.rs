@@ -188,6 +188,10 @@ impl LayoutEngine {
         }
     }
 
+    pub fn measure(&self) -> &dyn super::TextMeasure {
+        self.measure.as_ref()
+    }
+
     pub fn set_text_measure(&mut self, measure: std::sync::Arc<dyn super::TextMeasure>) {
         self.measure = measure;
     }

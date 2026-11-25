@@ -43,6 +43,8 @@ pub struct Browser {
 struct Page {
     root: std::rc::Rc<std::cell::RefCell<dom::Node>>,
     styles: css::style::StyleEngine,
+    /// Intrinsic sizes of the page's images that have loaded.
+    images: rendering::flow::ImageSizes,
 }
 
 #[derive(Clone)]
@@ -96,8 +98,8 @@ impl Browser {
     /// re-running scripts. Returns None before a page has loaded.
     pub fn reflow(&mut self) -> Option<rendering::DisplayList> {
         let page = self.page.as_ref()?;
-        let styled = page.styles.apply_styles(&page.root.borrow());
-        Some(self.renderer.build_render_tree(&styled).build_display_list())
+        let root = page.root.borrow();
+        Some(self.renderer.layout_document(&root, &page.styles, &page.images))
     }
 
     /// Measures text the way the embedder will draw it; without this,
@@ -237,6 +239,7 @@ impl Browser {
         self.page = Some(Page {
             root: std::rc::Rc::clone(&shared_dom_root),
             styles: css::style::StyleEngine::new(stylesheet),
+            images: rendering::flow::ImageSizes::new(),
         });
         let display_list = self.reflow().ok_or("No loaded document")?;
         self.renderer.paint(&display_list)?;

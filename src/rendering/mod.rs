@@ -2,11 +2,10 @@ use crate::css::style::StyledNode;
 use std::error::Error;
 
 pub mod computed;
+pub mod flow;
 pub mod layout;
 pub mod painter;
-pub mod tree;
 
-pub use tree::{RenderTree, RenderNode, Bounds};
 
 use std::sync::Arc;
 
@@ -161,13 +160,25 @@ impl Renderer {
         self.layout_engine.compute_layout(styled_node)
     }
     
-    /// Build a RenderTree from a StyledNode (alternative to direct DisplayList)
-    pub fn build_render_tree(&mut self, styled_node: &StyledNode) -> tree::RenderTree {
-        tree::RenderTree::build_from_styled_node(styled_node, 0.0, 0.0, &mut self.layout_engine)
-    }
 
     pub fn paint(&mut self, display_list: &DisplayList) -> Result<(), Box<dyn Error>> {
         self.painter.paint(display_list)
+    }
+
+    /// Lays out a document for the current viewport.
+    pub fn layout_document(
+        &self,
+        root: &crate::dom::Node,
+        styles: &crate::css::style::StyleEngine,
+        images: &flow::ImageSizes,
+    ) -> DisplayList {
+        let viewport = computed::Viewport {
+            width: self.layout_engine.viewport_width() as f32,
+            height: self.layout_engine.viewport_height() as f32,
+        };
+        let media = crate::css::style::Media { width: viewport.width, height: viewport.height };
+        let cascade = styles.cascade(root, &media);
+        flow::layout(root, &cascade, self.layout_engine.measure(), viewport, images)
     }
 }
 
