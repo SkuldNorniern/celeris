@@ -331,7 +331,7 @@ impl LayoutEngine {
                         img_url, alt_text, img_width, img_height, x, y, img_x, img_y);
                     
                     display_list.add_item(DisplayItem::Image {
-                        url: img_url,
+                        url: img_url, data: None,
                         x: img_x,
                         y: img_y,
                         width: img_width,
@@ -820,7 +820,7 @@ impl LayoutEngine {
                     img_url, alt_text, img_width, img_height, x, y, inline_x, inline_y);
                 
                 display_list.add_item(DisplayItem::Image {
-                    url: img_url,
+                    url: img_url, data: None,
                     x: inline_x,
                     y: inline_y,
                     width: img_width,

@@ -26,8 +26,27 @@ const INFINITE: f32 = 1.0e7;
 const MARKER_GAP: f32 = 8.0;
 const PLACEHOLDER: Color = Color::new(117, 117, 117, 255);
 
-/// Intrinsic sizes of images that have loaded, by URL as written.
-pub type ImageSizes = HashMap<String, (f32, f32)>;
+/// An image file that has loaded.
+#[derive(Clone, Debug)]
+pub struct LoadedImage {
+    /// Intrinsic size in CSS pixels, from the file header.
+    pub width: f32,
+    pub height: f32,
+    pub data: Arc<[u8]>,
+}
+
+/// Loaded images by the source written in the page (see [`image_source`]).
+pub type ImageSizes = HashMap<String, LoadedImage>;
+
+/// What an `<img>` (or `<input type=image>`) loads: `src`, else the first
+/// `srcset` candidate.
+pub fn image_source(node: &Node) -> Option<String> {
+    if let Some(src) = node.get_attribute("src").map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(src.to_string());
+    }
+    let srcset = node.get_attribute("srcset")?;
+    srcset.split(',').next()?.split_whitespace().next().map(str::to_string)
+}
 
 /// Lays out the document rooted at `root` (normally `<html>`) for a
 /// viewport and returns what to paint.
@@ -557,8 +576,9 @@ impl<'a> Context<'a> {
         let line = style.line_px();
         match tag {
             "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" | "picture" => {
-                let src = node.get_attribute("src").or_else(|| node.get_attribute("data")).unwrap_or("").to_string();
-                let intrinsic = self.images.get(&src).copied().or_else(|| match tag {
+                let src = image_source(node).or_else(|| node.get_attribute("data").map(str::to_string)).unwrap_or_default();
+                let loaded = self.images.get(&src);
+                let intrinsic = loaded.map(|i| (i.width, i.height)).or_else(|| match tag {
                     "img" => None,
                     "svg" => node.get_attribute("viewBox").and_then(|vb| {
                         let n: Vec<f32> = vb.split([' ', ',']).filter_map(|p| p.parse().ok()).collect();
@@ -578,7 +598,7 @@ impl<'a> Context<'a> {
                 let h = h.or(intrinsic.map(|i| i.1)).unwrap_or(0.0);
                 let mut paint = Vec::new();
                 if tag == "img" && (w > 0.0 || h > 0.0) {
-                    paint.push(DisplayItem::Image { url: src, x: 0.0, y: 0.0, width: w, height: h, alt: node.get_attribute("alt").unwrap_or("").to_string() });
+                    paint.push(DisplayItem::Image { url: src, x: 0.0, y: 0.0, width: w, height: h, alt: node.get_attribute("alt").unwrap_or("").to_string(), data: loaded.map(|i| Arc::clone(&i.data)) });
                 }
                 Some((w, h, paint))
             }

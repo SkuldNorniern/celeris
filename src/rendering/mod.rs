@@ -106,6 +106,8 @@ pub enum DisplayItem {
         width: f32,
         height: f32,
         alt: String,
+        /// The encoded file once it has loaded; the painter decodes it.
+        data: Option<Arc<[u8]>>,
     },
     Button {
         text: String,

@@ -1,6 +1,7 @@
 mod css;
 mod dom;
 mod html;
+pub mod image;
 pub mod logger;
 mod networking;
 mod prefetch;
@@ -43,8 +44,10 @@ pub struct Browser {
 struct Page {
     root: std::rc::Rc<std::cell::RefCell<dom::Node>>,
     styles: css::style::StyleEngine,
-    /// Intrinsic sizes of the page's images that have loaded.
+    /// The page's images that have loaded.
     images: rendering::flow::ImageSizes,
+    /// What relative URLs in the page resolve against.
+    base_url: String,
 }
 
 #[derive(Clone)]
@@ -100,6 +103,58 @@ impl Browser {
         let page = self.page.as_ref()?;
         let root = page.root.borrow();
         Some(self.renderer.layout_document(&root, &page.styles, &page.images))
+    }
+
+    /// Fetches the page's images that have not loaded yet, in parallel.
+    /// Returns whether any arrived; call [`Browser::reflow`] then.
+    pub async fn load_images(&mut self) -> bool {
+        const MAX_IMAGES: usize = 300;
+        const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+        let Some(page) = self.page.as_ref() else {
+            return false;
+        };
+        let mut sources = Vec::new();
+        collect_image_sources(&page.root.borrow(), &mut sources);
+        let mut seen = std::collections::HashSet::new();
+        sources.retain(|s| !page.images.contains_key(s) && seen.insert(s.clone()));
+        sources.truncate(MAX_IMAGES);
+        if sources.is_empty() {
+            return false;
+        }
+        let base = networking::Uri::parse(&page.base_url).ok();
+        let mut prefetch = prefetch::Prefetch::new(self.networking.clone());
+        let mut found: Vec<(String, std::sync::Arc<[u8]>)> = Vec::new();
+        let mut pending = Vec::new();
+        for source in sources {
+            if source.starts_with("data:") {
+                if let Some(bytes) = data_url(&source) {
+                    found.push((source, bytes.into()));
+                }
+            } else if let Some(url) = base.as_ref().and_then(|b| b.resolve_reference(&source).ok()) {
+                prefetch.start(&url);
+                pending.push((source, url));
+            }
+        }
+        for (source, url) in pending {
+            match prefetch.take(&url).await {
+                Ok(response) if response.status.code < 400 && response.body.len() <= MAX_IMAGE_BYTES => {
+                    found.push((source, response.body.into()));
+                }
+                Ok(response) => log::debug!(target: "browser", "Image {} not used: status {}", url, response.status.code),
+                Err(e) => log::debug!(target: "browser", "Image {} failed: {}", url, e),
+            }
+        }
+        let Some(page) = self.page.as_mut() else {
+            return false;
+        };
+        let mut any = false;
+        for (source, data) in found {
+            if let Some((width, height)) = image::probe(&data) {
+                page.images.insert(source, rendering::flow::LoadedImage { width: width as f32, height: height as f32, data });
+                any = true;
+            }
+        }
+        any
     }
 
     /// Measures text the way the embedder will draw it; without this,
@@ -240,6 +295,7 @@ impl Browser {
             root: std::rc::Rc::clone(&shared_dom_root),
             styles: css::style::StyleEngine::new(stylesheet),
             images: rendering::flow::ImageSizes::new(),
+            base_url: url.to_string(),
         });
         let display_list = self.reflow().ok_or("No loaded document")?;
         self.renderer.paint(&display_list)?;
@@ -486,6 +542,73 @@ impl Browser {
     }
 }
 
+/// Image sources in the document, in tree order.
+fn collect_image_sources(node: &dom::Node, out: &mut Vec<String>) {
+    let is_image_input = node.is_element("input") && node.get_attribute("type").is_some_and(|t| t.eq_ignore_ascii_case("image"));
+    if (node.is_element("img") || is_image_input)
+        && let Some(source) = rendering::flow::image_source(node)
+    {
+        out.push(source);
+    }
+    for child in node.children() {
+        collect_image_sources(child, out);
+    }
+}
+
+/// The bytes of a `data:` URL.
+fn data_url(url: &str) -> Option<Vec<u8>> {
+    let (meta, payload) = url.strip_prefix("data:")?.split_once(',')?;
+    if meta.ends_with(";base64") {
+        base64(payload)
+    } else {
+        Some(percent_decode(payload))
+    }
+}
+
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut buffer = 0u32;
+    let mut bits = 0;
+    for c in text.bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b' ' | b'\n' | b'\r' | b'\t' => continue,
+            b'%' => return base64(&String::from_utf8_lossy(&percent_decode(text))),
+            _ => return None,
+        };
+        buffer = (buffer << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn percent_decode(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(value) = u8::from_str_radix(&text[i + 1..i + 3], 16)
+        {
+            out.push(value);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Largest external script run; bigger ones are skipped.
 const MAX_EXTERNAL_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
 
@@ -719,6 +842,38 @@ mod tests {
             }
         });
         base
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn images_load_after_the_page_with_their_sizes_and_bytes() {
+        use std::io::{Read, Write};
+        // A PNG header claiming 40 x 20 is all layout needs.
+        let png: Vec<u8> = [&b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"[..], &40u32.to_be_bytes(), &20u32.to_be_bytes(), &[8, 6, 0, 0, 0]].concat();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let body = png.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buffer = [0; 2048];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: false }).unwrap();
+        let html = "<html><body><img src='/logo.png' alt='Logo'><img src='data:image/gif;base64,R0lGODlhCgAFAIAAAP///wAAACH5BAEAAAAALAAAAAAKAAUAAAIEhI+pWAA7'></body></html>";
+        let (first, _) = browser.load_html(html, &format!("{base}/page")).await.unwrap();
+        let sized = |list: &crate::rendering::DisplayList| -> Vec<(f32, f32, bool)> {
+            list.items().iter().filter_map(|i| match i {
+                crate::rendering::DisplayItem::Image { width, height, data, .. } => Some((*width, *height, data.is_some())),
+                _ => None,
+            }).collect()
+        };
+        assert!(sized(&first).is_empty(), "nothing to draw before images load");
+        assert!(browser.load_images().await);
+        let after = browser.reflow().unwrap();
+        assert_eq!(sized(&after), [(40.0, 20.0, true), (10.0, 5.0, true)]);
+        assert!(!browser.load_images().await, "loaded images are not fetched again");
     }
 
     #[cfg(feature = "liora")]
