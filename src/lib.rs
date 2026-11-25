@@ -124,21 +124,12 @@ impl Browser {
     }
     
     pub async fn load_url(&mut self, url: &str) -> Result<(crate::rendering::DisplayList, String), Box<dyn Error>> {
-        println!("\n[*] Loading: {}", url);
         info!(target: "browser", "Starting request for URL: {}", url);
 
         let response = self.networking.0.fetch(url).await?;
-        println!("[+] Status: {}", response.status.code);
+        debug!(target: "browser", "Status {} for {}", response.status.code, url);
 
         let raw_content = String::from_utf8_lossy(&response.body);
-
-        // Print raw content only in headless mode (for debugging)
-        if self.config.headless {
-            println!("\n[+] Raw HTML Content:");
-            println!("{}", "=".repeat(80));
-            println!("{}", raw_content);
-            println!("{}", "=".repeat(80));
-        }
 
         self.load_html(&raw_content, url).await
     }
@@ -322,14 +313,6 @@ impl Browser {
                     return;
                 }
 
-                // Handle title specially
-                if tag_name == "title" {
-                    if let Some(first_child) = node.children().first() {
-                        if let dom::NodeType::Text(text) = first_child.node_type() {
-                            println!("\nTitle: {}\n", text.trim());
-                        }
-                    }
-                }
 
                 // Process children
                 for child in node.children().iter() {
