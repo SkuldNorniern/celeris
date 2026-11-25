@@ -33,5 +33,6 @@ members = ["shell"]
 
 # Liora depends on Lamina, whose own crates.io patch is ignored for dependents.
 [patch.crates-io]
-lamina-platform = { git = "https://github.com/SkuldNorniern/lamina", rev = "46e6a1134749d75c4a28899916f6c301d6ce652a" }
-lamina-mir = { git = "https://github.com/SkuldNorniern/lamina", rev = "46e6a1134749d75c4a28899916f6c301d6ce652a" }
+lamina-platform = { git = "https://github.com/SkuldNorniern/lamina", rev = "85eeb63308efa1ff40b505c69d09a1a50a44253c" }
+lamina-mir = { git = "https://github.com/SkuldNorniern/lamina", rev = "85eeb63308efa1ff40b505c69d09a1a50a44253c" }
+lamina-codegen = { git = "https://github.com/SkuldNorniern/lamina", rev = "85eeb63308efa1ff40b505c69d09a1a50a44253c" }
