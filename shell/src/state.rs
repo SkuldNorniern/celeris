@@ -198,9 +198,9 @@ impl Shared {
     /// edits with. Returns whether the canvas needs a redraw.
     pub fn event(&mut self, event: &WindowEvent, typing: bool) -> bool {
         match event {
-            WindowEvent::MouseWheel { delta_y, .. } => {
+            WindowEvent::Scroll(scroll) => {
                 let before = self.scroll;
-                self.scroll_by(-(*delta_y as f32) * WHEEL_STEP);
+                self.scroll_by(-scroll.delta_y as f32);
                 before != self.scroll
             }
             WindowEvent::KeyInput {
