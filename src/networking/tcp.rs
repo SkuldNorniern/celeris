@@ -19,6 +19,21 @@ pub struct TcpConnection {
     keep_alive: bool,
 }
 
+/// One TLS configuration for every connection: the root store is built
+/// once, and resumed sessions skip the full handshake on later connections.
+fn tls_config() -> Arc<ClientConfig> {
+    static CONFIG: std::sync::OnceLock<Arc<ClientConfig>> = std::sync::OnceLock::new();
+    Arc::clone(CONFIG.get_or_init(|| {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        )
+    }))
+}
+
 impl TcpConnection {
     const MAX_DECODED_BODY_BYTES: usize = 32 * 1024 * 1024; // 32 MiB safety cap
 
@@ -33,17 +48,7 @@ impl TcpConnection {
             .map_err(|e| NetworkError::ConnectionFailed(e.to_string()))?;
 
         let connection = if is_https {
-            // Setup TLS
-            let mut root_store = RootCertStore::empty();
-
-            // Add root certificates
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-            let config = ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-
-            let connector = TlsConnector::from(Arc::new(config));
+            let connector = TlsConnector::from(tls_config());
 
             // Clone the host string to satisfy the 'static lifetime requirement
             let server_name = ServerName::try_from(uri.host().to_string())
