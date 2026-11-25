@@ -116,6 +116,34 @@ pub enum DisplayItem {
         width: f32,
         height: f32,
     },
+    /// A box with rounded corners: optional fill, then a border of one width.
+    RoundedBox {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        radius: f32,
+        fill: Option<Color>,
+        border: f32,
+        border_color: Color,
+    },
+    /// Vector artwork (an inline `<svg>`), with `currentColor` as `color`.
+    Vector {
+        markup: Arc<str>,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        color: Color,
+    },
+    /// Items until the matching `Unclip` only show inside this rectangle.
+    Clip {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    },
+    Unclip,
     /// Where a link's text is; clicking there follows `href`, which is as
     /// written in the page (relative URLs are the embedder's to resolve).
     Link {

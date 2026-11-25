@@ -254,7 +254,7 @@ impl LayoutEngine {
                 super::DisplayItem::Button { x, y, width, height, .. } => {
                     log::info!(target: "layout", "Item #{}: Button at ({}, {}), size {}x{}", idx, x, y, width, height);
                 }
-                super::DisplayItem::Link { .. } => {}
+                _ => {}
             }
         }
         
@@ -265,7 +265,7 @@ impl LayoutEngine {
                 super::DisplayItem::Rectangle { .. } => (t, r + 1, i, b),
                 super::DisplayItem::Image { .. } => (t, r, i + 1, b),
                 super::DisplayItem::Button { .. } => (t, r, i, b + 1),
-                super::DisplayItem::Link { .. } => (t, r, i, b),
+                _ => (t, r, i, b),
             }
         });
         log::info!(target: "layout", "Items breakdown: {} text, {} rects, {} images, {} buttons", text, rect, img, btn);
@@ -285,7 +285,7 @@ impl LayoutEngine {
                 super::DisplayItem::Button { x, width, .. } => {
                     log::info!(target: "layout", "Item #{}: Button at x={}, width={}", idx, x, width);
                 }
-                super::DisplayItem::Link { .. } => {}
+                _ => {}
             }
         }
         

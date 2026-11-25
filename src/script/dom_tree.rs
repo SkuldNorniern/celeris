@@ -194,7 +194,7 @@ fn escape(text: &str, attribute: bool, out: &mut String) {
 }
 
 /// Markup for `node`, as `outerHTML` gives it.
-pub(super) fn serialize(node: &Node, out: &mut String) {
+pub(crate) fn serialize(node: &Node, out: &mut String) {
     match node.node_type() {
         NodeType::Text(text) => escape(text, false, out),
         NodeType::Comment(text) => {

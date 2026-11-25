@@ -15,7 +15,7 @@ use crate::dom;
 
 #[cfg(feature = "liora")]
 mod dom_host;
-mod dom_tree;
+pub(crate) mod dom_tree;
 
 /// `(level, message)` pairs from `console.*`.
 pub type ConsoleSender = Sender<(String, String)>;

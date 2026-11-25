@@ -146,6 +146,9 @@ struct Frag {
     children: Vec<Frag>,
     /// Painted after in-flow children (positioned boxes).
     overlays: Vec<Frag>,
+    /// `overflow` other than visible: content shows only in this rectangle
+    /// (the padding box), relative to this box.
+    clip: Option<[f32; 4]>,
 }
 
 struct Laid {
@@ -199,21 +202,39 @@ fn shift(item: &mut DisplayItem, dx: f32, dy: f32) {
         | DisplayItem::Rectangle { x, y, .. }
         | DisplayItem::Image { x, y, .. }
         | DisplayItem::Button { x, y, .. }
-        | DisplayItem::Link { x, y, .. } => {
+        | DisplayItem::Link { x, y, .. }
+        | DisplayItem::RoundedBox { x, y, .. }
+        | DisplayItem::Vector { x, y, .. }
+        | DisplayItem::Clip { x, y, .. } => {
             *x += dx;
             *y += dy;
         }
+        DisplayItem::Unclip => {}
     }
 }
 
 fn flatten(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     let (x, y) = (ox + frag.x, oy + frag.y);
-    for item in frag.decoration.iter().chain(&frag.items) {
+    for item in &frag.decoration {
         let mut item = item.clone();
         shift(&mut item, x, y);
         list.add_item(item);
     }
-    for child in frag.children.iter().chain(&frag.overlays) {
+    if let Some([cx, cy, cw, ch]) = frag.clip {
+        list.add_item(DisplayItem::Clip { x: x + cx, y: y + cy, width: cw, height: ch });
+    }
+    for item in &frag.items {
+        let mut item = item.clone();
+        shift(&mut item, x, y);
+        list.add_item(item);
+    }
+    for child in &frag.children {
+        flatten(child, x, y, list);
+    }
+    if frag.clip.is_some() {
+        list.add_item(DisplayItem::Unclip);
+    }
+    for child in &frag.overlays {
         flatten(child, x, y, list);
     }
 }
@@ -401,6 +422,9 @@ impl<'a> Context<'a> {
             self.marker(node, style, &mut frag, content_x, content_y);
         }
         self.decorate(&mut frag, style);
+        if style.overflow_hidden && !sizing.measure {
+            frag.clip = Some([border[3], border[0], (frag.w - border[1] - border[3]).max(0.0), (frag.h - border[0] - border[2]).max(0.0)]);
+        }
         if !sizing.measure && style.position != Position::Static {
             // Absolutely positioned descendants with insets belong to this box.
             let (pw, ph) = (frag.w - border[1] - border[3], frag.h - border[0] - border[2]);
@@ -478,6 +502,22 @@ impl<'a> Context<'a> {
             let (r, g, b, a) = c.rgba();
             Color::new(r, g, b, (a as f32 * style.opacity) as u8)
         };
+        if style.radius > 0.0 {
+            let border = style.border[0];
+            if style.background.is_some() || border > 0.0 {
+                frag.decoration.push(DisplayItem::RoundedBox {
+                    x: 0.0,
+                    y: 0.0,
+                    width: frag.w,
+                    height: frag.h,
+                    radius: style.radius.min(frag.w / 2.0).min(frag.h / 2.0),
+                    fill: style.background.map(fade),
+                    border,
+                    border_color: fade(style.border_color[0]),
+                });
+            }
+            return;
+        }
         if let Some(bg) = style.background {
             frag.decoration.push(rect(0.0, 0.0, frag.w, frag.h, fade(bg)));
         }
@@ -735,7 +775,7 @@ impl<'a> Context<'a> {
                 let loaded = self.images.get(&src);
                 let intrinsic = loaded.map(|i| (i.width, i.height)).or_else(|| match tag {
                     "img" => None,
-                    "svg" => node.get_attribute("viewBox").and_then(|vb| {
+                    "svg" => node.get_attribute("viewBox").or_else(|| node.get_attribute("viewbox")).and_then(|vb| {
                         let n: Vec<f32> = vb.split([' ', ',']).filter_map(|p| p.parse().ok()).collect();
                         (n.len() == 4 && n[2] > 0.0 && n[3] > 0.0).then(|| (n[2], n[3]))
                     }).map(|(w, h)| if css_w.is_none() && css_h.is_none() && attr("width").is_none() && attr("height").is_none() { (300.0, 300.0 * h / w) } else { (w, h) }),
@@ -752,6 +792,15 @@ impl<'a> Context<'a> {
                 let w = w.or(intrinsic.map(|i| i.0)).unwrap_or(0.0);
                 let h = h.or(intrinsic.map(|i| i.1)).unwrap_or(0.0);
                 let mut paint = Vec::new();
+                if tag == "svg" && w > 0.0 && h > 0.0 && style.visible {
+                    let mut markup = String::new();
+                    crate::script::dom_tree::serialize(node, &mut markup);
+                    // HTML parsing lowercases attribute names; SVG's are case-sensitive.
+                    for (lower, proper) in [("viewbox=", "viewBox="), ("preserveaspectratio=", "preserveAspectRatio="), ("fill-rule=", "fill-rule="), ("gradientunits=", "gradientUnits="), ("gradienttransform=", "gradientTransform="), ("stop-color=", "stop-color=")] {
+                        markup = markup.replace(lower, proper);
+                    }
+                    paint.push(DisplayItem::Vector { markup: markup.into(), x: 0.0, y: 0.0, width: w, height: h, color: style.color });
+                }
                 if tag == "img" && (w > 0.0 || h > 0.0) {
                     paint.push(DisplayItem::Image { url: src, x: 0.0, y: 0.0, width: w, height: h, alt: node.get_attribute("alt").unwrap_or("").to_string(), data: loaded.map(|i| Arc::clone(&i.data)) });
                 }
@@ -1977,6 +2026,23 @@ mod tests {
             _ => None,
         }).expect("button");
         assert_eq!(h, 40.0);
+    }
+
+    #[test]
+    fn rounded_boxes_clips_and_inline_svg_reach_the_display_list() {
+        let items = render("<html><body><a class='pill' href='/l'>Go</a><div class='skip'>Skip me</div><svg viewBox='0 0 24 12' width='48'><path d='M0 0h24v12z'/></svg></body></html>",
+            "body{margin:0} .pill{display:inline-block;border-radius:100px;background:#0b57d0;padding:4px} .skip{overflow:hidden;width:1px;height:1px}", 400.0);
+        assert!(items.iter().any(|i| matches!(i, DisplayItem::RoundedBox { radius, fill: Some(_), .. } if *radius > 0.0)));
+        let clip = items.iter().position(|i| matches!(i, DisplayItem::Clip { width, height, .. } if *width == 1.0 && *height == 1.0)).expect("clip");
+        let skip = items.iter().position(|i| matches!(i, DisplayItem::Text { content, .. } if content.contains("Skip"))).expect("text");
+        let unclip = items.iter().position(|i| matches!(i, DisplayItem::Unclip)).expect("unclip");
+        assert!(clip < skip && skip < unclip);
+        let svg = items.iter().find_map(|i| match i {
+            DisplayItem::Vector { markup, width, height, .. } => Some((markup.to_string(), *width, *height)),
+            _ => None,
+        }).expect("vector");
+        assert!(svg.0.contains("viewBox=") && svg.0.contains("<path"), "{}", svg.0);
+        assert_eq!((svg.1, svg.2), (48.0, 24.0));
     }
 
     #[test]
