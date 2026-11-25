@@ -31,22 +31,13 @@ impl NetworkManager {
             return Ok(hit);
         }
 
-        let cookie_header = self.cookies.lock().await.get_cookie_header(url);
-        
         // Retry logic: retry up to 3 times on failure
         const MAX_RETRIES: usize = 3;
         let mut last_error = None;
         
         for attempt in 0..MAX_RETRIES {
-            match self.fetch_with_pool(url, cookie_header.as_deref()).await {
+            match self.fetch_with_pool(url).await {
                 Ok(response) => {
-                    // Check if response indicates a failure that should be retried
-                    // (e.g., truncated chunked data, decompression failures)
-                    // For now, we'll retry on any error and let fetch_with_pool handle it
-                    
-                    // Extract Set-Cookie headers and store them
-                    self.cookies.lock().await.extract_cookies(url, &response.headers);
-                    
                     // Cache successful response
                     self.cache.lock().await.insert(url, &response);
                     return Ok(response);
@@ -68,13 +59,16 @@ impl NetworkManager {
         Err(last_error.unwrap())
     }
 
-    async fn fetch_with_pool(&self, url: &str, cookie_header: Option<&str>) -> Result<http::Response, NetworkError> {
+    /// Follows redirects. Each hop sends the cookies for its own URL and
+    /// keeps the cookies its response sets, as login redirects need.
+    async fn fetch_with_pool(&self, url: &str) -> Result<http::Response, NetworkError> {
         const MAX_REDIRECTS: usize = 10;
         const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
         let mut current = url.to_string();
 
         for _ in 0..MAX_REDIRECTS {
             let uri = Uri::parse(&current)?;
+            let cookie_header = self.cookies.lock().await.get_cookie_header(&current);
             let mut connection = self.pool.get(&uri).await?;
 
             let mut builder = http::Request::new()
@@ -87,7 +81,7 @@ impl NetworkManager {
                 .header("Accept-Encoding", "gzip, deflate, identity")
                 .header("Accept-Language", "en-US,en;q=0.9");
 
-            if let Some(cookies) = cookie_header {
+            if let Some(cookies) = cookie_header.as_deref() {
                 if !cookies.is_empty() {
                     builder = builder.header("Cookie", cookies);
                 }
@@ -107,6 +101,7 @@ impl NetworkManager {
             // reading leaves the connection in a bad state.
             // TODO: Fix response reading to properly drain the connection before reuse.
             drop(connection);
+            self.cookies.lock().await.extract_cookies(&current, &response.headers);
 
             if is_redirect_status(response.status.code) {
                 if let Some(location) = response.headers.get("location") {
@@ -120,6 +115,9 @@ impl NetworkManager {
         Err(NetworkError::TooManyRedirects)
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 fn is_redirect_status(code: u16) -> bool {
     matches!(code, 301 | 302 | 303 | 307 | 308)
