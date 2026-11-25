@@ -627,6 +627,12 @@ impl CssParser {
             
             while !self.eof() && self.peek_char() != '\0' && self.peek_char() != ';' && self.peek_char() != '}' && self.peek_char() != ')' && iterations < MAX_VALUES {
                 iterations += 1;
+                if matches!(self.peek_char(), ',' | '/') {
+                    // Lists (`a, b`) and slashes (`14px/1.5`) separate values.
+                    values.push(Value::Keyword(self.next_char().to_string()));
+                    self.consume_whitespace();
+                    continue;
+                }
                 if let Some(val) = self.parse_single_value() {
                     values.push(val);
                 } else {
@@ -659,7 +665,7 @@ impl CssParser {
                 let saved_pos = self.position;
                 if let Some(val) = self.parse_var_reference() {
                     // Check if it's actually a var() or just a keyword
-                    if matches!(val, Value::Variable(_)) {
+                    if matches!(&val, Value::Variable(_)) || matches!(&val, Value::Function(name, _) if name == "var") {
                         Some(val)
                     } else {
                         // Was a keyword, restore position and parse as keyword
@@ -817,17 +823,32 @@ impl CssParser {
             
             self.consume_whitespace();
             
-            // Optional fallback value
+            // A fallback makes `var(name, fallback...)`.
             if self.peek_char() == ',' {
                 self.next_char();
                 self.consume_whitespace();
-                // For now, we'll just skip the fallback
-                // TODO: Parse fallback value properly
-                while self.peek_char() != ')' && !self.eof() {
-                    self.next_char();
+                let mut args = vec![Value::Keyword(var_name)];
+                while !self.eof() && self.peek_char() != ')' {
+                    let before = self.position;
+                    if self.peek_char() == ',' {
+                        self.next_char();
+                        args.push(Value::Keyword(",".into()));
+                    } else if let Some(value) = self.parse_single_value() {
+                        args.push(value);
+                    } else {
+                        self.next_char();
+                    }
+                    self.consume_whitespace();
+                    if self.position == before {
+                        break;
+                    }
                 }
+                if !self.expect_char(')') {
+                    return None;
+                }
+                return Some(Value::Function("var".into(), args));
             }
-            
+
             if !self.expect_char(')') {
                 return None;
             }
