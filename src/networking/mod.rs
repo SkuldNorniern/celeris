@@ -6,6 +6,8 @@ mod tcp;
 mod uri;
 mod user_agent;
 
+pub use user_agent::{client_hints, languages, navigator_platform, user_agent};
+
 pub use error::NetworkError;
 pub use uri::Uri;
 use cookies::CookieJar;
@@ -82,7 +84,7 @@ impl NetworkManager {
                 .header("User-Agent", user_agent::user_agent())
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 .header("Accept-Encoding", "gzip, deflate, identity")
-                .header("Accept-Language", "en-US,en;q=0.9");
+                .header("Accept-Language", user_agent::accept_language());
 
             if let Some(cookies) = cookie_header.as_deref() {
                 if !cookies.is_empty() {
