@@ -146,7 +146,7 @@ mod liora_engine {
         }
     }
 
-    const PAGE_SCRIPT_STEPS: u64 = 5_000_000;
+    const PAGE_SCRIPT_STEPS: u64 = 200_000_000;
 
     /// Events and timers for the page, in JavaScript.
     const PRELUDE: &str = include_str!("script/dom_prelude.js");
