@@ -701,10 +701,25 @@ impl CssParser {
                 
                 while !self.eof() && self.peek_char() != quote_char && iterations < MAX_STRING_ITERATIONS {
                     if self.peek_char() == '\\' && self.position + 1 < self.input.len() {
-                        // Handle escape sequences
+                        // `\` + 1-6 hex digits (+ one optional space) is a
+                        // code point; `\` + newline continues the line;
+                        // `\` + anything else is that character.
                         self.next_char(); // consume '\'
-                        if !self.eof() {
-                            value.push(self.next_char());
+                        let mut hex = String::new();
+                        while hex.len() < 6 && !self.eof() && self.peek_char().is_ascii_hexdigit() {
+                            hex.push(self.next_char());
+                        }
+                        if !hex.is_empty() {
+                            if !self.eof() && self.peek_char().is_whitespace() {
+                                self.next_char();
+                            }
+                            let code = u32::from_str_radix(&hex, 16).unwrap_or(0xFFFD);
+                            value.push(char::from_u32(code).filter(|c| *c != '\0').unwrap_or('\u{FFFD}'));
+                        } else if !self.eof() {
+                            let escaped = self.next_char();
+                            if escaped != '\n' {
+                                value.push(escaped);
+                            }
                         }
                     } else {
                         value.push(self.next_char());
