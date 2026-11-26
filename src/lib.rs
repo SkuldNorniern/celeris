@@ -858,9 +858,14 @@ impl Browser {
                 }
                 // External <link rel="stylesheet" href="...">
                 else if tag_name.eq_ignore_ascii_case("link") {
+                    // `rel` is a token list; an alternate stylesheet is not applied by default.
                     let is_stylesheet = attributes
                         .iter()
-                        .any(|a| a.name.eq_ignore_ascii_case("rel") && a.value.eq_ignore_ascii_case("stylesheet"));
+                        .find(|a| a.name.eq_ignore_ascii_case("rel"))
+                        .is_some_and(|rel| {
+                            let has = |token: &str| rel.value.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(token));
+                            has("stylesheet") && !has("alternate")
+                        });
                     if is_stylesheet {
                         if let Some(href) = attributes.iter().find(|a| a.name.eq_ignore_ascii_case("href")) {
                             sources.push(CssSource::External(href.value.clone()));
