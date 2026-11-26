@@ -6,6 +6,7 @@ pub mod logger;
 mod networking;
 mod prefetch;
 pub mod rendering;
+pub mod url;
 #[cfg(feature = "legacy-js")]
 mod javascript;
 mod script;
