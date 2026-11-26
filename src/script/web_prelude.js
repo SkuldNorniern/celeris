@@ -8,6 +8,10 @@
     if (target[name] === undefined) target[name] = value;
   }
 
+  // `Object.prototype.toString.call(window)` is "[object Window]"; libraries
+  // (jQuery.isPlainObject) rely on it to tell the window from plain objects.
+  Object.defineProperty(window, Symbol.toStringTag, { value: 'Window', configurable: true });
+
   // ---- URL and URLSearchParams ------------------------------------------
   // Parsing is the engine's WHATWG URL parser (`__celeris_url_parse`);
   // a URL object keeps the parsed record and reparses through the host
