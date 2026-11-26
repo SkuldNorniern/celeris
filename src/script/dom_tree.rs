@@ -87,6 +87,15 @@ impl Forest<'_> {
         Ok(())
     }
 
+    /// Replaces a node's children; the old ones stay as detached nodes,
+    /// since scripts may still hold and re-insert them.
+    pub fn replace_children(&mut self, id: usize, children: Vec<Node>) {
+        let Some(node) = self.get(id) else { return };
+        let old = std::mem::take(node.children_mut());
+        node.children_mut().extend(children);
+        self.detached.extend(old);
+    }
+
     /// Detaches `id` and keeps it for scripts that still hold it.
     pub fn remove(&mut self, id: usize) -> bool {
         match self.take(id) {

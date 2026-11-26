@@ -186,6 +186,25 @@ fn listeners_and_timers_run_when_the_page_loads() {
 }
 
 #[test]
+fn children_removed_by_text_or_html_assignment_can_be_reinserted() {
+    let (mut engine, _root, rx) = page("<html><body></body></html>");
+    engine.run_script(r#"
+        var box = document.createElement('div');
+        box.innerHTML = '<b>1</b><i>2</i>';
+        var kept = [].slice.call(box.childNodes);
+        box.textContent = '';
+        var fragment = document.createDocumentFragment();
+        fragment.appendChild(kept[0]);
+        fragment.appendChild(kept[1]);
+        document.body.appendChild(fragment);
+        var doc = document.implementation.createHTMLDocument('');
+        doc.body.innerHTML = '<form></form><form></form>';
+        console.log(document.body.innerHTML, box.childNodes.length, doc.body.childNodes.length);
+    "#, "reinsert.js").unwrap();
+    assert_eq!(logs(&rx), ["<b>1</b><i>2</i> 0 2"]);
+}
+
+#[test]
 fn the_document_is_a_node() {
     let (mut engine, _root, rx) = page("<html><body><p id='a'>x</p></body></html>");
     engine.run_script(r#"

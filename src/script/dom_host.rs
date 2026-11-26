@@ -682,10 +682,8 @@ impl DocumentHost {
                         value.push_str(&text);
                         return;
                     }
-                    node.clear_children();
-                    if !text.is_empty() {
-                        node.add_child(Node::new(NodeType::Text(text)));
-                    }
+                    let replacement = if text.is_empty() { Vec::new() } else { vec![Node::new(NodeType::Text(text))] };
+                    forest.replace_children(id, replacement);
                 });
                 Ok(Value::Undefined)
             }
@@ -704,13 +702,8 @@ impl DocumentHost {
                 let html = string_argument(args, 0)?;
                 let children = dom_tree::parse_fragment(&html);
                 self.with_forest(|forest| {
-                    if let Some(node) = forest.get(id)
-                        && matches!(node.node_type(), NodeType::Element { .. })
-                    {
-                        node.clear_children();
-                        for child in children {
-                            node.add_child(child);
-                        }
+                    if forest.get_ref(id).is_some_and(|node| matches!(node.node_type(), NodeType::Element { .. })) {
+                        forest.replace_children(id, children);
                     }
                 });
                 Ok(Value::Undefined)
