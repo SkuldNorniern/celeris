@@ -385,7 +385,8 @@ impl Browser {
             dom::NodeType::Text(content) => {
                 let trimmed = content.trim();
                 if !trimmed.is_empty() {
-                    let decoded = html::entities::decode_html_entities(trimmed);
+                    // Text nodes hold decoded text already.
+                    let decoded = trimmed;
                     if !decoded.trim().is_empty() {
                         if !text.is_empty() && !text.ends_with('\n') && !text.ends_with(' ') {
                             text.push(' ');

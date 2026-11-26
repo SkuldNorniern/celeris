@@ -127,7 +127,7 @@ impl Parser {
                 Token::EntityReference(entity) => {
                     log::trace!(target: "html", "Found entity reference: &{};", entity);
                     // Entity references should be resolved to their character equivalents
-                    let resolved = super::entities::resolve_entity(&entity).unwrap_or(entity.clone());
+                    let resolved = super::entities::decode_html_entities(&format!("&{entity}"));
                     let text_node = Node::new(NodeType::Text(resolved));
                     if let Some(parent) = stack.last_mut() {
                         parent.add_child(text_node);

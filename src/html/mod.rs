@@ -1,6 +1,7 @@
 pub mod parser;
 pub mod tokenizer;
 pub mod entities;
+mod entity_table;
 
 pub struct HtmlDocument {
     pub doctype: Option<String>,

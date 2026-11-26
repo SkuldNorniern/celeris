@@ -213,7 +213,7 @@ impl Tokenizer {
 
         // Character references mean the same in attributes as in text:
         // `href="?a=1&amp;b=2"` is the URL `?a=1&b=2`.
-        let value = super::entities::decode_html_entities(&value);
+        let value = super::entities::decode_attribute_value(&value);
         Some(Attribute { name, value })
     }
 
