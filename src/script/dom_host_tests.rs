@@ -186,6 +186,18 @@ fn listeners_and_timers_run_when_the_page_loads() {
 }
 
 #[test]
+fn the_document_is_a_node() {
+    let (mut engine, _root, rx) = page("<html><body><p id='a'>x</p></body></html>");
+    engine.run_script(r#"
+        var kids = document.childNodes;
+        var copy = [].slice.call(kids);
+        [].push.apply(copy, kids);
+        console.log(kids.length > 0, copy.length === kids.length * 2, document.firstChild === document.documentElement || document.firstChild.nodeType !== 1);
+    "#, "doc.js").unwrap();
+    assert_eq!(logs(&rx), ["true true true"]);
+}
+
+#[test]
 fn microtasks_run_after_each_script_and_each_task() {
     let (mut engine, _root, rx) = page("<html><body></body></html>");
     engine.run_script(r#"

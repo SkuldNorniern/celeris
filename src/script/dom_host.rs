@@ -286,6 +286,29 @@ impl DocumentHost {
             ("documentElement", DOCUMENT_ELEMENT, None),
             ("title", TITLE_GET, Some(TITLE_SET)),
         ]);
+        // The document is a node too: it gets the Node and ParentNode
+        // members (not Element's).
+        let document_proto = heap.alloc_object();
+        methods(heap, document_proto, &[
+            (APPEND_CHILD, "appendChild", 1),
+            (REMOVE_CHILD, "removeChild", 1),
+            (INSERT_BEFORE, "insertBefore", 2),
+            (REPLACE_CHILD, "replaceChild", 2),
+            (CLONE_NODE, "cloneNode", 1),
+            (APPEND, "append", 1),
+            (PREPEND, "prepend", 1),
+            (HAS_CHILD_NODES, "hasChildNodes", 0),
+        ]);
+        accessors(heap, document_proto, &[
+            ("childNodes", CHILD_NODES, None),
+            ("children", CHILDREN, None),
+            ("firstChild", FIRST_CHILD, None),
+            ("lastChild", LAST_CHILD, None),
+            ("firstElementChild", FIRST_ELEMENT, None),
+            ("lastElementChild", LAST_ELEMENT, None),
+            ("childElementCount", ELEMENT_COUNT, None),
+        ]);
+        heap.set_prototype(document, Some(document_proto));
         heap.set_prop(document, "nodeType", Value::Int(9));
         heap.set_prop(document, "nodeName", Value::String("#document".into()));
 
@@ -452,6 +475,16 @@ impl DocumentHost {
                 let found = self.search(root_id, binding, args, heap, true)?;
                 Ok(found)
             }
+            // When the tree's root is `<html>` rather than a document node,
+            // that element is the document's only child.
+            CHILDREN | CHILD_NODES if !self.root_is_document() => Ok(self.list(vec![root_id], heap)),
+            FIRST_CHILD | LAST_CHILD | FIRST_ELEMENT | LAST_ELEMENT if !self.root_is_document() => {
+                Ok(self.wrap(Some(root_id), heap))
+            }
+            // Node and ParentNode members; Element-only ones do not apply.
+            APPEND_CHILD | REMOVE_CHILD | INSERT_BEFORE | REPLACE_CHILD | HAS_CHILD_NODES | APPEND | PREPEND
+            | CHILDREN | CHILD_NODES | FIRST_CHILD | LAST_CHILD | FIRST_ELEMENT | LAST_ELEMENT | ELEMENT_COUNT
+            | CLONE_NODE | TEXT_GET => self.node_call(root_id, binding, args, heap),
             _ => Err(type_error("Illegal invocation")),
         }
     }
