@@ -153,6 +153,36 @@ pub enum DisplayItem {
         width: f32,
         height: f32,
     },
+    /// Where a form control is, for the embedder to let the user use it
+    /// (see [`crate::Browser::activate`]). Paints nothing.
+    Control {
+        node: usize,
+        kind: ControlKind,
+        /// The current value of a text field.
+        value: String,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    },
+}
+
+/// What a form control does when used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlKind {
+    /// One line of text (`text`, `search`, `email`, `url`, `tel`, `number`).
+    Text,
+    Password,
+    /// Several lines (`<textarea>`).
+    TextArea,
+    Checkbox,
+    Radio,
+    /// `<input type=button>` / `<button type=button>`: only its click event.
+    Button,
+    /// Submits its form.
+    Submit,
+    /// `<select>`.
+    Select,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

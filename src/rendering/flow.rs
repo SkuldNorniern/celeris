@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::computed::{self, Align, Display, Items, Justify, Len, ListStyle, Position, Style, Viewport};
-use super::{Color, DisplayItem, DisplayList, TextMeasure, TextStyle};
+use super::{Color, ControlKind, DisplayItem, DisplayList, TextMeasure, TextStyle};
 use crate::css::style::{Cascade, Pseudo, is_pseudo_key, pseudo_key};
 use crate::dom::{Node, NodeType};
 
@@ -265,6 +265,27 @@ fn rect(x: f32, y: f32, width: f32, height: f32, color: Color) -> DisplayItem {
     DisplayItem::Rectangle { x, y, width, height, color }
 }
 
+/// What kind of form control an element is, if any.
+fn control_kind(node: &Node, tag: &str) -> Option<ControlKind> {
+    if node.get_attribute("disabled").is_some() {
+        return None;
+    }
+    match tag {
+        "textarea" => Some(ControlKind::TextArea),
+        "select" => Some(ControlKind::Select),
+        "input" => Some(match node.get_attribute("type").unwrap_or("text").to_ascii_lowercase().as_str() {
+            "hidden" => return None,
+            "password" => ControlKind::Password,
+            "checkbox" => ControlKind::Checkbox,
+            "radio" => ControlKind::Radio,
+            "submit" | "image" => ControlKind::Submit,
+            "button" | "reset" | "file" | "range" | "color" => ControlKind::Button,
+            _ => ControlKind::Text,
+        }),
+        _ => None,
+    }
+}
+
 fn shift(item: &mut DisplayItem, dx: f32, dy: f32) {
     match item {
         DisplayItem::Text { x, y, .. }
@@ -272,6 +293,7 @@ fn shift(item: &mut DisplayItem, dx: f32, dy: f32) {
         | DisplayItem::Image { x, y, .. }
         | DisplayItem::Button { x, y, .. }
         | DisplayItem::Link { x, y, .. }
+        | DisplayItem::Control { x, y, .. }
         | DisplayItem::RoundedBox { x, y, .. }
         | DisplayItem::Vector { x, y, .. }
         | DisplayItem::Clip { x, y, .. } => {
@@ -403,7 +425,18 @@ impl<'a> Context<'a> {
         let shrink = sizing.measure || in_line || style.float || matches!(style.display, Display::InlineBlock | Display::InlineFlex | Display::TableCell) || style.is_out_of_flow();
 
         // Replaced elements have their own content size.
-        if let Some((rw, rh, paint)) = self.replaced(node, &tag, style, cb, width.map(|w| w - frame_w)) {
+        if let Some((rw, rh, mut paint)) = self.replaced(node, &tag, style, cb, width.map(|w| w - frame_w)) {
+            if let Some(kind) = control_kind(node, &tag) {
+                let value = match kind {
+                    ControlKind::TextArea => {
+                        let mut text = String::new();
+                        node.collect_text(&mut text);
+                        text
+                    }
+                    _ => node.get_attribute("value").unwrap_or("").to_string(),
+                };
+                paint.push(DisplayItem::Control { node: node.id(), kind, value, x: 0.0, y: 0.0, width: rw, height: rh });
+            }
             let w = width.unwrap_or(rw + frame_w).max(min_w).min(max_w.unwrap_or(f32::MAX));
             let h = sizing.height.or_else(|| definite(style.height, self.viewport.height).filter(|_| !style.height.has_percent()).map(|h| if style.border_box { h } else { h + frame_h })).unwrap_or(rh + frame_h);
             let mut frag = Frag { w, h, ..Frag::default() };
