@@ -15,7 +15,10 @@ use std::sync::OnceLock;
 
 pub fn user_agent() -> &'static str {
     static AGENT: OnceLock<String> = OnceLock::new();
-    AGENT.get_or_init(|| format!("Mozilla/5.0 ({}) Celeris/0.1", platform()))
+    // Only Celeris's own product token; "(like Gecko)" is the usual
+    // compatibility note that steers sites away from legacy pages without
+    // claiming another engine's product name.
+    AGENT.get_or_init(|| format!("Mozilla/5.0 ({}) Celeris/0.1 (like Gecko)", platform()))
 }
 
 /// The machine name Linux-family systems report (`uname -m` style).
