@@ -78,6 +78,12 @@ pub trait ScriptEngine {
     fn take_page_requests(&mut self) -> Vec<PageRequest> {
         Vec::new()
     }
+
+    /// Fires a bubbling, cancelable event of `event_type` at a node, as the
+    /// user doing it would. False if a listener called `preventDefault()`.
+    fn dispatch_event(&mut self, _node: usize, _event_type: &str) -> bool {
+        true
+    }
 }
 
 pub fn default_engine() -> Box<dyn ScriptEngine> {
@@ -302,6 +308,20 @@ mod liora_engine {
             if let Some(document) = &self.document {
                 document.set_current_script(self.realm.heap_mut(), node);
             }
+        }
+
+        fn dispatch_event(&mut self, node: usize, event_type: &str) -> bool {
+            let Some(document) = self.document.clone() else { return true };
+            let target = document.node_object(node, self.realm.heap_mut());
+            self.realm.set_global("__celeris_event_target", target);
+            self.realm.set_global("__celeris_event_type", Value::String(event_type.into()));
+            let script = "__celeris_event_result = __celeris_fire(__celeris_event_target, __celeris_event_type, true);";
+            if let Err(error) = self.run_script(script, "user event") {
+                log::warn!(target: "javascript", "{error}");
+            }
+            let proceed = self.realm.get_global("__celeris_event_result") != Value::Bool(false);
+            self.realm.set_global("__celeris_event_target", Value::Undefined);
+            proceed
         }
 
         fn take_page_requests(&mut self) -> Vec<super::PageRequest> {

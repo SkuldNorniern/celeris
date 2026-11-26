@@ -366,6 +366,11 @@ impl DocumentHost {
         heap.set_prop(self.document, "currentScript", value);
     }
 
+    /// The script object for a node of the document.
+    pub(super) fn node_object(&self, id: usize, heap: &mut Heap) -> Value {
+        self.wrapper(id, heap)
+    }
+
     fn wrap(&self, id: Option<usize>, heap: &mut Heap) -> Value {
         id.map(|id| self.wrapper(id, heap)).unwrap_or(Value::Null)
     }

@@ -65,6 +65,8 @@ pub struct Browser {
 /// The loaded document stays owned by the browser after its first frame.
 struct Page {
     root: std::rc::Rc<std::cell::RefCell<dom::Node>>,
+    /// Navigations started by the user's form submissions.
+    requests: Vec<PageRequest>,
     styles: css::style::StyleEngine,
     /// The page's images that have loaded.
     images: rendering::flow::ImageSizes,
@@ -203,7 +205,126 @@ impl Browser {
     /// Navigation and history requests the page made since the last call
     /// (from scripts at load or in later events), for the embedder to act on.
     pub fn take_page_requests(&mut self) -> Vec<PageRequest> {
-        self.script.take_page_requests()
+        let mut requests = self.script.take_page_requests();
+        if let Some(page) = self.page.as_mut() {
+            requests.append(&mut page.requests);
+        }
+        requests
+    }
+
+    /// The user typed into a text field: its value becomes `value` and an
+    /// `input` event fires. Call [`Browser::reflow`] to see it.
+    pub fn set_control_value(&mut self, node: usize, value: &str) -> bool {
+        let Some(page) = self.page.as_ref() else { return false };
+        let changed = {
+            let mut root = page.root.borrow_mut();
+            match find_node_mut(&mut root, node) {
+                Some(element) if element.is_element("textarea") => {
+                    *element.children_mut() = vec![dom::Node::new(dom::NodeType::Text(value.to_string()))];
+                    true
+                }
+                Some(element) => {
+                    element.set_attribute("value", value);
+                    true
+                }
+                None => false,
+            }
+        };
+        if changed {
+            self.script.dispatch_event(node, "input");
+        }
+        changed
+    }
+
+    /// The user clicked a control: its `click` event fires, then what the
+    /// control does unless a listener prevented it (checkboxes toggle, radio
+    /// buttons select, submit buttons submit their form).
+    pub fn activate(&mut self, node: usize) -> bool {
+        let Some(page) = self.page.as_ref() else { return false };
+        let kind = {
+            let root = page.root.borrow();
+            let Some(element) = find_node(&root, node) else { return false };
+            let tag = element.tag_name().unwrap_or("").to_ascii_lowercase();
+            let kind = element.get_attribute("type").unwrap_or("").to_ascii_lowercase();
+            (tag, kind)
+        };
+        if !self.script.dispatch_event(node, "click") {
+            return true;
+        }
+        match (kind.0.as_str(), kind.1.as_str()) {
+            ("input", "checkbox") => {
+                self.toggle_checked(node, None);
+                self.script.dispatch_event(node, "change");
+            }
+            ("input", "radio") => {
+                self.toggle_checked(node, Some(true));
+                self.script.dispatch_event(node, "change");
+            }
+            ("input", "submit" | "image") | ("button", "submit" | "") => {
+                self.submit(node);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Submits the form `node` belongs to (pressing Enter in a field, or a
+    /// submit button). GET forms navigate to the action with the fields as
+    /// the query; other methods are not sent yet.
+    pub fn submit(&mut self, node: usize) -> bool {
+        let Some(page) = self.page.as_ref() else { return false };
+        let form = {
+            let root = page.root.borrow();
+            form_of(&root, node)
+        };
+        let Some(form) = form else { return false };
+        if !self.script.dispatch_event(form, "submit") {
+            return true;
+        }
+        let Some(page) = self.page.as_mut() else { return false };
+        let root = page.root.borrow();
+        let Some(form_node) = find_node(&root, form) else { return false };
+        let method = form_node.get_attribute("method").unwrap_or("get").to_ascii_lowercase();
+        if method != "get" {
+            log::warn!(target: "browser", "form method {method} is not supported yet");
+            return false;
+        }
+        let action = form_node.get_attribute("action").filter(|a| !a.trim().is_empty()).unwrap_or(&page.base_url);
+        let Ok(mut url) = url::Url::parse_with_base(action.trim(), url::Url::parse(&page.base_url).ok().as_ref()) else {
+            return false;
+        };
+        let mut fields = Vec::new();
+        collect_form_fields(form_node, node, &mut fields);
+        let query: Vec<String> = fields
+            .iter()
+            .map(|(name, value)| format!("{}={}", form_encode(name), form_encode(value)))
+            .collect();
+        url.set_search(&query.join("&"));
+        url.set_hash("");
+        drop(root);
+        page.requests.push(PageRequest::Navigate { url: url.to_string(), replace: false });
+        true
+    }
+
+    fn toggle_checked(&mut self, node: usize, set: Option<bool>) {
+        let Some(page) = self.page.as_ref() else { return };
+        let mut root = page.root.borrow_mut();
+        let group = find_node(&root, node).and_then(|n| n.get_attribute("name").map(str::to_string));
+        let checked = match find_node(&root, node) {
+            Some(element) => set.unwrap_or(element.get_attribute("checked").is_none()),
+            None => return,
+        };
+        if checked && set.is_some() && let Some(group) = group {
+            // Choosing a radio button clears the others of its group.
+            uncheck_radios(&mut root, &group);
+        }
+        if let Some(element) = find_node_mut(&mut root, node) {
+            if checked {
+                element.set_attribute("checked", "");
+            } else {
+                element.remove_attribute("checked");
+            }
+        }
     }
 
     pub fn title(&self) -> Option<&str> {
@@ -333,6 +454,7 @@ impl Browser {
             styles: css::style::StyleEngine::new(stylesheet),
             images: rendering::flow::ImageSizes::new(),
             base_url: url.to_string(),
+            requests: Vec::new(),
         });
         let display_list = self.reflow().ok_or("No loaded document")?;
         self.renderer.paint(&display_list)?;
@@ -1032,6 +1154,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn form_controls_take_input_and_submit_as_a_get_query() {
+        use crate::rendering::{ControlKind, DisplayItem};
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: cfg!(feature = "liora"),
+        }).unwrap();
+        let html = "<html><body><form action='/search'><input name='q'><input type='checkbox' name='safe' value='1'>\
+            <select name='lang'><option value='en'>English</option><option value='ko' selected>한국어</option></select>\
+            <input type='submit' name='go' value='Find'></form></body></html>";
+        let (frame, _) = browser.load_html(html, "https://fixture.invalid/page").await.unwrap();
+        let control = |kind: ControlKind| frame.items().iter().find_map(|item| match item {
+            DisplayItem::Control { node, kind: k, .. } if *k == kind => Some(*node),
+            _ => None,
+        }).expect("control");
+        let (field, checkbox, submit) = (control(ControlKind::Text), control(ControlKind::Checkbox), control(ControlKind::Submit));
+        assert!(browser.set_control_value(field, "rust 브라우저"));
+        assert!(browser.activate(checkbox));
+        let frame = browser.reflow().unwrap();
+        assert!(frame.items().iter().any(|item| matches!(item, DisplayItem::Control { value, .. } if value == "rust 브라우저")));
+        assert!(browser.activate(submit));
+        let requests = browser.take_page_requests();
+        assert!(matches!(requests.as_slice(), [super::PageRequest::Navigate { url, replace: false }]
+            if url == "https://fixture.invalid/search?q=rust+%EB%B8%8C%EB%9D%BC%EC%9A%B0%EC%A0%80&safe=1&lang=ko&go=Find"), "{requests:?}");
+    }
+
+    #[tokio::test]
     async fn reflow_retains_the_page_without_refetching_or_replaying_scripts() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1129,4 +1276,127 @@ mod tests {
             .collect();
         assert_eq!(ids.len(), scripts.len(), "each script names its own element");
     }
+}
+
+fn find_node(node: &dom::Node, id: usize) -> Option<&dom::Node> {
+    if node.id() == id {
+        return Some(node);
+    }
+    node.children().iter().find_map(|child| find_node(child, id))
+}
+
+fn find_node_mut(node: &mut dom::Node, id: usize) -> Option<&mut dom::Node> {
+    if node.id() == id {
+        return Some(node);
+    }
+    node.children_mut().iter_mut().find_map(|child| find_node_mut(child, id))
+}
+
+/// The `<form>` around `id`.
+fn form_of(node: &dom::Node, id: usize) -> Option<usize> {
+    fn walk(node: &dom::Node, id: usize, form: Option<usize>) -> Option<Option<usize>> {
+        let form = if node.is_element("form") { Some(node.id()) } else { form };
+        if node.id() == id {
+            return Some(form);
+        }
+        node.children().iter().find_map(|child| walk(child, id, form))
+    }
+    walk(node, id, None).flatten()
+}
+
+fn uncheck_radios(node: &mut dom::Node, group: &str) {
+    if node.is_element("input")
+        && node.get_attribute("type").is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+        && node.get_attribute("name") == Some(group)
+    {
+        node.remove_attribute("checked");
+    }
+    for child in node.children_mut() {
+        uncheck_radios(child, group);
+    }
+}
+
+/// The form data set a submission sends: named, enabled fields in tree
+/// order; checkboxes and radio buttons only when checked; of the submit
+/// buttons only `submitter`.
+fn collect_form_fields(node: &dom::Node, submitter: usize, out: &mut Vec<(String, String)>) {
+    let name = node.get_attribute("name").filter(|n| !n.is_empty());
+    let enabled = node.get_attribute("disabled").is_none();
+    if let (Some(name), true) = (name, enabled) {
+        if node.is_element("input") {
+            let kind = node.get_attribute("type").unwrap_or("text").to_ascii_lowercase();
+            let value = node.get_attribute("value").unwrap_or("").to_string();
+            match kind.as_str() {
+                "checkbox" | "radio" => {
+                    if node.get_attribute("checked").is_some() {
+                        out.push((name.to_string(), if value.is_empty() { "on".into() } else { value }));
+                    }
+                }
+                "submit" | "image" | "button" | "reset" => {
+                    if node.id() == submitter && kind == "submit" {
+                        out.push((name.to_string(), value));
+                    }
+                }
+                "file" => {}
+                _ => out.push((name.to_string(), value)),
+            }
+        } else if node.is_element("textarea") {
+            let mut text = String::new();
+            node.collect_text(&mut text);
+            out.push((name.to_string(), text));
+        } else if node.is_element("select") {
+            let mut options = Vec::new();
+            selected_options(node, &mut options);
+            for value in options {
+                out.push((name.to_string(), value));
+            }
+        } else if node.is_element("button") && node.id() == submitter {
+            out.push((name.to_string(), node.get_attribute("value").unwrap_or("").to_string()));
+        }
+    }
+    for child in node.children() {
+        collect_form_fields(child, submitter, out);
+    }
+}
+
+/// The values of a `<select>`'s selected options (the first option when
+/// none is marked).
+fn selected_options(select: &dom::Node, out: &mut Vec<String>) {
+    fn options<'a>(node: &'a dom::Node, out: &mut Vec<&'a dom::Node>) {
+        for child in node.children() {
+            if child.is_element("option") {
+                out.push(child);
+            } else {
+                options(child, out);
+            }
+        }
+    }
+    let mut all = Vec::new();
+    options(select, &mut all);
+    let value = |option: &dom::Node| {
+        option.get_attribute("value").map(str::to_string).unwrap_or_else(|| {
+            let mut text = String::new();
+            option.collect_text(&mut text);
+            text.trim().to_string()
+        })
+    };
+    let chosen: Vec<String> = all.iter().filter(|o| o.get_attribute("selected").is_some()).map(|o| value(o)).collect();
+    if chosen.is_empty() {
+        out.extend(all.first().map(|o| value(o)));
+    } else {
+        out.extend(chosen);
+    }
+}
+
+/// `application/x-www-form-urlencoded` serialization of one name or value.
+fn form_encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'*' | b'-' | b'.' | b'_' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => out.push(byte as char),
+            b' ' => out.push('+'),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
 }

@@ -175,6 +175,30 @@ impl Node {
         }
     }
 
+    /// The element's tag name, as parsed.
+    pub fn tag_name(&self) -> Option<&str> {
+        match &self.node_type {
+            NodeType::Element { tag_name, .. } => Some(tag_name),
+            _ => None,
+        }
+    }
+
+    /// Sets an element's attribute, adding it when missing.
+    pub fn set_attribute(&mut self, name: &str, value: &str) {
+        if let NodeType::Element { attributes, .. } = &mut self.node_type {
+            match attributes.iter_mut().find(|attr| attr.name == name) {
+                Some(attr) => attr.value = value.to_string(),
+                None => attributes.push(Attribute { name: name.to_string(), value: value.to_string() }),
+            }
+        }
+    }
+
+    pub fn remove_attribute(&mut self, name: &str) {
+        if let NodeType::Element { attributes, .. } = &mut self.node_type {
+            attributes.retain(|attr| attr.name != name);
+        }
+    }
+
     pub fn is_element(&self, tag_name: &str) -> bool {
         match &self.node_type {
             NodeType::Element { tag_name: t, .. } => {
