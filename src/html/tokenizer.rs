@@ -33,6 +33,16 @@ pub struct Tokenizer {
     input: Vec<char>,
     position: usize,
     pending_text: Option<String>,
+    /// Whether the document runs scripts: then `<noscript>` holds text.
+    scripting: bool,
+}
+
+/// How an element's content is tokenized after its start tag.
+enum TextContent {
+    /// Text up to the end tag, with no character references (`<style>`).
+    Raw,
+    /// Text up to the end tag, with character references (`<title>`).
+    Escapable,
 }
 
 impl Tokenizer {
@@ -41,6 +51,22 @@ impl Tokenizer {
             input: input.chars().collect(),
             position: 0,
             pending_text: None,
+            scripting: true,
+        }
+    }
+
+    /// Scripting on (the default) makes `<noscript>` content plain text, as
+    /// a browser that runs scripts parses it.
+    pub fn set_scripting(&mut self, scripting: bool) {
+        self.scripting = scripting;
+    }
+
+    fn text_content(&self, tag: &str) -> Option<TextContent> {
+        match tag {
+            "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" => Some(TextContent::Raw),
+            "noscript" if self.scripting => Some(TextContent::Raw),
+            "title" | "textarea" => Some(TextContent::Escapable),
+            _ => None,
         }
     }
 
@@ -108,13 +134,17 @@ impl Tokenizer {
         // Check if self-closing (ends with />)
         let self_closing = self.peek_back(2) == Some('/') && self.peek_back(1) == Some('>');
 
-        // Only script/style use raw text here. SVG and MathML contain markup.
+        // Elements whose content is text, not markup (in HTML; SVG and
+        // MathML elements of the same names hold markup).
         let tag_lower = name.to_lowercase();
-        if tag_lower == "script" || tag_lower == "style" {
-            if let Some(text_content) = self.consume_raw_text(&tag_lower) {
-                // Store it to be returned as the next token
-                self.pending_text = Some(text_content);
-            }
+        let content = if namespace.is_none() && !self_closing { self.text_content(&tag_lower) } else { None };
+        if let Some(content) = content
+            && let Some(text) = self.consume_raw_text(&tag_lower)
+        {
+            self.pending_text = Some(match content {
+                TextContent::Raw => text,
+                TextContent::Escapable => super::entities::decode_html_entities(&text),
+            });
         }
 
         Some(Token::StartTag {
@@ -302,18 +332,18 @@ impl Tokenizer {
     // Consume raw text content for <script> and <style> tags until their closing tag
     fn consume_raw_text(&mut self, tag_name: &str) -> Option<String> {
         let mut content = String::new();
-        let closing_tag = format!("</{}>", tag_name);
-        
+        let closing: Vec<char> = format!("</{tag_name}").chars().collect();
+
         while !self.eof() {
-            // Check if we're at the closing tag
-            if self.position + closing_tag.len() <= self.input.len() {
-                let remaining: String = self.input[self.position..self.position + closing_tag.len()].iter().collect();
-                if remaining.to_lowercase() == closing_tag.to_lowercase() {
-                    // Don't consume the closing tag, let the normal flow handle it
-                    break;
-                }
+            // The end tag is `</name` followed by whitespace, `/` or `>`;
+            // it is left for the normal flow.
+            let end = self.position + closing.len();
+            if end <= self.input.len()
+                && self.input[self.position..end].iter().zip(&closing).all(|(a, b)| a.to_ascii_lowercase() == *b)
+                && matches!(self.input.get(end), None | Some('>' | '/' | ' ' | '\t' | '\n' | '\r' | '\u{c}'))
+            {
+                break;
             }
-            
             content.push(self.consume_char());
         }
 
@@ -444,5 +474,33 @@ mod tests {
         let (attrs, self_closing) = first_start_tag("<br class=a />");
         assert_eq!(attrs, [("class".to_string(), "a".to_string())]);
         assert!(self_closing);
+    }
+
+    fn texts(html: &str, scripting: bool) -> Vec<String> {
+        let mut tokenizer = Tokenizer::new(html.to_string());
+        tokenizer.set_scripting(scripting);
+        let mut out = Vec::new();
+        while let Some(token) = tokenizer.next_token() {
+            match token {
+                Token::StartTag { name, .. } => out.push(format!("<{name}>")),
+                Token::EndTag { name, .. } => out.push(format!("</{name}>")),
+                Token::Text(text) => out.push(text),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn noscript_holds_text_when_scripts_run() {
+        let html = "<noscript><style>body{display:none}</style></noscript>";
+        assert_eq!(texts(html, true), ["<noscript>", "<style>body{display:none}</style>", "</noscript>"]);
+        assert_eq!(texts(html, false), ["<noscript>", "<style>", "body{display:none}", "</style>", "</noscript>"]);
+    }
+
+    #[test]
+    fn title_and_textarea_decode_references_but_keep_tags_as_text() {
+        assert_eq!(texts("<title>a &amp; <b>b</title>", true), ["<title>", "a & <b>b", "</title>"]);
+        assert_eq!(texts("<textarea>x</textareax></textarea >", true), ["<textarea>", "x</textareax>", "</textarea >"]);
     }
 }

@@ -14,6 +14,12 @@ impl Parser {
         }
     }
 
+    /// Whether the document will run scripts (the default): it decides
+    /// how `<noscript>` parses.
+    pub fn set_scripting(&mut self, scripting: bool) {
+        self.tokenizer.set_scripting(scripting);
+    }
+
     pub fn parse(&mut self) -> DomTree {
         info!(target: "html", "Starting HTML parsing");
         let mut dom = DomTree::new();

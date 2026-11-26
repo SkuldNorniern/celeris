@@ -243,6 +243,7 @@ impl Browser {
 
         debug!(target: "browser", "Starting HTML parsing");
         let mut parser = html::parser::Parser::new(html_content);
+        parser.set_scripting(cfg!(any(feature = "liora", feature = "legacy-js")));
         let dom = parser.parse();
 
         let dom_root = dom.root().ok_or("No root node found")?;
