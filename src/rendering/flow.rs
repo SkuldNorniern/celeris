@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use super::computed::{self, Align, Display, Items, Justify, Len, ListStyle, Position, Style, Viewport};
 use super::{Color, DisplayItem, DisplayList, TextMeasure, TextStyle};
-use crate::css::style::Cascade;
+use crate::css::style::{Cascade, Pseudo, is_pseudo_key, pseudo_key};
 use crate::dom::{Node, NodeType};
 
 const INFINITE: f32 = 1.0e7;
@@ -51,6 +51,75 @@ pub fn image_source(node: &Node) -> Option<String> {
 /// Lays out the document rooted at `root` (normally `<html>`) for a
 /// viewport and returns what to paint.
 pub fn layout(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewport: Viewport, images: &ImageSizes) -> DisplayList {
+    // `::before` / `::after` boxes become real children of a copy of the
+    // tree, styled by their own cascade entries.
+    if cascade.keys().any(|key| is_pseudo_key(*key)) {
+        let mut styled = cascade.clone();
+        let tree = with_generated_content(root, cascade, &mut styled);
+        return layout_tree(&tree, &styled, measure, viewport, images);
+    }
+    layout_tree(root, cascade, measure, viewport, images)
+}
+
+/// The tag of a generated `::before` / `::after` box.
+pub const GENERATED_TAG: &str = "::pseudo";
+
+/// A copy of `node` with the boxes its `content` declarations generate.
+fn with_generated_content(node: &Node, cascade: &Cascade, out: &mut Cascade) -> Node {
+    let mut copy = node.clone();
+    if !matches!(node.node_type(), NodeType::Element { .. }) {
+        return copy;
+    }
+    let children: Vec<Node> = node.children().iter().map(|child| with_generated_content(child, cascade, out)).collect();
+    *copy.children_mut() = children;
+    for pseudo in [Pseudo::Before, Pseudo::After] {
+        let Some(declarations) = cascade.get(&pseudo_key(node.id(), pseudo)) else { continue };
+        let Some(text) = generated_text(node, declarations) else { continue };
+        let mut generated = Node::new(NodeType::Element { tag_name: GENERATED_TAG.into(), attributes: Vec::new(), events: Vec::new() });
+        if !text.is_empty() {
+            generated.children_mut().push(Node::new(NodeType::Text(text)));
+        }
+        out.insert(generated.id(), declarations.iter().filter(|d| d.property != "content").cloned().collect());
+        match pseudo {
+            Pseudo::Before => copy.children_mut().insert(0, generated),
+            Pseudo::After => copy.children_mut().push(generated),
+        }
+    }
+    copy
+}
+
+/// What `content` generates: `None` for `none`/`normal` (no box), else the
+/// text of its strings and `attr()` values (possibly empty).
+fn generated_text(node: &Node, declarations: &[crate::css::rules::Declaration]) -> Option<String> {
+    use crate::css::values::Value;
+    let content = declarations.iter().rev().find(|d| d.property == "content")?;
+    fn piece(node: &Node, value: &Value, out: &mut String) -> bool {
+        match value {
+            Value::String(text) => out.push_str(text),
+            Value::Function(name, args) if name.eq_ignore_ascii_case("attr") => {
+                if let Some(Value::Keyword(attribute) | Value::String(attribute)) = args.first() {
+                    out.push_str(node.get_attribute(attribute).unwrap_or(""));
+                }
+            }
+            Value::Multiple(parts) => {
+                for part in parts {
+                    if !piece(node, part, out) {
+                        return false;
+                    }
+                }
+            }
+            Value::Keyword(word) if matches!(word.to_ascii_lowercase().as_str(), "none" | "normal") => return false,
+            // Quotes, counters and images generate nothing visible here yet.
+            _ => {}
+        }
+        true
+    }
+    let mut text = String::new();
+    piece(node, &content.value, &mut text).then_some(text)
+}
+
+
+fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewport: Viewport, images: &ImageSizes) -> DisplayList {
     let context = Context {
         cascade,
         measure,
@@ -1901,6 +1970,21 @@ mod tests {
         for child in node.children() {
             collect_styles(child, out);
         }
+    }
+
+    #[test]
+    fn generated_content_adds_text_and_clearfix_boxes() {
+        let items = render(
+            "<html><body><p class='q'>mid</p><div class='wrap'><div class='f'>float</div></div><p class='after'>next</p></body></html>",
+            r"body{margin:0} p{margin:0} .q::before{content:'[' attr(class) ']'} .q:after{content:'\201D'}
+              .f{float:left;height:50px} .wrap:after{content:'';display:block;clear:both}",
+            400.0,
+        );
+        let texts = texts(&items);
+        let line: Vec<&str> = texts.iter().filter(|t| t.2 < 20.0).map(|t| t.0.as_str()).collect();
+        assert!(line.join("").contains("[q]mid\u{201D}"), "{line:?}");
+        let next_y = texts.iter().find(|t| t.0 == "next").map(|t| t.2).expect("next");
+        assert!(next_y >= 50.0, "the clearfix makes the wrapper contain its float: {next_y}");
     }
 
     fn texts(items: &[DisplayItem]) -> Vec<(String, f32, f32)> {

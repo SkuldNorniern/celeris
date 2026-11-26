@@ -20,6 +20,50 @@ pub struct Media {
 /// order: a later declaration of a property beats an earlier one.
 pub type Cascade = HashMap<usize, Vec<Declaration>>;
 
+/// Which generated box a cascade entry styles.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pseudo {
+    Before,
+    After,
+}
+
+const PSEUDO_FLAG: usize = 1 << (usize::BITS - 1);
+const AFTER_FLAG: usize = 1 << (usize::BITS - 2);
+
+/// The cascade key of an element's `::before` or `::after` declarations.
+pub fn pseudo_key(id: usize, pseudo: Pseudo) -> usize {
+    id | PSEUDO_FLAG | if pseudo == Pseudo::After { AFTER_FLAG } else { 0 }
+}
+
+/// Whether a cascade key belongs to a generated box.
+pub fn is_pseudo_key(key: usize) -> bool {
+    key & PSEUDO_FLAG != 0
+}
+
+/// The generated box a selector styles, if its last compound names
+/// `::before`/`::after` (or the legacy `:before`/`:after`), and the selector
+/// without that part, which must match the element.
+fn pseudo_target(selector: &Selector) -> Option<(Pseudo, Vec<SelectorComponent>)> {
+    let components = &selector.components;
+    let start = components
+        .iter()
+        .rposition(|c| matches!(c, SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent))
+        .map_or(0, |i| i + 1);
+    let position = components[start..].iter().position(|c| match c {
+        SelectorComponent::PseudoElement(name) | SelectorComponent::PseudoClass(name) => {
+            name.eq_ignore_ascii_case("before") || name.eq_ignore_ascii_case("after")
+        }
+        _ => false,
+    })? + start;
+    let pseudo = match &components[position] {
+        SelectorComponent::PseudoElement(name) | SelectorComponent::PseudoClass(name) if name.eq_ignore_ascii_case("after") => Pseudo::After,
+        _ => Pseudo::Before,
+    };
+    let mut rest = components.clone();
+    rest.remove(position);
+    Some((pseudo, rest))
+}
+
 /// One selector of one style rule, ready to match.
 struct Candidate<'a> {
     selector: &'a Selector,
@@ -291,13 +335,33 @@ fn cascade_node<'a>(node: &'a Node, ancestors: &mut Vec<&'a Node>, index: &RuleI
         return;
     };
     let mut winners: HashMap<String, (Rank, Declaration)> = HashMap::new();
+    let mut before: HashMap<String, (Rank, Declaration)> = HashMap::new();
+    let mut after: HashMap<String, (Rank, Declaration)> = HashMap::new();
     for candidate in index.candidates(node, &tag_name.to_ascii_lowercase()) {
-        if !matches_selector(node, ancestors, candidate.selector) {
-            continue;
-        }
         let s = &candidate.selector.specificity;
+        let target = match pseudo_target(candidate.selector) {
+            Some((pseudo, rest)) => {
+                if !matches_components(node, ancestors, &rest) {
+                    continue;
+                }
+                if pseudo == Pseudo::Before { &mut before } else { &mut after }
+            }
+            None => {
+                if !matches_selector(node, ancestors, candidate.selector) {
+                    continue;
+                }
+                &mut winners
+            }
+        };
         for (offset, declaration) in candidate.declarations.iter().enumerate() {
-            keep(declaration, (declaration.important, (s.0, s.1, s.2), candidate.order + offset), &mut winners);
+            keep(declaration, (declaration.important, (s.0, s.1, s.2), candidate.order + offset), target);
+        }
+    }
+    for (pseudo, found) in [(Pseudo::Before, before), (Pseudo::After, after)] {
+        if !found.is_empty() {
+            let mut own: Vec<(Rank, Declaration)> = found.into_values().collect();
+            own.sort_by_key(|(rank, _)| *rank);
+            out.insert(pseudo_key(node.id(), pseudo), own.into_iter().map(|(_, d)| d).collect());
         }
     }
     if let Some(inline) = node.get_attribute("style") {
