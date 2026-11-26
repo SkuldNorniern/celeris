@@ -239,3 +239,25 @@ fn web_platform_globals_describe_the_page() {
     let error = engine.run_script("history.pushState(null, '', 'https://elsewhere.test/');", "cross origin").unwrap_err();
     assert!(error.contains("SecurityError"), "{error}");
 }
+
+#[test]
+fn current_script_names_the_running_element() {
+    let mut parser = crate::html::parser::Parser::new("<html><body><script id='s' src='app.js'></script></body></html>".into());
+    let root = Rc::new(RefCell::new(parser.parse().root().unwrap().clone()));
+    let script_id = {
+        let mut root = root.borrow_mut();
+        root.find_and_modify_child_by_id("s").map(|node| node.id()).unwrap()
+    };
+    let mut engine = default_engine();
+    let (tx, rx) = std::sync::mpsc::channel();
+    engine.set_console_sender(tx);
+    engine.begin_page();
+    engine.set_page("https://site.test/dir/page.html", (800, 600));
+    engine.bind_document(root);
+    engine.set_current_script(Some(script_id));
+    engine.run_script("console.log(document.currentScript.id, document.currentScript.getAttribute('src'), document.currentScript.src);", "app.js").unwrap();
+    engine.set_current_script(None);
+    engine.run_script("console.log(document.currentScript);", "later").unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "s app.js https://site.test/dir/app.js");
+    assert_eq!(rx.try_recv().unwrap().1, "null");
+}

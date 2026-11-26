@@ -146,6 +146,8 @@ const STYLE_PROPERTIES: &[&str] = &[
 
 pub(super) struct DocumentHost {
     root: Rc<RefCell<Node>>,
+    /// What URL-valued attributes (`src`, `href`, `action`) resolve against.
+    base: Option<crate::url::Url>,
     detached: RefCell<Vec<Node>>,
     document: usize,
     element_proto: usize,
@@ -176,7 +178,7 @@ fn accessors(heap: &mut Heap, object: usize, list: &[(&str, u32, Option<u32>)]) 
 }
 
 impl DocumentHost {
-    pub(super) fn install(realm: &mut Realm, root: Rc<RefCell<Node>>) -> Self {
+    pub(super) fn install(realm: &mut Realm, root: Rc<RefCell<Node>>, base_url: &str) -> Self {
         let heap = realm.heap_mut();
         let element_proto = heap.alloc_object();
         methods(heap, element_proto, &[
@@ -295,6 +297,7 @@ impl DocumentHost {
         realm.set_global("document", Value::Object(document));
         Self {
             root,
+            base: crate::url::Url::parse(base_url).ok(),
             detached: RefCell::new(Vec::new()),
             document,
             element_proto,
@@ -332,6 +335,12 @@ impl DocumentHost {
         self.wrappers.borrow_mut().insert(id, object);
         self.nodes.borrow_mut().insert(object, id);
         Value::Object(object)
+    }
+
+    /// Points `document.currentScript` at element `node`, or at null.
+    pub(super) fn set_current_script(&self, heap: &mut Heap, node: Option<usize>) {
+        let value = self.wrap(node, heap);
+        heap.set_prop(self.document, "currentScript", value);
     }
 
     fn wrap(&self, id: Option<usize>, heap: &mut Heap) -> Value {
@@ -763,7 +772,15 @@ impl DocumentHost {
             IS_CONNECTED => Ok(Value::Bool(dom_tree::find_ref(&self.root.borrow(), id).is_some())),
             b if (REFLECT_GET..REFLECT_GET + REFLECTED.len() as u32).contains(&b) => {
                 let attribute = REFLECTED[(b - REFLECT_GET) as usize].1;
-                Ok(Value::String(self.attribute(id, attribute).unwrap_or_default()))
+                let value = self.attribute(id, attribute);
+                // URL-valued attributes reflect as absolute URLs.
+                if matches!(attribute, "src" | "href" | "action")
+                    && let Some(value) = &value
+                    && let Ok(url) = crate::url::Url::parse_with_base(value, self.base.as_ref())
+                {
+                    return Ok(Value::String(url.to_string()));
+                }
+                Ok(Value::String(value.unwrap_or_default()))
             }
             b if (REFLECT_SET..REFLECT_SET + REFLECTED.len() as u32).contains(&b) => {
                 let attribute = REFLECTED[(b - REFLECT_SET) as usize].1;

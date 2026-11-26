@@ -71,6 +71,9 @@ pub trait ScriptEngine {
 
     fn set_console_sender(&mut self, sender: ConsoleSender);
 
+    /// The element `document.currentScript` names while a script runs.
+    fn set_current_script(&mut self, _node: Option<usize>) {}
+
     /// Requests the page made since the last call.
     fn take_page_requests(&mut self) -> Vec<PageRequest> {
         Vec::new()
@@ -229,7 +232,7 @@ mod liora_engine {
         }
 
         fn bind_document(&mut self, document: Rc<RefCell<dom::Node>>) {
-            self.document = Some(Rc::new(DocumentHost::install(&mut self.realm, document)));
+            self.document = Some(Rc::new(DocumentHost::install(&mut self.realm, document, &self.url)));
             super::web_host::install(&mut self.realm);
             let hints = crate::networking::client_hints();
             let environment = [
@@ -271,6 +274,12 @@ mod liora_engine {
 
         fn set_console_sender(&mut self, sender: ConsoleSender) {
             self.console = Some(sender);
+        }
+
+        fn set_current_script(&mut self, node: Option<usize>) {
+            if let Some(document) = &self.document {
+                document.set_current_script(self.realm.heap_mut(), node);
+            }
         }
 
         fn take_page_requests(&mut self) -> Vec<super::PageRequest> {

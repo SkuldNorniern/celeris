@@ -279,7 +279,7 @@ impl Browser {
             let scripts = if self.config.enable_javascript { page_scripts(&root) } else { Vec::new() };
             let script_urls = scripts.iter().filter_map(|script| match script {
                 PageScript::External { src, .. } => Some(src.as_str()),
-                PageScript::Inline(_) => None,
+                PageScript::Inline { .. } => None,
             });
             let style_urls = sources.iter().filter_map(|source| match source {
                 CssSource::External(href) => Some(href.as_str()),
@@ -516,20 +516,23 @@ impl Browser {
         let (now, later): (Vec<_>, Vec<_>) = scripts.into_iter().partition(|s| !s.deferred());
         for script in now.into_iter().chain(later) {
             match script {
-                PageScript::Inline(source) => {
+                PageScript::Inline { source, node } => {
                     debug!(target: "browser", "Executing inline JavaScript");
+                    self.script.set_current_script(Some(node));
                     if let Err(e) = self.script.run_script(&source, "inline script") {
                         log::warn!(target: "javascript", "Inline script error: {}", e);
                         self.report_script_error(&e);
                     }
                 }
-                PageScript::External { src, .. } => {
+                PageScript::External { src, node, .. } => {
                     let Some(base_uri) = base_uri else {
                         continue;
                     };
+                    self.script.set_current_script(Some(node));
                     self.run_external_script(&src, base_uri, prefetch).await;
                 }
             }
+            self.script.set_current_script(None);
         }
     }
 
@@ -669,10 +672,12 @@ const MAX_EXTERNAL_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
 
 /// A classic script found in the page.
 #[derive(Debug, PartialEq)]
+/// A script element to run; `node` is its element, `document.currentScript`
+/// while it runs.
 enum PageScript {
-    Inline(String),
+    Inline { source: String, node: usize },
     /// `defer` and `async` scripts run after the parser-blocking ones.
-    External { src: String, deferred: bool },
+    External { src: String, deferred: bool, node: usize },
 }
 
 impl PageScript {
@@ -701,6 +706,7 @@ fn collect_scripts(node: &dom::Node, out: &mut Vec<PageScript>) {
             out.push(PageScript::External {
                 src: src.value.clone(),
                 deferred: has("defer") || has("async"),
+                node: node.id(),
             });
         } else {
             let source: String = node
@@ -712,7 +718,7 @@ fn collect_scripts(node: &dom::Node, out: &mut Vec<PageScript>) {
                 })
                 .collect();
             if !source.trim().is_empty() {
-                out.push(PageScript::Inline(source));
+                out.push(PageScript::Inline { source, node: node.id() });
             }
         }
         return;
@@ -1085,16 +1091,27 @@ mod tests {
 <body><script async src="a.js"></script><script>if (a < b) go()</script></body></html>"#;
         let dom = crate::html::parser::Parser::new(html.to_string()).parse();
         let scripts = page_scripts(dom.root().expect("root"));
-        let external = |src: &str, deferred| PageScript::External { src: src.to_string(), deferred };
-        assert_eq!(
-            scripts,
-            [
-                external("lib.js", false),
-                PageScript::Inline("use(lib)".to_string()),
-                external("late.js", true),
-                external("a.js", true),
-                PageScript::Inline("if (a < b) go()".to_string()),
-            ]
-        );
+        let listed: Vec<(String, bool)> = scripts
+            .iter()
+            .map(|script| match script {
+                PageScript::External { src, deferred, .. } => (src.clone(), *deferred),
+                PageScript::Inline { source, .. } => (format!("inline: {source}"), false),
+            })
+            .collect();
+        let expected = [
+            ("lib.js", false),
+            ("inline: use(lib)", false),
+            ("late.js", true),
+            ("a.js", true),
+            ("inline: if (a < b) go()", false),
+        ];
+        assert_eq!(listed, expected.map(|(text, deferred)| (text.to_string(), deferred)));
+        let ids: std::collections::HashSet<usize> = scripts
+            .iter()
+            .map(|script| match script {
+                PageScript::External { node, .. } | PageScript::Inline { node, .. } => *node,
+            })
+            .collect();
+        assert_eq!(ids.len(), scripts.len(), "each script names its own element");
     }
 }
