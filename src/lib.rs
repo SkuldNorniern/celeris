@@ -517,10 +517,10 @@ impl Browser {
         let (now, later): (Vec<_>, Vec<_>) = scripts.into_iter().partition(|s| !s.deferred());
         for script in now.into_iter().chain(later) {
             match script {
-                PageScript::Inline { source, node } => {
-                    debug!(target: "browser", "Executing inline JavaScript");
+                PageScript::Inline { source, node, label } => {
+                    debug!(target: "browser", "Executing {label}");
                     self.script.set_current_script(Some(node));
-                    if let Err(e) = self.script.run_script(&source, "inline script") {
+                    if let Err(e) = self.script.run_script(&source, &label) {
                         log::warn!(target: "javascript", "Inline script error: {}", e);
                         self.report_script_error(&e);
                     }
@@ -676,7 +676,8 @@ const MAX_EXTERNAL_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
 /// A script element to run; `node` is its element, `document.currentScript`
 /// while it runs.
 enum PageScript {
-    Inline { source: String, node: usize },
+    /// `label` names it in errors: its `id`, or its place among inline scripts.
+    Inline { source: String, node: usize, label: String },
     /// `defer` and `async` scripts run after the parser-blocking ones.
     External { src: String, deferred: bool, node: usize },
 }
@@ -719,7 +720,14 @@ fn collect_scripts(node: &dom::Node, out: &mut Vec<PageScript>) {
                 })
                 .collect();
             if !source.trim().is_empty() {
-                out.push(PageScript::Inline { source, node: node.id() });
+                let label = match attributes.iter().find(|a| a.name.eq_ignore_ascii_case("id")) {
+                    Some(id) if !id.value.is_empty() => format!("inline script #{}", id.value),
+                    _ => {
+                        let position = out.iter().filter(|s| matches!(s, PageScript::Inline { .. })).count() + 1;
+                        format!("inline script {position}")
+                    }
+                };
+                out.push(PageScript::Inline { source, node: node.id(), label });
             }
         }
         return;
