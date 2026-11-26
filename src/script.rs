@@ -15,10 +15,32 @@ use crate::dom;
 
 #[cfg(feature = "liora")]
 mod dom_host;
+#[cfg(feature = "liora")]
+mod web_host;
 pub(crate) mod dom_tree;
 
 /// `(level, message)` pairs from `console.*`.
 pub type ConsoleSender = Sender<(String, String)>;
+
+/// The page's view of the cookie jar (`document.cookie`).
+pub trait CookieAccess {
+    fn document_cookie(&self, url: &str) -> String;
+    fn set_document_cookie(&self, url: &str, text: &str);
+}
+
+/// Something a page asked of the browser it runs in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageRequest {
+    /// Load `url` (`location.href = ...`, `location.assign/replace/reload`).
+    /// With `replace`, the new page takes the current history entry.
+    Navigate { url: String, replace: bool },
+    /// The document's URL changed without a load (`history.pushState`,
+    /// `replaceState`, fragment changes): update the address and history.
+    UrlChanged { url: String, replace: bool },
+    /// Move through session history by `delta` entries beyond the ones
+    /// this document created (`history.back()` to the previous page).
+    Traverse { delta: i32 },
+}
 
 pub trait ScriptEngine {
     /// Shared interruption signal for the page's bytecode execution.
@@ -26,6 +48,15 @@ pub trait ScriptEngine {
 
     /// Forgets the previous page's scripts; called before a page's first one.
     fn begin_page(&mut self) {}
+
+    /// The URL and viewport the next bound document reports to scripts.
+    fn set_page(&mut self, _url: &str, _viewport: (u32, u32)) {}
+
+    /// The profile's `localStorage`.
+    fn set_local_storage(&mut self, _area: std::sync::Arc<crate::storage::StorageArea>) {}
+
+    /// Where `document.cookie` reads and writes.
+    fn set_cookie_access(&mut self, _cookies: std::sync::Arc<dyn CookieAccess + Send + Sync>) {}
 
     /// Runs one classic script. `origin` names it in errors (URL or "inline").
     fn run_script(&mut self, source: &str, origin: &str) -> Result<(), String>;
@@ -39,6 +70,11 @@ pub trait ScriptEngine {
     }
 
     fn set_console_sender(&mut self, sender: ConsoleSender);
+
+    /// Requests the page made since the last call.
+    fn take_page_requests(&mut self) -> Vec<PageRequest> {
+        Vec::new()
+    }
 }
 
 pub fn default_engine() -> Box<dyn ScriptEngine> {
@@ -78,7 +114,7 @@ fn plain(text: &str) -> String {
 mod liora_engine {
     use super::{ConsoleSender, ScriptEngine, plain};
     use liora::host::HostHooks;
-    use super::{dom_host::DocumentHost, dom, Rc, RefCell};
+    use super::{dom_host::DocumentHost, dom, web_host::WebHost, Rc, RefCell};
     use liora::runtime::{Heap, Value};
 
     use liora::realm::Realm;
@@ -88,6 +124,9 @@ mod liora_engine {
         realm: Realm,
         document: Option<Rc<DocumentHost>>,
         interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        url: String,
+        viewport: (u32, u32),
+        web: Rc<WebHost>,
     }
 
     impl Default for LioraEngine {
@@ -97,6 +136,9 @@ mod liora_engine {
                 realm: page_realm(),
                 document: None,
                 interrupt: None,
+                url: "about:blank".to_string(),
+                viewport: (1280, 800),
+                web: Rc::new(WebHost::default()),
             }
         }
     }
@@ -105,6 +147,9 @@ mod liora_engine {
 
     /// Events and timers for the page, in JavaScript.
     const PRELUDE: &str = include_str!("script/dom_prelude.js");
+
+    /// `location`, `navigator`, `URL` and the rest of the Web platform pages expect.
+    const WEB_PRELUDE: &str = include_str!("script/web_prelude.js");
 
     /// The document finished parsing and its scripts ran: fire the load
     /// events, then run the timers that are already due.
@@ -123,11 +168,15 @@ mod liora_engine {
 
     struct ConsoleHost {
         console: Option<ConsoleSender>,
+        web: Rc<WebHost>,
         document: Option<Rc<DocumentHost>>,
     }
 
     impl HostHooks for ConsoleHost {
         fn call(&self, binding: u32, this: &Value, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
+            if binding >= super::web_host::FIRST {
+                return super::web_host::call(&self.web, binding, args, heap);
+            }
             self.document.as_ref().ok_or_else(|| Value::String("TypeError: document is unavailable".into()))?
                 .call(binding, this, args, heap)
         }
@@ -149,6 +198,7 @@ mod liora_engine {
 
         fn begin_page(&mut self) {
             self.document = None;
+            self.web.take_requests();
             self.realm = page_realm();
             self.realm.set_interrupt_flag(self.interrupt.clone());
         }
@@ -156,6 +206,7 @@ mod liora_engine {
         fn run_script(&mut self, source: &str, origin: &str) -> Result<(), String> {
             let host = ConsoleHost {
                 console: self.console.clone(),
+                web: Rc::clone(&self.web),
                 document: self.document.clone(),
             };
             // A realm runs page code on the interpreter only.
@@ -164,10 +215,50 @@ mod liora_engine {
                 .map_err(|e| format!("{}: {}", origin, plain(&e.to_string())))
         }
 
+        fn set_local_storage(&mut self, area: std::sync::Arc<crate::storage::StorageArea>) {
+            self.web.set_local_storage(area);
+        }
+
+        fn set_cookie_access(&mut self, cookies: std::sync::Arc<dyn super::CookieAccess + Send + Sync>) {
+            self.web.set_cookies(cookies);
+        }
+
+        fn set_page(&mut self, url: &str, viewport: (u32, u32)) {
+            self.url = url.to_string();
+            self.viewport = viewport;
+        }
+
         fn bind_document(&mut self, document: Rc<RefCell<dom::Node>>) {
             self.document = Some(Rc::new(DocumentHost::install(&mut self.realm, document)));
-            if let Err(e) = self.run_script(PRELUDE, "dom prelude") {
-                log::error!(target: "javascript", "DOM prelude failed: {}", e);
+            super::web_host::install(&mut self.realm);
+            let hints = crate::networking::client_hints();
+            let environment = [
+                ("__celeris_page_url", Value::String(self.url.as_str().into())),
+                ("__celeris_user_agent", Value::String(crate::networking::user_agent().into())),
+                ("__celeris_platform", Value::String(crate::networking::navigator_platform().into())),
+                ("__celeris_viewport_width", Value::Int(self.viewport.0 as i32)),
+                ("__celeris_viewport_height", Value::Int(self.viewport.1 as i32)),
+                ("__celeris_hint_platform", Value::String(hints.platform.into())),
+                ("__celeris_hint_platform_version", Value::String(hints.platform_version.clone())),
+                ("__celeris_hint_architecture", Value::String(hints.architecture.into())),
+                ("__celeris_hint_bitness", Value::String(hints.bitness.into())),
+                ("__celeris_hint_mobile", Value::Bool(hints.mobile)),
+                ("__celeris_languages", Value::String(crate::networking::languages().join(","))),
+                (
+                    "__celeris_hardware_concurrency",
+                    Value::Int(std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(1)),
+                ),
+            ];
+            for (name, value) in environment {
+                self.realm.set_global(name, value);
+            }
+            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude")] {
+                if let Err(e) = self.run_script(source, origin) {
+                    log::error!(target: "javascript", "{} failed: {}", origin, e);
+                    if let Some(console) = &self.console {
+                        let _ = console.send(("error".to_string(), e));
+                    }
+                }
             }
         }
 
@@ -180,6 +271,10 @@ mod liora_engine {
 
         fn set_console_sender(&mut self, sender: ConsoleSender) {
             self.console = Some(sender);
+        }
+
+        fn take_page_requests(&mut self) -> Vec<super::PageRequest> {
+            self.web.take_requests()
         }
     }
 }

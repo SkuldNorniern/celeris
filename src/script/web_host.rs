@@ -1,0 +1,273 @@
+//! Host functions behind Web APIs that need the engine rather than plain
+//! script: URL parsing (the `URL` object in `web_prelude.js` keeps a parsed
+//! record from here), the page's requests to the browser (navigation,
+//! history), `document.cookie`, UTF-8 for `TextEncoder`/`TextDecoder`, and
+//! OS randomness for `crypto`. Bindings live above [`FIRST`], apart from
+//! the DOM's.
+
+use super::{CookieAccess, PageRequest};
+use crate::storage::StorageArea;
+use crate::url::Url;
+use liora::{
+    realm::Realm,
+    runtime::{
+        Heap, Value,
+        heap::buffers::{ElementKind, TypedView},
+    },
+};
+use std::cell::RefCell;
+use std::sync::Arc;
+
+pub(super) const FIRST: u32 = 10_000;
+const URL_PARSE: u32 = FIRST;
+const URL_SET: u32 = FIRST + 1;
+const NAVIGATE: u32 = FIRST + 2;
+const URL_CHANGED: u32 = FIRST + 3;
+const TRAVERSE: u32 = FIRST + 4;
+const COOKIE_GET: u32 = FIRST + 5;
+const COOKIE_SET: u32 = FIRST + 6;
+const UTF8_ENCODE: u32 = FIRST + 7;
+const UTF8_DECODE: u32 = FIRST + 8;
+const RANDOM_FILL: u32 = FIRST + 9;
+const STORAGE: u32 = FIRST + 10;
+
+/// What the page reaches through the host: its requests to the browser,
+/// waiting for the embedder, and the cookie jar.
+#[derive(Default)]
+pub(super) struct WebHost {
+    requests: RefCell<Vec<PageRequest>>,
+    cookies: RefCell<Option<Arc<dyn CookieAccess + Send + Sync>>>,
+    /// The profile's `localStorage` (none in a bare engine: then per tab).
+    local_storage: RefCell<Option<Arc<StorageArea>>>,
+    /// This tab's `sessionStorage`, kept across its navigations.
+    session_storage: StorageArea,
+}
+
+impl WebHost {
+    pub(super) fn take_requests(&self) -> Vec<PageRequest> {
+        std::mem::take(&mut self.requests.borrow_mut())
+    }
+
+    pub(super) fn set_local_storage(&self, area: Arc<StorageArea>) {
+        *self.local_storage.borrow_mut() = Some(area);
+    }
+
+    pub(super) fn set_cookies(&self, cookies: Arc<dyn CookieAccess + Send + Sync>) {
+        *self.cookies.borrow_mut() = Some(cookies);
+    }
+}
+
+fn type_error(message: &str) -> Value {
+    Value::String(format!("TypeError: {message}"))
+}
+
+/// The bytes behind a typed array, `DataView` or `ArrayBuffer`.
+fn bytes_of(value: Option<&Value>, heap: &Heap) -> Option<Vec<u8>> {
+    let Some(Value::Object(id)) = value else { return None };
+    if let Some(view) = heap.typed_view(*id) {
+        let start = view.offset;
+        let end = start + view.length * view.kind.size();
+        return heap.array_buffer_bytes(view.buffer).and_then(|b| b.get(start..end)).map(<[u8]>::to_vec);
+    }
+    if let Some(view) = heap.data_view(*id) {
+        return heap.array_buffer_bytes(view.buffer).and_then(|b| b.get(view.offset..view.offset + view.length)).map(<[u8]>::to_vec);
+    }
+    heap.array_buffer_bytes(*id).map(<[u8]>::to_vec)
+}
+
+/// A new `Uint8Array` holding `bytes`.
+fn uint8_array(bytes: Vec<u8>, heap: &mut Heap) -> Value {
+    let length = bytes.len();
+    let buffer = heap.alloc_array_buffer(bytes);
+    Value::Object(heap.alloc_typed_view(TypedView { kind: ElementKind::Uint8, buffer, offset: 0, length }))
+}
+
+/// Defines the host functions as globals.
+pub(super) fn install(realm: &mut Realm) {
+    for (binding, name, length) in [
+        (URL_PARSE, "__celeris_url_parse", 2),
+        (URL_SET, "__celeris_url_set", 3),
+        (NAVIGATE, "__celeris_navigate", 2),
+        (URL_CHANGED, "__celeris_url_changed", 2),
+        (TRAVERSE, "__celeris_traverse", 1),
+        (COOKIE_GET, "__celeris_cookie_get", 1),
+        (COOKIE_SET, "__celeris_cookie_set", 2),
+        (UTF8_ENCODE, "__celeris_utf8_encode", 1),
+        (UTF8_DECODE, "__celeris_utf8_decode", 3),
+        (RANDOM_FILL, "__celeris_random_fill", 1),
+        (STORAGE, "__celeris_storage", 5),
+    ] {
+        let function = realm.heap_mut().alloc_host_function(binding, name, length);
+        realm.set_global(name, function);
+    }
+}
+
+pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
+    let text = |index: usize| match args.get(index) {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::Undefined) | None => None,
+        Some(other) => Some(other.to_string()),
+    };
+    match binding {
+        URL_PARSE => {
+            let input = text(0).unwrap_or_default();
+            let base = match text(1) {
+                Some(base) => match Url::parse(&base) {
+                    Ok(base) => Some(base),
+                    Err(_) => return Ok(Value::Null),
+                },
+                None => None,
+            };
+            Ok(match Url::parse_with_base(&input, base.as_ref()) {
+                Ok(url) => record(&url, heap),
+                Err(_) => Value::Null,
+            })
+        }
+        URL_SET => {
+            let Ok(mut url) = Url::parse(&text(0).unwrap_or_default()) else {
+                return Ok(Value::Null);
+            };
+            let value = text(2).unwrap_or_default();
+            match text(1).as_deref() {
+                Some("href") => {
+                    if url.set_href(&value).is_err() {
+                        return Err(Value::String(format!("TypeError: Failed to set the 'href' property on 'URL': Invalid URL '{value}'")));
+                    }
+                }
+                Some("protocol") => url.set_protocol(&value),
+                Some("username") => url.set_username(&value),
+                Some("password") => url.set_password(&value),
+                Some("host") => url.set_host(&value),
+                Some("hostname") => url.set_hostname(&value),
+                Some("port") => url.set_port(&value),
+                Some("pathname") => url.set_pathname(&value),
+                Some("search") => url.set_search(&value),
+                Some("query") => url.set_query_raw((!value.is_empty()).then_some(value)),
+                Some("hash") => url.set_hash(&value),
+                _ => return Err(Value::String("TypeError: unknown URL component".to_string())),
+            }
+            Ok(record(&url, heap))
+        }
+        NAVIGATE | URL_CHANGED => {
+            let url = text(0).unwrap_or_default();
+            let replace = matches!(args.get(1), Some(Value::Bool(true)));
+            let request = if binding == NAVIGATE { PageRequest::Navigate { url, replace } } else { PageRequest::UrlChanged { url, replace } };
+            host.requests.borrow_mut().push(request);
+            Ok(Value::Undefined)
+        }
+        TRAVERSE => {
+            let delta = match args.first() {
+                Some(Value::Int(n)) => *n,
+                Some(Value::Number(n)) if n.is_finite() => *n as i32,
+                _ => 0,
+            };
+            host.requests.borrow_mut().push(PageRequest::Traverse { delta });
+            Ok(Value::Undefined)
+        }
+        COOKIE_GET => {
+            let cookies = host.cookies.borrow().clone();
+            Ok(Value::String(cookies.map(|jar| jar.document_cookie(&text(0).unwrap_or_default())).unwrap_or_default()))
+        }
+        COOKIE_SET => {
+            if let Some(jar) = host.cookies.borrow().clone() {
+                jar.set_document_cookie(&text(0).unwrap_or_default(), &text(1).unwrap_or_default());
+            }
+            Ok(Value::Undefined)
+        }
+        UTF8_ENCODE => Ok(uint8_array(text(0).unwrap_or_default().into_bytes(), heap)),
+        UTF8_DECODE => {
+            let mut bytes = match args.first() {
+                None | Some(Value::Undefined) => Vec::new(),
+                source => bytes_of(source, heap).ok_or_else(|| type_error("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'"))?,
+            };
+            let fatal = matches!(args.get(1), Some(Value::Bool(true)));
+            let ignore_bom = matches!(args.get(2), Some(Value::Bool(true)));
+            if !ignore_bom && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                bytes.drain(..3);
+            }
+            match String::from_utf8(bytes) {
+                Ok(decoded) => Ok(Value::String(decoded)),
+                Err(_) if fatal => Err(type_error("The encoded data was not valid utf-8")),
+                Err(invalid) => Ok(Value::String(String::from_utf8_lossy(invalid.as_bytes()).into_owned())),
+            }
+        }
+        RANDOM_FILL => {
+            let view = match args.first() {
+                Some(Value::Object(id)) => heap.typed_view(*id),
+                _ => None,
+            };
+            let Some(view) = view.filter(|v| !matches!(v.kind, ElementKind::Float32 | ElementKind::Float64)) else {
+                return Err(Value::String("TypeMismatchError: The provided ArrayBufferView is not an integer array".to_string()));
+            };
+            let length = view.length * view.kind.size();
+            if length > 65_536 {
+                return Err(Value::String(format!(
+                    "QuotaExceededError: The ArrayBufferView's byte length ({length}) exceeds the number of bytes of entropy available via this API (65536)"
+                )));
+            }
+            let mut random = vec![0u8; length];
+            ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
+                .map_err(|_| Value::String("OperationError: no randomness available".to_string()))?;
+            if let Some(target) = heap.array_buffer_bytes_mut(view.buffer).and_then(|b| b.get_mut(view.offset..view.offset + length)) {
+                target.copy_from_slice(&random);
+            }
+            Ok(args.first().cloned().unwrap_or(Value::Undefined))
+        }
+        STORAGE => {
+            let local = host.local_storage.borrow().clone();
+            let area: &StorageArea = match (text(0).as_deref(), local.as_deref()) {
+                (Some("local"), Some(shared)) => shared,
+                _ => &host.session_storage,
+            };
+            let origin = text(2).unwrap_or_default();
+            if origin == "null" {
+                return Err(Value::String("SecurityError: Storage is disabled inside 'data:' URLs and opaque origins".to_string()));
+            }
+            let key = text(3).unwrap_or_default();
+            Ok(match text(1).as_deref() {
+                Some("get") => area.get(&origin, &key).map(Value::String).unwrap_or(Value::Null),
+                Some("set") => {
+                    area.set(&origin, &key, &text(4).unwrap_or_default()).map_err(|_| {
+                        Value::String("QuotaExceededError: Failed to execute 'setItem' on 'Storage': the quota has been exceeded".to_string())
+                    })?;
+                    Value::Undefined
+                }
+                Some("remove") => {
+                    area.remove(&origin, &key);
+                    Value::Undefined
+                }
+                Some("clear") => {
+                    area.clear(&origin);
+                    Value::Undefined
+                }
+                Some("key") => area.key(&origin, key.parse().unwrap_or(usize::MAX)).map(Value::String).unwrap_or(Value::Null),
+                Some("length") => Value::Int(area.len(&origin) as i32),
+                _ => return Err(type_error("unknown storage operation")),
+            })
+        }
+        _ => Err(Value::String("TypeError: unknown host function".to_string())),
+    }
+}
+
+/// The URL's components as a plain object.
+fn record(url: &Url, heap: &mut Heap) -> Value {
+    let object = heap.alloc_object();
+    let port = url.port().map(|p| p.to_string()).unwrap_or_default();
+    for (key, value) in [
+        ("href", url.to_string()),
+        ("origin", url.origin()),
+        ("protocol", url.protocol()),
+        ("username", url.username().to_string()),
+        ("password", url.password().to_string()),
+        ("host", url.host()),
+        ("hostname", url.hostname()),
+        ("port", port),
+        ("pathname", url.pathname()),
+        ("search", url.search()),
+        ("query", url.query().unwrap_or_default().to_string()),
+        ("hash", url.hash()),
+    ] {
+        heap.set_prop(object, key, Value::String(value));
+    }
+    Value::Object(object)
+}

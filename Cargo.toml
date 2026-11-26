@@ -11,6 +11,8 @@ tokio-rustls = "0.26.1"
 webpki-roots = "0.26.7"
 # gzip/deflate decompression for HTTP responses
 flate2 = "1.0"
+# OS randomness for crypto.getRandomValues (already built for rustls).
+ring = "0.17"
 liora = { git = "https://github.com/SkuldNorniern/liora", rev = "f792de80cbfdcf8656d6ab315402e204d6ec9c8e", optional = true }
 
 [features]

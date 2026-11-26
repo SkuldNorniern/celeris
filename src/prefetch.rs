@@ -50,7 +50,7 @@ impl Prefetch {
                 .acquire_owned()
                 .await
                 .map_err(|e| e.to_string())?;
-            network.0.fetch(&owned).await.map_err(|e| e.to_string())
+            network.manager.fetch(&owned).await.map_err(|e| e.to_string())
         });
         self.pending.insert(url.to_string(), task);
     }

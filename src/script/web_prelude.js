@@ -1,0 +1,808 @@
+// Runs after the DOM prelude: the parts of the Web platform that pages
+// expect on `window` before their own code starts. The host sets
+// `__celeris_page_url` to the document's URL first.
+(function () {
+  var pageUrl = typeof __celeris_page_url === 'string' ? __celeris_page_url : 'about:blank';
+
+  function define(target, name, value) {
+    if (target[name] === undefined) target[name] = value;
+  }
+
+  // ---- URL and URLSearchParams ------------------------------------------
+  // Parsing is the engine's WHATWG URL parser (`__celeris_url_parse`);
+  // a URL object keeps the parsed record and reparses through the host
+  // on every setter.
+
+  // application/x-www-form-urlencoded, as URLSearchParams writes it.
+  function formEncode(text) {
+    return encodeURIComponent(text).replace(/[!'()~]/g, function (c) {
+      return '%' + c.charCodeAt(0).toString(16).toUpperCase();
+    }).replace(/%20/g, '+');
+  }
+  // Lenient percent-decoding: invalid sequences stay as written.
+  function formDecode(text) {
+    return text.replace(/\+/g, ' ').replace(/(%[0-9A-Fa-f]{2})+/g, function (run) {
+      try { return decodeURIComponent(run); } catch (e) { return run; }
+    });
+  }
+
+  function URLSearchParams(init) {
+    this.__list = [];
+    this.__url = null;
+    if (init === undefined || init === null) return;
+    if (typeof init === 'object') {
+      if (init instanceof URLSearchParams) {
+        for (var k = 0; k < init.__list.length; k++) this.__list.push([init.__list[k][0], init.__list[k][1]]);
+      } else if (typeof init[Symbol.iterator] === 'function') {
+        var source = Array.from(init);
+        for (var i = 0; i < source.length; i++) {
+          if (!source[i] || source[i].length !== 2) throw new TypeError("Failed to construct 'URLSearchParams': Sequence initializer must only contain pair elements");
+          this.__list.push([String(source[i][0]), String(source[i][1])]);
+        }
+      } else {
+        var keys = Object.keys(init);
+        for (var j = 0; j < keys.length; j++) this.__list.push([keys[j], String(init[keys[j]])]);
+      }
+      return;
+    }
+    this.__parse(String(init));
+  }
+  URLSearchParams.prototype.__parse = function (text) {
+    this.__list = [];
+    if (text.charAt(0) === '?') text = text.slice(1);
+    if (!text) return;
+    var parts = text.split('&');
+    for (var i = 0; i < parts.length; i++) {
+      if (!parts[i]) continue;
+      var eq = parts[i].indexOf('=');
+      var name = eq < 0 ? parts[i] : parts[i].slice(0, eq);
+      var value = eq < 0 ? '' : parts[i].slice(eq + 1);
+      this.__list.push([formDecode(name), formDecode(value)]);
+    }
+  };
+  URLSearchParams.prototype.__update = function () {
+    if (this.__url) this.__url.__set('query', this.toString());
+  };
+  URLSearchParams.prototype.append = function (name, value) {
+    this.__list.push([String(name), String(value)]);
+    this.__update();
+  };
+  URLSearchParams.prototype['delete'] = function (name, value) {
+    name = String(name);
+    var match = value === undefined ? null : String(value);
+    this.__list = this.__list.filter(function (pair) { return pair[0] !== name || (match !== null && pair[1] !== match); });
+    this.__update();
+  };
+  URLSearchParams.prototype.get = function (name) {
+    name = String(name);
+    for (var i = 0; i < this.__list.length; i++) if (this.__list[i][0] === name) return this.__list[i][1];
+    return null;
+  };
+  URLSearchParams.prototype.getAll = function (name) {
+    name = String(name);
+    var out = [];
+    for (var i = 0; i < this.__list.length; i++) if (this.__list[i][0] === name) out.push(this.__list[i][1]);
+    return out;
+  };
+  URLSearchParams.prototype.has = function (name, value) {
+    name = String(name);
+    var match = value === undefined ? null : String(value);
+    for (var i = 0; i < this.__list.length; i++) {
+      if (this.__list[i][0] === name && (match === null || this.__list[i][1] === match)) return true;
+    }
+    return false;
+  };
+  URLSearchParams.prototype.set = function (name, value) {
+    name = String(name);
+    value = String(value);
+    var found = false;
+    var out = [];
+    for (var i = 0; i < this.__list.length; i++) {
+      if (this.__list[i][0] !== name) out.push(this.__list[i]);
+      else if (!found) { out.push([name, value]); found = true; }
+    }
+    if (!found) out.push([name, value]);
+    this.__list = out;
+    this.__update();
+  };
+  URLSearchParams.prototype.sort = function () {
+    // Stable, by UTF-16 code units of the names.
+    this.__list = this.__list.map(function (pair, i) { return [pair, i]; }).sort(function (a, b) {
+      return a[0][0] < b[0][0] ? -1 : a[0][0] > b[0][0] ? 1 : a[1] - b[1];
+    }).map(function (entry) { return entry[0]; });
+    this.__update();
+  };
+  URLSearchParams.prototype.forEach = function (callback, thisArg) {
+    for (var i = 0; i < this.__list.length; i++) callback.call(thisArg, this.__list[i][1], this.__list[i][0], this);
+  };
+  URLSearchParams.prototype.keys = function () {
+    return this.__list.map(function (pair) { return pair[0]; })[Symbol.iterator]();
+  };
+  URLSearchParams.prototype.values = function () {
+    return this.__list.map(function (pair) { return pair[1]; })[Symbol.iterator]();
+  };
+  URLSearchParams.prototype.entries = function () {
+    return this.__list.map(function (pair) { return [pair[0], pair[1]]; })[Symbol.iterator]();
+  };
+  URLSearchParams.prototype[Symbol.iterator] = URLSearchParams.prototype.entries;
+  URLSearchParams.prototype.toString = function () {
+    return this.__list.map(function (pair) { return formEncode(pair[0]) + '=' + formEncode(pair[1]); }).join('&');
+  };
+  Object.defineProperty(URLSearchParams.prototype, 'size', {
+    get: function () { return this.__list.length; }, configurable: true
+  });
+
+  function URL(url, base) {
+    if (!(this instanceof URL)) throw new TypeError("Failed to construct 'URL': Please use the 'new' operator.");
+    var record = __celeris_url_parse(String(url), base === undefined ? undefined : String(base));
+    if (record === null) throw new TypeError("Failed to construct 'URL': Invalid URL");
+    this.__record = record;
+    var params = new URLSearchParams(record.search);
+    params.__url = this;
+    this.__params = params;
+  }
+  URL.prototype.__set = function (component, value) {
+    var record = __celeris_url_set(this.__record.href, component, String(value));
+    if (record === null) return;
+    this.__record = record;
+    if (component !== 'query') this.__params.__parse(record.search);
+  };
+  ['protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'href'].forEach(function (name) {
+    Object.defineProperty(URL.prototype, name, {
+      get: function () { return this.__record[name]; },
+      set: function (value) { this.__set(name, value); },
+      enumerable: true,
+      configurable: true
+    });
+  });
+  Object.defineProperty(URL.prototype, 'origin', { get: function () { return this.__record.origin; }, enumerable: true, configurable: true });
+  Object.defineProperty(URL.prototype, 'searchParams', { get: function () { return this.__params; }, enumerable: true, configurable: true });
+  URL.prototype.toString = function () { return this.__record.href; };
+  URL.prototype.toJSON = function () { return this.__record.href; };
+  URL.canParse = function (url, base) {
+    return __celeris_url_parse(String(url), base === undefined ? undefined : String(base)) !== null;
+  };
+  URL.parse = function (url, base) {
+    try { return new URL(url, base); } catch (e) { return null; }
+  };
+  window.URL = URL;
+  window.webkitURL = URL;
+  window.URLSearchParams = URLSearchParams;
+
+  function pageOrigin() {
+    var record = __celeris_url_parse(pageUrl);
+    return record === null ? 'null' : record.origin;
+  }
+
+  // ---- location and history ---------------------------------------------
+  // Navigation is the browser's: `location` changes ask the host to load a
+  // URL, and same-document changes (`pushState`, fragments) tell it the
+  // new address. History entries this document created are tracked here;
+  // going further back or forward is handed to the browser.
+
+  var current = new URL(__celeris_url_parse(pageUrl) === null ? 'about:blank' : pageUrl);
+  var entries = [{ state: null, url: current.href }];
+  var index = 0;
+
+  function setDocumentUrl(href) {
+    current = new URL(href);
+    document.URL = current.href;
+    document.documentURI = current.href;
+  }
+
+  function navigate(target, replace) {
+    var next;
+    try { next = new URL(String(target), current.href); } catch (e) {
+      throw new DOMException("Failed to execute 'assign' on 'Location': '" + target + "' is not a valid URL.", 'SyntaxError');
+    }
+    // A change of fragment alone stays in this document.
+    if (next.hash !== '' && next.href.split('#')[0] === current.href.split('#')[0] && next.href !== current.href) {
+      var oldUrl = current.href;
+      setDocumentUrl(next.href);
+      entries = entries.slice(0, index + 1);
+      if (replace) entries[index] = { state: null, url: next.href };
+      else { entries.push({ state: null, url: next.href }); index = entries.length - 1; }
+      __celeris_url_changed(next.href, !!replace);
+      var event = new Event('hashchange');
+      event.oldURL = oldUrl;
+      event.newURL = next.href;
+      setTimeout(function () { window.dispatchEvent(event); }, 0);
+      return;
+    }
+    __celeris_navigate(next.href, !!replace);
+  }
+
+  var location = {};
+  ['href', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'].forEach(function (name) {
+    Object.defineProperty(location, name, {
+      get: function () { return current[name]; },
+      set: function (value) {
+        if (name === 'href') { navigate(value, false); return; }
+        var next = new URL(current.href);
+        next[name] = value;
+        navigate(next.href, false);
+      },
+      enumerable: true,
+      configurable: true
+    });
+  });
+  Object.defineProperty(location, 'origin', { get: function () { return current.origin; }, enumerable: true, configurable: true });
+  location.assign = function (url) { navigate(url, false); };
+  location.replace = function (url) { navigate(url, true); };
+  location.reload = function () { __celeris_navigate(current.href, true); };
+  location.toString = function () { return current.href; };
+  location.valueOf = function () { return location; };
+  window.location = location;
+  document.location = location;
+  setDocumentUrl(current.href);
+  document.domain = current.hostname;
+  document.referrer = typeof __celeris_referrer === 'string' ? __celeris_referrer : '';
+
+  function sameOrigin(url) {
+    return url.origin === current.origin && url.origin !== 'null' || url.href === current.href;
+  }
+
+  function changeState(state, url, replace, method) {
+    var next = current;
+    if (url !== undefined && url !== null) {
+      try { next = new URL(String(url), current.href); } catch (e) {
+        throw new DOMException("Failed to execute '" + method + "' on 'History': Invalid URL", 'SecurityError');
+      }
+      if (!sameOrigin(next)) {
+        throw new DOMException("Failed to execute '" + method + "' on 'History': A history state object with URL '" + next.href + "' cannot be created in a document with origin '" + current.origin + "'.", 'SecurityError');
+      }
+    }
+    var cloned = state === undefined ? null : JSON.parse(JSON.stringify(state === undefined ? null : state));
+    if (replace) {
+      entries[index] = { state: cloned, url: next.href };
+    } else {
+      entries = entries.slice(0, index + 1);
+      entries.push({ state: cloned, url: next.href });
+      index = entries.length - 1;
+    }
+    setDocumentUrl(next.href);
+    __celeris_url_changed(next.href, replace);
+  }
+
+  var history = {
+    scrollRestoration: 'auto',
+    pushState: function (state, title, url) { changeState(state, url, false, 'pushState'); },
+    replaceState: function (state, title, url) { changeState(state, url, true, 'replaceState'); },
+    back: function () { history.go(-1); },
+    forward: function () { history.go(1); },
+    go: function (delta) {
+      delta = Number(delta) || 0;
+      if (delta === 0) { location.reload(); return; }
+      var next = index + delta;
+      if (next < 0 || next >= entries.length) {
+        // Beyond this document's entries: the browser's history.
+        __celeris_traverse(next < 0 ? next : next - (entries.length - 1));
+        return;
+      }
+      index = next;
+      setDocumentUrl(entries[index].url);
+      __celeris_url_changed(entries[index].url, true);
+      var event = new Event('popstate');
+      event.state = entries[index].state;
+      setTimeout(function () { window.dispatchEvent(event); }, 0);
+    }
+  };
+  Object.defineProperty(history, 'length', { get: function () { return entries.length; }, configurable: true });
+  Object.defineProperty(history, 'state', { get: function () { return entries[index].state; }, configurable: true });
+  window.history = history;
+
+  // ---- navigator -----------------------------------------------------------
+
+  // Everything here is what the host reports about this machine and build;
+  // features Celeris does not have (clipboard, beacons, service workers,
+  // media devices) are absent rather than pretending to work.
+  var userAgent = __celeris_user_agent;
+  var languages = String(__celeris_languages).split(',');
+  var brands = [{ brand: 'Not.A/Brand', version: '99' }, { brand: 'Celeris', version: '0' }];
+  var userAgentData = {
+    brands: brands,
+    mobile: __celeris_hint_mobile,
+    platform: __celeris_hint_platform,
+    getHighEntropyValues: function (hints) {
+      var known = {
+        architecture: __celeris_hint_architecture,
+        bitness: __celeris_hint_bitness,
+        model: '',
+        platformVersion: __celeris_hint_platform_version,
+        uaFullVersion: '0.1.0',
+        fullVersionList: [{ brand: 'Not.A/Brand', version: '99.0.0.0' }, { brand: 'Celeris', version: '0.1.0' }],
+        wow64: false,
+        formFactors: [__celeris_hint_mobile ? 'Mobile' : 'Desktop']
+      };
+      var values = { brands: brands, mobile: __celeris_hint_mobile, platform: __celeris_hint_platform };
+      for (var i = 0; hints && i < hints.length; i++) {
+        if (Object.prototype.hasOwnProperty.call(known, hints[i])) values[hints[i]] = known[hints[i]];
+      }
+      return Promise.resolve(values);
+    },
+    toJSON: function () { return { brands: brands, mobile: __celeris_hint_mobile, platform: __celeris_hint_platform }; }
+  };
+  var navigator = {
+    userAgent: userAgent,
+    appName: 'Netscape',
+    appCodeName: 'Mozilla',
+    appVersion: userAgent.replace(/^Mozilla\//, ''),
+    product: 'Gecko',
+    productSub: '20030107',
+    vendor: '',
+    vendorSub: '',
+    platform: __celeris_platform,
+    language: languages[0],
+    languages: languages,
+    onLine: true,
+    cookieEnabled: true,
+    doNotTrack: null,
+    hardwareConcurrency: __celeris_hardware_concurrency,
+    maxTouchPoints: 0,
+    pdfViewerEnabled: false,
+    webdriver: false,
+    plugins: [],
+    mimeTypes: [],
+    javaEnabled: function () { return false; },
+    userAgentData: userAgentData
+  };
+  window.navigator = navigator;
+  window.clientInformation = navigator;
+
+  // ---- storage --------------------------------------------------------------
+  // Web Storage lives in the host, per origin: `localStorage` is shared by
+  // every page of the origin, `sessionStorage` by the pages of this tab.
+
+  function Storage(area) {
+    Object.defineProperty(this, '__area', { value: area, enumerable: false });
+  }
+  function storageCall(storage, operation, key, value) {
+    return __celeris_storage(storage.__area, operation, current.origin, key, value);
+  }
+  Storage.prototype.getItem = function (key) { return storageCall(this, 'get', String(key)); };
+  Storage.prototype.setItem = function (key, value) { storageCall(this, 'set', String(key), String(value)); };
+  Storage.prototype.removeItem = function (key) { storageCall(this, 'remove', String(key)); };
+  Storage.prototype.clear = function () { storageCall(this, 'clear'); };
+  Storage.prototype.key = function (n) { return storageCall(this, 'key', String(Number(n) >>> 0)); };
+  Object.defineProperty(Storage.prototype, 'length', {
+    get: function () { return storageCall(this, 'length'); }, configurable: true
+  });
+  window.Storage = Storage;
+  window.localStorage = new Storage('local');
+  window.sessionStorage = new Storage('session');
+
+  // ---- cookies --------------------------------------------------------------
+  // The browser's cookie jar, as `document.cookie` sees it for this page.
+
+  Object.defineProperty(document, 'cookie', {
+    get: function () { return __celeris_cookie_get(current.href); },
+    set: function (text) { __celeris_cookie_set(current.href, String(text)); },
+    configurable: true
+  });
+
+  // ---- time -------------------------------------------------------------------
+
+  var started = Date.now();
+  var marks = [];
+  window.performance = {
+    timeOrigin: started,
+    now: function () { return Date.now() - started; },
+    mark: function (name) { var entry = { name: name, entryType: 'mark', startTime: Date.now() - started, duration: 0 }; marks.push(entry); return entry; },
+    measure: function (name) { return { name: name, entryType: 'measure', startTime: 0, duration: 0 }; },
+    clearMarks: function () { marks = []; },
+    clearMeasures: function () {},
+    getEntries: function () { return marks.slice(); },
+    getEntriesByName: function (name) { return marks.filter(function (m) { return m.name === name; }); },
+    getEntriesByType: function (type) { return type === 'mark' ? marks.slice() : []; },
+    timing: { navigationStart: started, domLoading: started, domInteractive: started, domContentLoadedEventEnd: started, loadEventEnd: started },
+    navigation: { type: 0, redirectCount: 0 },
+    memory: { usedJSHeapSize: 0, totalJSHeapSize: 0, jsHeapSizeLimit: 0 },
+    toJSON: function () { return { timeOrigin: started }; }
+  };
+  window.requestIdleCallback = function (callback) {
+    return setTimeout(function () { callback({ didTimeout: false, timeRemaining: function () { return 50; } }); }, 1);
+  };
+  window.cancelIdleCallback = function (id) { clearTimeout(id); };
+
+  // ---- media queries, styles and viewport -----------------------------------
+
+  var viewportWidth = typeof __celeris_viewport_width === 'number' ? __celeris_viewport_width : 1280;
+  var viewportHeight = typeof __celeris_viewport_height === 'number' ? __celeris_viewport_height : 800;
+  window.innerWidth = viewportWidth;
+  window.innerHeight = viewportHeight;
+  window.outerWidth = viewportWidth;
+  window.outerHeight = viewportHeight;
+  window.devicePixelRatio = 1;
+  window.scrollX = window.pageXOffset = 0;
+  window.scrollY = window.pageYOffset = 0;
+  window.screenX = window.screenLeft = 0;
+  window.screenY = window.screenTop = 0;
+  window.screen = {
+    width: viewportWidth, height: viewportHeight, availWidth: viewportWidth, availHeight: viewportHeight,
+    colorDepth: 24, pixelDepth: 24,
+    orientation: { type: 'landscape-primary', angle: 0, addEventListener: function () {}, removeEventListener: function () {} }
+  };
+  window.visualViewport = { width: viewportWidth, height: viewportHeight, scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0, addEventListener: function () {}, removeEventListener: function () {} };
+  window.scrollTo = window.scroll = window.scrollBy = function () {};
+  window.focus = window.blur = function () {};
+  window.print = function () {};
+  window.alert = function (message) { console.log('alert: ' + message); };
+  window.confirm = function () { return false; };
+  window.prompt = function () { return null; };
+  window.open = function () { return null; };
+  window.close = function () {};
+  window.stop = function () {};
+  window.postMessage = function (data) {
+    var event = new Event('message');
+    event.data = data;
+    event.origin = pageOrigin();
+    event.source = window;
+    setTimeout(function () { window.dispatchEvent(event); }, 0);
+  };
+  window.isSecureContext = current.protocol === 'https:';
+  window.origin = pageOrigin();
+  window.name = '';
+  window.closed = false;
+  window.length = 0;
+  window.opener = null;
+  window.frameElement = null;
+  window.crossOriginIsolated = false;
+
+  function px(text) { var m = /^(\d+(?:\.\d+)?)(px|em|rem)?$/.exec(text); return m ? Number(m[1]) * (m[2] === 'em' || m[2] === 'rem' ? 16 : 1) : NaN; }
+  function featureMatches(feature) {
+    feature = feature.trim().toLowerCase();
+    var inner = /^\(\s*([a-z\-]+)\s*(?::\s*([^)]*))?\)$/.exec(feature);
+    if (!inner) return feature === 'all' || feature === 'screen' || feature === '';
+    var name = inner[1];
+    var value = (inner[2] || '').trim();
+    switch (name) {
+      case 'min-width': return viewportWidth >= px(value);
+      case 'max-width': return viewportWidth <= px(value);
+      case 'width': return viewportWidth === px(value);
+      case 'min-height': return viewportHeight >= px(value);
+      case 'max-height': return viewportHeight <= px(value);
+      case 'orientation': return value === (viewportWidth >= viewportHeight ? 'landscape' : 'portrait');
+      case 'prefers-color-scheme': return value === 'light';
+      case 'prefers-reduced-motion': return value === 'no-preference';
+      case 'prefers-contrast': return value === 'no-preference';
+      case 'hover': return value === 'hover' || value === '';
+      case 'any-hover': return value === 'hover' || value === '';
+      case 'pointer': return value === 'fine' || value === '';
+      case 'any-pointer': return value === 'fine' || value === '';
+      case 'display-mode': return value === 'browser';
+      case 'forced-colors': return value === 'none';
+      case 'min-resolution': return true;
+      case 'max-resolution': return true;
+      case '-webkit-min-device-pixel-ratio': return Number(value) <= 1;
+      case 'min-device-pixel-ratio': return Number(value) <= 1;
+      default: return false;
+    }
+  }
+  function queryMatches(query) {
+    var alternatives = String(query).split(',');
+    for (var i = 0; i < alternatives.length; i++) {
+      var text = alternatives[i].trim().toLowerCase();
+      var negate = false;
+      if (text.indexOf('not ') === 0) { negate = true; text = text.slice(4); }
+      text = text.replace(/^only\s+/, '');
+      var terms = text.split(/\s+and\s+/);
+      var all = true;
+      for (var j = 0; j < terms.length; j++) if (!featureMatches(terms[j])) { all = false; break; }
+      if (all !== negate) return true;
+    }
+    return false;
+  }
+  window.matchMedia = function (query) {
+    return {
+      media: String(query),
+      matches: queryMatches(query),
+      onchange: null,
+      addListener: function () {},
+      removeListener: function () {},
+      addEventListener: function () {},
+      removeEventListener: function () {},
+      dispatchEvent: function () { return true; }
+    };
+  };
+
+  function camel(name) {
+    return name.replace(/-([a-z])/g, function (_, c) { return c.toUpperCase(); });
+  }
+  window.getComputedStyle = function (element) {
+    var inline = element && element.style;
+    var style = {
+      getPropertyValue: function (name) {
+        name = String(name);
+        if (name.indexOf('--') === 0) return '';
+        var value = inline ? inline[camel(name)] : '';
+        if (value) return value;
+        if (name === 'display') return element && /^(span|a|b|i|em|strong|img|label|input|button|select|textarea)$/i.test(element.tagName || '') ? 'inline' : 'block';
+        if (name === 'visibility') return 'visible';
+        if (name === 'position') return 'static';
+        if (name === 'opacity') return '1';
+        return '';
+      }
+    };
+    ['display', 'visibility', 'position', 'opacity', 'width', 'height', 'color', 'backgroundColor', 'fontSize', 'fontFamily',
+      'overflow', 'overflowX', 'overflowY', 'transform', 'transition', 'animation', 'zIndex', 'direction', 'boxSizing',
+      'paddingTop', 'paddingBottom', 'paddingLeft', 'paddingRight', 'marginTop', 'marginBottom', 'marginLeft', 'marginRight',
+      'lineHeight', 'top', 'left', 'right', 'bottom', 'pointerEvents', 'cursor'].forEach(function (key) {
+      var dashed = key.replace(/[A-Z]/g, function (c) { return '-' + c.toLowerCase(); });
+      style[key] = style.getPropertyValue(dashed);
+    });
+    return style;
+  };
+
+  // ---- observers ----------------------------------------------------------------
+
+  function Observer(callback) { this.__callback = callback; this.__targets = []; }
+  Observer.prototype.observe = function (target) { this.__targets.push(target); };
+  Observer.prototype.unobserve = function (target) { this.__targets = this.__targets.filter(function (t) { return t !== target; }); };
+  Observer.prototype.disconnect = function () { this.__targets = []; };
+  Observer.prototype.takeRecords = function () { return []; };
+
+  function MutationObserver(callback) { Observer.call(this, callback); }
+  MutationObserver.prototype = Object.create(Observer.prototype);
+  MutationObserver.prototype.constructor = MutationObserver;
+  window.MutationObserver = MutationObserver;
+  window.WebKitMutationObserver = MutationObserver;
+
+  function ResizeObserver(callback) { Observer.call(this, callback); }
+  ResizeObserver.prototype = Object.create(Observer.prototype);
+  ResizeObserver.prototype.constructor = ResizeObserver;
+  window.ResizeObserver = ResizeObserver;
+
+  // Everything is treated as on screen, so lazy content loads.
+  function IntersectionObserver(callback, options) {
+    Observer.call(this, callback);
+    this.root = (options && options.root) || null;
+    this.rootMargin = (options && options.rootMargin) || '0px';
+    this.thresholds = [0];
+  }
+  IntersectionObserver.prototype = Object.create(Observer.prototype);
+  IntersectionObserver.prototype.constructor = IntersectionObserver;
+  IntersectionObserver.prototype.observe = function (target) {
+    var self = this;
+    this.__targets.push(target);
+    setTimeout(function () {
+      if (self.__targets.indexOf(target) < 0) return;
+      var rect = { x: 0, y: 0, top: 0, left: 0, right: viewportWidth, bottom: viewportHeight, width: viewportWidth, height: viewportHeight };
+      self.__callback([{ target: target, isIntersecting: true, intersectionRatio: 1, boundingClientRect: rect, intersectionRect: rect, rootBounds: rect, time: 0 }], self);
+    }, 0);
+  };
+  window.IntersectionObserver = IntersectionObserver;
+  window.PerformanceObserver = function () { this.observe = function () {}; this.disconnect = function () {}; };
+  window.PerformanceObserver.supportedEntryTypes = [];
+
+  // ---- encoding ---------------------------------------------------------------
+
+  var B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  function invalidCharacter(method) {
+    return new DOMException("Failed to execute '" + method + "' on 'Window': The string to be " +
+      (method === 'btoa' ? 'encoded contains characters outside of the Latin1 range.' : 'decoded is not correctly encoded.'), 'InvalidCharacterError');
+  }
+  define(window, 'btoa', function (text) {
+    text = String(text);
+    var out = '';
+    for (var i = 0; i < text.length; i += 3) {
+      var a = text.charCodeAt(i), b = text.charCodeAt(i + 1), c = text.charCodeAt(i + 2);
+      if (a > 255 || b > 255 || c > 255) throw invalidCharacter('btoa');
+      var n = (a << 16) | ((b || 0) << 8) | (c || 0);
+      out += B64.charAt(n >> 18 & 63) + B64.charAt(n >> 12 & 63) +
+        (i + 1 < text.length ? B64.charAt(n >> 6 & 63) : '=') + (i + 2 < text.length ? B64.charAt(n & 63) : '=');
+    }
+    return out;
+  });
+  define(window, 'atob', function (text) {
+    // Forgiving base64: ASCII whitespace is dropped, padding optional.
+    text = String(text).replace(/[\t\n\f\r ]/g, '');
+    if (text.length % 4 === 0) text = text.replace(/==?$/, '');
+    if (text.length % 4 === 1 || /[^A-Za-z0-9+/]/.test(text)) throw invalidCharacter('atob');
+    var out = '';
+    var bits = 0, value = 0;
+    for (var i = 0; i < text.length; i++) {
+      value = (value << 6) | B64.indexOf(text.charAt(i));
+      bits += 6;
+      if (bits >= 8) { bits -= 8; out += String.fromCharCode((value >> bits) & 255); }
+    }
+    return out;
+  });
+
+  // UTF-8 is the only encoding: the host converts.
+  function TextEncoder() {}
+  Object.defineProperty(TextEncoder.prototype, 'encoding', { get: function () { return 'utf-8'; }, configurable: true });
+  TextEncoder.prototype.encode = function (text) {
+    return __celeris_utf8_encode(text === undefined ? '' : String(text));
+  };
+  TextEncoder.prototype.encodeInto = function (text, destination) {
+    var bytes = __celeris_utf8_encode(String(text));
+    var written = Math.min(bytes.length, destination.length);
+    // Never split a character: back up to a UTF-8 lead byte.
+    while (written > 0 && written < bytes.length && (bytes[written] & 0xC0) === 0x80) written--;
+    destination.set(bytes.subarray(0, written));
+    var read = __celeris_utf8_decode(bytes.subarray(0, written)).length;
+    return { read: read, written: written };
+  };
+  function TextDecoder(label, options) {
+    var name = label === undefined ? 'utf-8' : String(label).trim().toLowerCase();
+    if (name !== 'utf-8' && name !== 'utf8' && name !== 'unicode-1-1-utf-8') {
+      throw new RangeError("Failed to construct 'TextDecoder': The encoding label provided ('" + label + "') is invalid.");
+    }
+    this.__fatal = !!(options && options.fatal);
+    this.__ignoreBOM = !!(options && options.ignoreBOM);
+  }
+  Object.defineProperty(TextDecoder.prototype, 'encoding', { get: function () { return 'utf-8'; }, configurable: true });
+  Object.defineProperty(TextDecoder.prototype, 'fatal', { get: function () { return this.__fatal; }, configurable: true });
+  Object.defineProperty(TextDecoder.prototype, 'ignoreBOM', { get: function () { return this.__ignoreBOM; }, configurable: true });
+  TextDecoder.prototype.decode = function (input) {
+    return __celeris_utf8_decode(input, this.__fatal, this.__ignoreBOM);
+  };
+  define(window, 'TextEncoder', TextEncoder);
+  define(window, 'TextDecoder', TextDecoder);
+
+  // ---- crypto ---------------------------------------------------------------------
+  // Random values come from the operating system. `crypto.subtle` is not
+  // available yet.
+
+  function hex(byte) { return (byte < 16 ? '0' : '') + byte.toString(16); }
+  define(window, 'crypto', {
+    getRandomValues: function (array) { return __celeris_random_fill(array); },
+    randomUUID: function () {
+      var b = __celeris_random_fill(new Uint8Array(16));
+      b[6] = (b[6] & 0x0f) | 0x40;
+      b[8] = (b[8] & 0x3f) | 0x80;
+      var h = Array.prototype.map.call(b, hex).join('');
+      return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
+    }
+  });
+
+  // ---- networking stubs: requests fail as if offline --------------------------------
+
+  define(window, 'fetch', function (input) {
+    return Promise.reject(new TypeError('Failed to fetch'));
+  });
+  function XMLHttpRequest() {
+    this.readyState = 0;
+    this.status = 0;
+    this.statusText = '';
+    this.responseText = '';
+    this.response = null;
+    this.responseType = '';
+    this.withCredentials = false;
+    this.timeout = 0;
+    this.onreadystatechange = null;
+    this.onload = null;
+    this.onerror = null;
+  }
+  XMLHttpRequest.prototype.open = function () { this.readyState = 1; };
+  XMLHttpRequest.prototype.setRequestHeader = function () {};
+  XMLHttpRequest.prototype.getResponseHeader = function () { return null; };
+  XMLHttpRequest.prototype.getAllResponseHeaders = function () { return ''; };
+  XMLHttpRequest.prototype.overrideMimeType = function () {};
+  XMLHttpRequest.prototype.abort = function () {};
+  XMLHttpRequest.prototype.addEventListener = function (type, listener) { this['on' + type] = listener; };
+  XMLHttpRequest.prototype.removeEventListener = function () {};
+  XMLHttpRequest.prototype.send = function () {
+    var self = this;
+    setTimeout(function () {
+      self.readyState = 4;
+      if (typeof self.onreadystatechange === 'function') self.onreadystatechange();
+      if (typeof self.onerror === 'function') self.onerror(new Event('error'));
+      if (typeof self.onloadend === 'function') self.onloadend(new Event('loadend'));
+    }, 0);
+  };
+  XMLHttpRequest.UNSENT = 0;
+  XMLHttpRequest.OPENED = 1;
+  XMLHttpRequest.HEADERS_RECEIVED = 2;
+  XMLHttpRequest.LOADING = 3;
+  XMLHttpRequest.DONE = 4;
+  define(window, 'XMLHttpRequest', XMLHttpRequest);
+  define(window, 'Headers', function Headers(init) {
+    var map = {};
+    if (init) Object.keys(init).forEach(function (k) { map[k.toLowerCase()] = String(init[k]); });
+    this.get = function (k) { k = String(k).toLowerCase(); return map[k] === undefined ? null : map[k]; };
+    this.set = function (k, v) { map[String(k).toLowerCase()] = String(v); };
+    this.append = this.set;
+    this.has = function (k) { return map[String(k).toLowerCase()] !== undefined; };
+    this['delete'] = function (k) { delete map[String(k).toLowerCase()]; };
+    this.forEach = function (cb, thisArg) { Object.keys(map).forEach(function (k) { cb.call(thisArg, map[k], k); }); };
+  });
+  define(window, 'AbortController', function AbortController() {
+    var signal = { aborted: false, reason: undefined, onabort: null, addEventListener: function () {}, removeEventListener: function () {}, throwIfAborted: function () {} };
+    this.signal = signal;
+    this.abort = function (reason) { signal.aborted = true; signal.reason = reason; if (typeof signal.onabort === 'function') signal.onabort(); };
+  });
+  define(window, 'BroadcastChannel', function BroadcastChannel(name) {
+    this.name = name;
+    this.postMessage = function () {};
+    this.close = function () {};
+    this.addEventListener = function () {};
+    this.removeEventListener = function () {};
+  });
+  define(window, 'MessageChannel', function MessageChannel() {
+    function Port() { this.onmessage = null; }
+    Port.prototype.start = function () {};
+    Port.prototype.close = function () {};
+    Port.prototype.addEventListener = function (type, listener) { if (type === 'message') this.onmessage = listener; };
+    Port.prototype.removeEventListener = function () {};
+    var a = new Port(), b = new Port();
+    a.postMessage = function (data) { setTimeout(function () { if (typeof b.onmessage === 'function') b.onmessage({ data: data }); }, 0); };
+    b.postMessage = function (data) { setTimeout(function () { if (typeof a.onmessage === 'function') a.onmessage({ data: data }); }, 0); };
+    this.port1 = a;
+    this.port2 = b;
+  });
+
+  // ---- misc globals pages probe for ---------------------------------------------------
+
+  define(window, 'globalThis', window);
+  define(window, 'Image', function Image(width, height) {
+    var image = document.createElement('img');
+    if (width !== undefined) image.setAttribute('width', String(width));
+    if (height !== undefined) image.setAttribute('height', String(height));
+    return image;
+  });
+  define(window, 'CSS', {
+    supports: function () { return false; },
+    escape: function (text) { return String(text).replace(/([^\w-])/g, '\\$1'); }
+  });
+  define(window, 'customElements', {
+    __defined: {},
+    define: function (name, ctor) { this.__defined[name] = ctor; },
+    get: function (name) { return this.__defined[name]; },
+    whenDefined: function () { return Promise.resolve(); },
+    upgrade: function () {}
+  });
+  define(window, 'DOMException', function DOMException(message, name) {
+    this.message = message === undefined ? '' : String(message);
+    this.name = name === undefined ? 'Error' : String(name);
+  });
+  define(window, 'Blob', function Blob(parts, options) {
+    var text = (parts || []).map(String).join('');
+    this.size = text.length;
+    this.type = (options && options.type) || '';
+    this.text = function () { return Promise.resolve(text); };
+  });
+  define(window, 'FormData', function FormData() {
+    var entries = [];
+    this.append = function (k, v) { entries.push([String(k), String(v)]); };
+    this.set = function (k, v) { this['delete'](k); entries.push([String(k), String(v)]); };
+    this['delete'] = function (k) { entries = entries.filter(function (e) { return e[0] !== String(k); }); };
+    this.get = function (k) { for (var i = 0; i < entries.length; i++) if (entries[i][0] === String(k)) return entries[i][1]; return null; };
+    this.has = function (k) { return this.get(k) !== null; };
+    this.entries = function () { return entries.slice()[Symbol.iterator](); };
+  });
+
+  var noopTarget = ['HTMLDivElement', 'HTMLAnchorElement', 'HTMLInputElement', 'HTMLFormElement', 'HTMLImageElement',
+    'HTMLScriptElement', 'HTMLIFrameElement', 'HTMLButtonElement', 'HTMLSelectElement', 'HTMLTextAreaElement',
+    'HTMLVideoElement', 'HTMLMediaElement', 'HTMLCanvasElement', 'HTMLTemplateElement', 'HTMLStyleElement',
+    'HTMLLinkElement', 'HTMLBodyElement', 'HTMLHeadElement', 'HTMLHtmlElement', 'HTMLSpanElement',
+    'HTMLParagraphElement', 'SVGElement', 'Text', 'Comment', 'DocumentFragment', 'Document', 'ShadowRoot',
+    'CharacterData', 'HTMLUnknownElement', 'HTMLDocument'];
+  for (var n = 0; n < noopTarget.length; n++) define(window, noopTarget[n], Element);
+  define(window, 'EventTarget', function EventTarget() {});
+  window.EventTarget.prototype.addEventListener = Element.prototype.addEventListener;
+  window.EventTarget.prototype.removeEventListener = Element.prototype.removeEventListener;
+  window.EventTarget.prototype.dispatchEvent = Element.prototype.dispatchEvent;
+  ['UIEvent', 'MouseEvent', 'KeyboardEvent', 'FocusEvent', 'InputEvent', 'PointerEvent', 'TouchEvent',
+    'WheelEvent', 'ErrorEvent', 'MessageEvent', 'PopStateEvent', 'HashChangeEvent', 'StorageEvent',
+    'ProgressEvent', 'AnimationEvent', 'TransitionEvent', 'SubmitEvent', 'PageTransitionEvent'].forEach(function (name) {
+    var Sub = function (type, init) {
+      Event.call(this, type, init);
+      if (init) for (var key in init) if (!(key in this)) this[key] = init[key];
+    };
+    Sub.prototype = Object.create(Event.prototype);
+    Sub.prototype.constructor = Sub;
+    define(window, name, Sub);
+  });
+
+  document.visibilityState = 'visible';
+  document.hidden = false;
+  document.hasFocus = function () { return true; };
+  document.characterSet = 'UTF-8';
+  document.charset = 'UTF-8';
+  document.compatMode = 'CSS1Compat';
+  document.contentType = 'text/html';
+  document.defaultView = window;
+  document.fonts = { ready: Promise.resolve(), check: function () { return true; }, load: function () { return Promise.resolve([]); }, addEventListener: function () {}, add: function () {}, forEach: function () {} };
+  if (!document.currentScript) document.currentScript = null;
+})();

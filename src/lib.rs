@@ -6,7 +6,10 @@ pub mod logger;
 mod networking;
 mod prefetch;
 pub mod rendering;
+pub mod storage;
 pub mod url;
+
+pub use script::PageRequest;
 #[cfg(feature = "legacy-js")]
 mod javascript;
 mod script;
@@ -14,14 +17,31 @@ mod script;
 use log::{debug, info, trace};
 use std::error::Error;
 
-/// Cookies, cached responses and connections. Clones share them, so every
-/// browser of one profile uses one; a private window gets its own.
+/// Cookies, cached responses, connections and `localStorage`. Clones share
+/// them, so every browser of one profile uses one; a private window gets
+/// its own.
 #[derive(Clone)]
-pub struct Network(std::sync::Arc<networking::NetworkManager>);
+pub struct Network {
+    manager: std::sync::Arc<networking::NetworkManager>,
+    local_storage: std::sync::Arc<storage::StorageArea>,
+}
 
 impl Network {
     pub fn new() -> Self {
-        Self(std::sync::Arc::new(networking::NetworkManager::new()))
+        Self {
+            manager: std::sync::Arc::new(networking::NetworkManager::new()),
+            local_storage: std::sync::Arc::new(storage::StorageArea::default()),
+        }
+    }
+}
+
+impl script::CookieAccess for Network {
+    fn document_cookie(&self, url: &str) -> String {
+        self.manager.document_cookie(url)
+    }
+
+    fn set_document_cookie(&self, url: &str, text: &str) {
+        self.manager.set_document_cookie(url, text);
     }
 }
 
@@ -39,6 +59,7 @@ pub struct Browser {
     title: Option<String>,
     console: Option<std::sync::mpsc::Sender<(String, String)>>,
     page: Option<Page>,
+    viewport: (u32, u32),
 }
 
 /// The loaded document stays owned by the browser after its first frame.
@@ -69,12 +90,18 @@ impl Browser {
         let config_clone = config.clone();
         let mut browser = Self {
             config,
-            networking: network,
+            networking: network.clone(),
             renderer: rendering::Renderer::new(config_clone.headless)?,
-            script: script::default_engine(),
+            script: {
+                let mut engine = script::default_engine();
+                engine.set_cookie_access(std::sync::Arc::new(network.clone()));
+                engine.set_local_storage(std::sync::Arc::clone(&network.local_storage));
+                engine
+            },
             title: None,
             console: None,
             page: None,
+            viewport: (1280, 800),
         };
         
         // In headless mode, use a reasonable default viewport size for layout calculations
@@ -89,6 +116,7 @@ impl Browser {
     }
 
     pub fn set_viewport_size(&mut self, width: u32, height: u32) {
+        self.viewport = (width, height);
         self.renderer.set_viewport_size(width, height);
     }
 
@@ -172,6 +200,12 @@ impl Browser {
     }
 
     /// The `<title>` of the last loaded page, whitespace collapsed.
+    /// Navigation and history requests the page made since the last call
+    /// (from scripts at load or in later events), for the embedder to act on.
+    pub fn take_page_requests(&mut self) -> Vec<PageRequest> {
+        self.script.take_page_requests()
+    }
+
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
     }
@@ -185,7 +219,7 @@ impl Browser {
     pub async fn load_url(&mut self, url: &str) -> Result<(crate::rendering::DisplayList, String), Box<dyn Error>> {
         info!(target: "browser", "Starting request for URL: {}", url);
 
-        let response = self.networking.0.fetch(url).await?;
+        let response = self.networking.manager.fetch(url).await?;
         debug!(target: "browser", "Status {} for {}", response.status.code, url);
 
         let raw_content = String::from_utf8_lossy(&response.body);
@@ -260,6 +294,7 @@ impl Browser {
 
         if self.config.enable_javascript {
             self.script.begin_page();
+            self.script.set_page(url, self.viewport);
             self.script.bind_document(Rc::clone(&shared_dom_root));
 
             let scripts = page_scripts(&shared_dom_root.borrow());

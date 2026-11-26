@@ -184,3 +184,58 @@ fn listeners_and_timers_run_when_the_page_loads() {
         "ready interactive DOMContentLoaded", "load", "first", "timeout 7",
     ]);
 }
+
+#[test]
+fn web_platform_globals_describe_the_page() {
+    let mut parser = crate::html::parser::Parser::new("<html><body></body></html>".into());
+    let root = Rc::new(RefCell::new(parser.parse().root().unwrap().clone()));
+    let mut engine = default_engine();
+    let (tx, rx) = std::sync::mpsc::channel();
+    engine.set_console_sender(tx);
+    engine.begin_page();
+    engine.set_page("https://example.com/a/b?q=1#top", (800, 600));
+    engine.set_cookie_access(std::sync::Arc::new(crate::Network::new()));
+    engine.bind_document(root);
+    if let Ok(message) = rx.try_recv() {
+        panic!("prelude: {:?}", message);
+    }
+    let checks = [
+        ("location.hostname + ' ' + location.pathname + ' ' + location.search + ' ' + location.hash", "example.com /a/b ?q=1 #top"),
+        ("new URL('../c?x=1 2', location.href).href", "https://example.com/c?x=1%202"),
+        ("new URL('//cdn.example.org/s.js', 'https://a.test/').origin", "https://cdn.example.org"),
+        ("new URLSearchParams('a=1&b=x+y&a=3').getAll('a').join() + ' ' + new URLSearchParams({k: 'v w'}).toString()", "1,3 k=v+w"),
+        ("var u = new URL('https://h.test/p'); u.searchParams.set('q', 'z'); u.href", "https://h.test/p?q=z"),
+        ("navigator.userAgent.indexOf('Mozilla/5.0') + ' ' + typeof navigator.language", "0 string"),
+        ("navigator.languages.indexOf('en') >= 0 && navigator.hardwareConcurrency > 0 && navigator.userAgentData.brands.length", "2"),
+        ("innerWidth + 'x' + innerHeight + ' ' + matchMedia('(min-width: 700px)').matches + ' ' + matchMedia('(max-width: 700px)').matches", "800x600 true false"),
+        ("localStorage.setItem('k', 1); localStorage.getItem('k') + ' ' + localStorage.length", "1 1"),
+        ("document.cookie = 'a=1; path=/'; document.cookie = 'b=2'; document.cookie", "b=2; a=1"),
+        ("atob(btoa('hello')) + ' ' + new TextDecoder().decode(new TextEncoder().encode('한글'))", "hello 한글"),
+        ("var r = crypto.getRandomValues(new Uint8Array(32)); crypto.randomUUID().length + ' ' + (r.length === 32) + ' ' + /^[0-9a-f-]{36}$/.test(crypto.randomUUID())", "36 true true"),
+        ("var e = new TextEncoder().encode('é'); e.length + ' ' + e[0] + ' ' + (e instanceof Uint8Array)", "2 195 true"),
+        ("history.pushState({n: 1}, '', '/next'); location.pathname + ' ' + history.state.n + ' ' + history.length", "/next 1 2"),
+    ];
+    for (check, expected) in checks {
+        // Statements first, the value to print last.
+        let (statements, value) = check.rsplit_once(';').unwrap_or(("", check));
+        let source = format!("console.log((function () {{ {statements}; return ({value}); }})());");
+        engine.run_script(&source, "check").unwrap_or_else(|e| panic!("{check}: {e}"));
+        assert_eq!(rx.try_recv().unwrap().1, expected, "{}", check);
+    }
+    assert_eq!(
+        engine.take_page_requests(),
+        [PageRequest::UrlChanged { url: "https://example.com/next".into(), replace: false }]
+    );
+    engine.run_script("location.hash = 'h'; location.href = '/other?x'; location.replace('https://b.test/'); history.go(-5);", "navigate").unwrap();
+    assert_eq!(
+        engine.take_page_requests(),
+        [
+            PageRequest::UrlChanged { url: "https://example.com/next#h".into(), replace: false },
+            PageRequest::Navigate { url: "https://example.com/other?x".into(), replace: false },
+            PageRequest::Navigate { url: "https://b.test/".into(), replace: true },
+            PageRequest::Traverse { delta: -3 },
+        ]
+    );
+    let error = engine.run_script("history.pushState(null, '', 'https://elsewhere.test/');", "cross origin").unwrap_err();
+    assert!(error.contains("SecurityError"), "{error}");
+}

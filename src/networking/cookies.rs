@@ -1,6 +1,7 @@
-//! The cookie jar, after RFC 6265: domain and path matching, `Secure`, and
-//! `Max-Age` / `Expires`, which sites use to log out. `SameSite` is not
-//! applied yet; there is no script access, so `HttpOnly` changes nothing.
+//! The cookie jar, after RFC 6265: domain and path matching, `Secure`,
+//! `HttpOnly`, and `Max-Age` / `Expires`, which sites use to log out.
+//! Scripts reach it through `document.cookie`, which never sees or replaces
+//! `HttpOnly` cookies. `SameSite` is not applied yet.
 
 use super::Uri;
 use super::http::Headers;
@@ -16,6 +17,8 @@ struct Cookie {
     host_only: bool,
     path: String,
     secure: bool,
+    /// Hidden from `document.cookie`.
+    http_only: bool,
     /// `None` lasts for the session.
     expires: Option<SystemTime>,
     created: u64,
@@ -49,6 +52,26 @@ impl CookieJar {
         }
     }
 
+    /// `document.cookie = text` on a page at `url`.
+    pub(super) fn set_from_script(&mut self, url: &str, text: &str) {
+        let Ok(uri) = Uri::parse(url) else { return };
+        let now = SystemTime::now();
+        let Some(cookie) = parse(text, &uri, now) else { return };
+        // Scripts cannot create HttpOnly cookies or replace existing ones.
+        let shadows_http_only =
+            self.cookies.iter().any(|c| c.http_only && c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path);
+        if cookie.http_only || shadows_http_only {
+            return;
+        }
+        self.store(cookie, now);
+    }
+
+    /// `document.cookie` for a page at `url`: what a request would send,
+    /// without `HttpOnly` cookies.
+    pub(super) fn script_cookies(&self, url: &str) -> String {
+        self.matching(url, false).join("; ")
+    }
+
     fn store(&mut self, mut cookie: Cookie, now: SystemTime) {
         let existing = self.cookies.iter().position(|c| {
             c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path
@@ -77,7 +100,13 @@ impl CookieJar {
 
     /// The `Cookie` header for a request to `url`.
     pub(super) fn get_cookie_header(&self, url: &str) -> Option<String> {
-        let uri = Uri::parse(url).ok()?;
+        let cookies = self.matching(url, true);
+        (!cookies.is_empty()).then(|| cookies.join("; "))
+    }
+
+    /// `name=value` pairs for `url`, longest path first, then oldest.
+    fn matching(&self, url: &str, include_http_only: bool) -> Vec<String> {
+        let Ok(uri) = Uri::parse(url) else { return Vec::new() };
         let host = uri.host().to_ascii_lowercase();
         let path = request_path(uri.path());
         let secure = uri.scheme() == "https";
@@ -87,6 +116,7 @@ impl CookieJar {
             .iter()
             .filter(|c| !c.expires.is_some_and(|at| at <= now))
             .filter(|c| secure || !c.secure)
+            .filter(|c| include_http_only || !c.http_only)
             .filter(|c| {
                 if c.host_only {
                     host == c.domain
@@ -96,18 +126,9 @@ impl CookieJar {
             })
             .filter(|c| path_matches(path, &c.path))
             .collect();
-        if matching.is_empty() {
-            return None;
-        }
         // Longer paths first, then older cookies first.
         matching.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then(a.created.cmp(&b.created)));
-        Some(
-            matching
-                .iter()
-                .map(|c| format!("{}={}", c.name, c.value))
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
+        matching.iter().map(|c| format!("{}={}", c.name, c.value)).collect()
     }
 }
 
@@ -150,6 +171,7 @@ fn parse(header: &str, uri: &Uri, now: SystemTime) -> Option<Cookie> {
     let mut domain = None;
     let mut path = None;
     let mut secure = false;
+    let mut http_only = false;
     let mut max_age = None;
     let mut expires = None;
     for attribute in parts {
@@ -163,6 +185,7 @@ fn parse(header: &str, uri: &Uri, now: SystemTime) -> Option<Cookie> {
             }
             "path" if val.starts_with('/') => path = Some(val.to_string()),
             "secure" => secure = true,
+            "httponly" => http_only = true,
             "max-age" => {
                 max_age = val.parse::<i64>().ok().map(|seconds| {
                     u64::try_from(seconds)
@@ -196,6 +219,7 @@ fn parse(header: &str, uri: &Uri, now: SystemTime) -> Option<Cookie> {
         host_only,
         path: path.unwrap_or_else(|| default_path(uri)),
         secure,
+        http_only,
         // Max-Age wins over Expires.
         expires: max_age.or(expires),
         created: 0,

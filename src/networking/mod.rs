@@ -17,7 +17,9 @@ use std::collections::HashMap;
 
 pub struct NetworkManager {
     cache: Mutex<ResponseCache>,
-    cookies: Mutex<CookieJar>,
+    /// Held only for a lookup or an update, never across an await, so page
+    /// scripts can read and write it synchronously.
+    cookies: std::sync::Mutex<CookieJar>,
     pool: ConnectionPool,
 }
 
@@ -25,9 +27,24 @@ impl NetworkManager {
     pub fn new() -> Self {
         Self {
             cache: Mutex::new(ResponseCache::new()),
-            cookies: Mutex::new(CookieJar::new()),
+            cookies: std::sync::Mutex::new(CookieJar::new()),
             pool: ConnectionPool::new(),
         }
+    }
+
+    fn jar(&self) -> std::sync::MutexGuard<'_, CookieJar> {
+        // A panic mid-update leaves the jar usable: every update is one push or remove.
+        self.cookies.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `document.cookie` for a page at `url`.
+    pub fn document_cookie(&self, url: &str) -> String {
+        self.jar().script_cookies(url)
+    }
+
+    /// `document.cookie = text` from a page at `url`.
+    pub fn set_document_cookie(&self, url: &str, text: &str) {
+        self.jar().set_from_script(url, text);
     }
 
     pub async fn fetch(&self, url: &str) -> Result<http::Response, NetworkError> {
@@ -73,7 +90,7 @@ impl NetworkManager {
 
         for hop in 0..MAX_REDIRECTS {
             let uri = Uri::parse(&current)?;
-            let cookie_header = self.cookies.lock().await.get_cookie_header(&current);
+            let cookie_header = self.jar().get_cookie_header(&current);
             let (mut connection, reused) = self.pool.get(&uri).await?;
 
             let mut builder = http::Request::new()
@@ -108,7 +125,7 @@ impl NetworkManager {
             if connection.is_keep_alive() {
                 self.pool.put(&uri, connection).await;
             }
-            self.cookies.lock().await.extract_cookies(&current, &response.headers);
+            self.jar().extract_cookies(&current, &response.headers);
 
             if is_redirect_status(response.status.code) {
                 if let Some(location) = response.headers.get("location") {
