@@ -160,5 +160,46 @@
     return true;
   };
 
+  // DOMImplementation. A created document is a detached html/head/body
+  // tree with the Document members libraries use to parse markup into it
+  // (jQuery.parseHTML, template engines); its nodes live in this page's
+  // node store, so their ownerDocument is the page document.
+  function createdDocument(html, head, body) {
+    return {
+      nodeType: 9,
+      nodeName: '#document',
+      documentElement: html,
+      head: head,
+      body: body,
+      childNodes: [html],
+      firstChild: html,
+      createElement: function (name) { return document.createElement(name); },
+      createTextNode: function (text) { return document.createTextNode(text); },
+      createComment: function (text) { return document.createComment(text); },
+      createDocumentFragment: function () { return document.createDocumentFragment(); },
+      querySelector: function (selector) { return html.querySelector(selector); },
+      querySelectorAll: function (selector) { return html.querySelectorAll(selector); },
+      getElementsByTagName: function (name) { return html.getElementsByTagName(name); },
+      getElementById: function (id) { return html.querySelector('#' + id); },
+      implementation: document.implementation
+    };
+  }
+  document.implementation = {
+    createHTMLDocument: function (title) {
+      var html = document.createElement('html');
+      var head = document.createElement('head');
+      var body = document.createElement('body');
+      html.appendChild(head);
+      html.appendChild(body);
+      if (title !== undefined) {
+        var element = document.createElement('title');
+        element.textContent = String(title);
+        head.appendChild(element);
+      }
+      return createdDocument(html, head, body);
+    },
+    hasFeature: function () { return true; }
+  };
+
   document.readyState = 'loading';
 })();
