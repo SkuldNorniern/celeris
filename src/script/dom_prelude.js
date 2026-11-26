@@ -1,6 +1,6 @@
 // Runs once per page, before the page's own scripts. Events and timers
 // live here as plain JavaScript; the host fires them by calling
-// __celeris_fire / __celeris_run_timers.
+// __celeris_fire / __celeris_run_timer.
 (function () {
   var listeners = [];
   var timers = [];
@@ -139,25 +139,25 @@
   window.clearInterval = clearTimer;
   window.requestAnimationFrame = function (callback) { return addTimer(callback, 16, [0], false); };
   window.cancelAnimationFrame = clearTimer;
-  window.queueMicrotask = function (callback) { addTimer(callback, 0, [], false); };
+  window.queueMicrotask = function (callback) {
+    if (typeof callback !== 'function') throw new TypeError("Failed to execute 'queueMicrotask' on 'Window': parameter 1 is not of type 'Function'.");
+    __celeris_queue_microtask(callback);
+  };
 
   // There is no clock yet: after the page loads, pending timers run in
-  // delay order, each interval once. Long delays are left for later.
-  window.__celeris_run_timers = function (limit, maxDelay) {
-    var ran = 0;
-    while (ran < limit) {
-      var best = -1;
-      for (var i = 0; i < timers.length; i++) {
-        var timer = timers[i];
-        if (timer.delay > maxDelay) continue;
-        if (best < 0 || timer.delay < timers[best].delay || (timer.delay === timers[best].delay && timer.order < timers[best].order)) best = i;
-      }
-      if (best < 0) break;
-      var next = timers.splice(best, 1)[0];
-      ran++;
-      try { next.callback.apply(window, next.args); } catch (error) { report(error); }
+  // delay order, each as its own task and each interval once. Long delays
+  // are left for later.
+  window.__celeris_run_timer = function (maxDelay) {
+    var best = -1;
+    for (var i = 0; i < timers.length; i++) {
+      var timer = timers[i];
+      if (timer.delay > maxDelay) continue;
+      if (best < 0 || timer.delay < timers[best].delay || (timer.delay === timers[best].delay && timer.order < timers[best].order)) best = i;
     }
-    return ran;
+    if (best < 0) return false;
+    var next = timers.splice(best, 1)[0];
+    try { next.callback.apply(window, next.args); } catch (error) { report(error); }
+    return true;
   };
 
   document.readyState = 'loading';

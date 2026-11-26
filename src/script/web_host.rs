@@ -2,7 +2,7 @@
 //! script: URL parsing (the `URL` object in `web_prelude.js` keeps a parsed
 //! record from here), the page's requests to the browser (navigation,
 //! history), `document.cookie`, UTF-8 for `TextEncoder`/`TextDecoder`, and
-//! OS randomness for `crypto`. Bindings live above [`FIRST`], apart from
+//! OS randomness for `crypto`, and the microtask queue. Bindings live above [`FIRST`], apart from
 //! the DOM's.
 
 use super::{CookieAccess, PageRequest};
@@ -30,6 +30,7 @@ const UTF8_ENCODE: u32 = FIRST + 7;
 const UTF8_DECODE: u32 = FIRST + 8;
 const RANDOM_FILL: u32 = FIRST + 9;
 const STORAGE: u32 = FIRST + 10;
+const QUEUE_MICROTASK: u32 = FIRST + 11;
 
 /// What the page reaches through the host: its requests to the browser,
 /// waiting for the embedder, and the cookie jar.
@@ -96,6 +97,7 @@ pub(super) fn install(realm: &mut Realm) {
         (UTF8_DECODE, "__celeris_utf8_decode", 3),
         (RANDOM_FILL, "__celeris_random_fill", 1),
         (STORAGE, "__celeris_storage", 5),
+        (QUEUE_MICROTASK, "__celeris_queue_microtask", 1),
     ] {
         let function = realm.heap_mut().alloc_host_function(binding, name, length);
         realm.set_global(name, function);
@@ -109,6 +111,10 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
         Some(other) => Some(other.to_string()),
     };
     match binding {
+        QUEUE_MICROTASK => {
+            heap.enqueue_microtask(args.first().cloned().unwrap_or(Value::Undefined));
+            Ok(Value::Undefined)
+        }
         URL_PARSE => {
             let input = text(0).unwrap_or_default();
             let base = match text(1) {

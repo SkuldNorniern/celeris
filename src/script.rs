@@ -154,9 +154,20 @@ mod liora_engine {
     /// `location`, `navigator`, `URL` and the rest of the Web platform pages expect.
     const WEB_PRELUDE: &str = include_str!("script/web_prelude.js");
 
-    /// The document finished parsing and its scripts ran: fire the load
-    /// events, then run the timers that are already due.
-    const LOADED: &str = "document.readyState = 'interactive'; __celeris_fire(document, 'DOMContentLoaded', true); document.readyState = 'complete'; __celeris_fire(window, 'load', false); __celeris_run_timers(1000, 5000);";
+    /// The document finished parsing and its scripts ran: the load events
+    /// fire as separate tasks, so microtasks queued by one run before the next.
+    const LOADED: [&str; 2] = [
+        "document.readyState = 'interactive'; __celeris_fire(document, 'DOMContentLoaded', true);",
+        "document.readyState = 'complete'; __celeris_fire(window, 'load', false);",
+    ];
+
+    /// One timer task: the earliest timer due within the delay runs; the
+    /// global reports whether one did.
+    const NEXT_TIMER: &str = "__celeris_timer_ran = __celeris_run_timer(5000);";
+
+    /// Timers run after load, one task each; a page that keeps scheduling
+    /// is cut off here.
+    const TIMER_TASKS: usize = 1000;
 
     /// A realm whose global object is also `window`, `self` and friends.
     fn page_realm() -> Realm {
@@ -269,7 +280,18 @@ mod liora_engine {
             if self.document.is_none() {
                 return Ok(());
             }
-            self.run_script(LOADED, "page load events")
+            for task in LOADED {
+                self.run_script(task, "page load events")?;
+            }
+            for _ in 0..TIMER_TASKS {
+                if let Err(error) = self.run_script(NEXT_TIMER, "timer") {
+                    log::warn!(target: "javascript", "{error}");
+                }
+                if self.realm.get_global("__celeris_timer_ran") != Value::Bool(true) {
+                    break;
+                }
+            }
+            Ok(())
         }
 
         fn set_console_sender(&mut self, sender: ConsoleSender) {

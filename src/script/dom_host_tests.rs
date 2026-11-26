@@ -186,6 +186,28 @@ fn listeners_and_timers_run_when_the_page_loads() {
 }
 
 #[test]
+fn microtasks_run_after_each_script_and_each_task() {
+    let (mut engine, _root, rx) = page("<html><body></body></html>");
+    engine.run_script(r#"
+        setTimeout(function () {
+            console.log('timer 1');
+            Promise.resolve().then(function () { console.log('micro from timer 1'); });
+        }, 0);
+        setTimeout(function () { console.log('timer 2'); }, 0);
+        queueMicrotask(function () { console.log('queued'); });
+        Promise.resolve().then(function () { console.log('then'); });
+        (async function () { await null; console.log('awaited'); })();
+        console.log('script');
+    "#, "tasks.js").unwrap();
+    engine.run_script("console.log('next script');", "next.js").unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(logs(&rx), [
+        "script", "queued", "then", "awaited", "next script",
+        "timer 1", "micro from timer 1", "timer 2",
+    ]);
+}
+
+#[test]
 fn web_platform_globals_describe_the_page() {
     let mut parser = crate::html::parser::Parser::new("<html><body></body></html>".into());
     let root = Rc::new(RefCell::new(parser.parse().root().unwrap().clone()));
