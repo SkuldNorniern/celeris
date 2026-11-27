@@ -170,12 +170,51 @@ fn media_feature(feature: &str, media: &Media) -> bool {
         let value = value.trim();
         if let Some(n) = value.strip_suffix("px") {
             n.trim().parse().ok()
+        } else if let Some(n) = value.strip_suffix("rem") {
+            n.trim().parse::<f32>().ok().map(|n| n * 16.0)
         } else if let Some(n) = value.strip_suffix("em") {
             n.trim().parse::<f32>().ok().map(|n| n * 16.0)
         } else {
             value.parse().ok()
         }
     };
+    // Range syntax: `width >= 48rem`, `400px < width <= 800px`.
+    if !feature.contains(':') && feature.contains(['<', '>', '=']) {
+        let mut tokens: Vec<(String, String)> = Vec::new(); // (operator before, operand)
+        let mut rest = feature;
+        let mut operator = String::new();
+        while !rest.is_empty() {
+            let end = rest.find(['<', '>', '=']).unwrap_or(rest.len());
+            let operand = rest[..end].trim().to_string();
+            if !operand.is_empty() {
+                tokens.push((std::mem::take(&mut operator), operand));
+            }
+            let ops_end = rest[end..].find(|c: char| !matches!(c, '<' | '>' | '=')).map_or(rest.len(), |i| end + i);
+            operator = rest[end..ops_end].to_string();
+            rest = &rest[ops_end..];
+        }
+        let size = |name: &str| match name {
+            "width" => Some(media.width),
+            "height" => Some(media.height),
+            _ => None,
+        };
+        let compare = |a: f32, op: &str, b: f32| match op {
+            "<" => a < b,
+            "<=" => a <= b,
+            ">" => a > b,
+            ">=" => a >= b,
+            "=" => (a - b).abs() < 0.01,
+            _ => false,
+        };
+        return tokens.windows(2).all(|pair| {
+            let (left, right, op) = (&pair[0].1, &pair[1].1, pair[1].0.as_str());
+            match (size(left), size(right)) {
+                (Some(v), None) => px(right).is_some_and(|b| compare(v, op, b)),
+                (None, Some(v)) => px(left).is_some_and(|a| compare(a, op, v)),
+                _ => false,
+            }
+        }) && tokens.len() >= 2;
+    }
     let Some((name, value)) = feature.split_once(':') else {
         return matches!(feature, "color" | "hover" | "pointer" | "any-hover");
     };

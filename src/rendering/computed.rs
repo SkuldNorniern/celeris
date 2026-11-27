@@ -1940,5 +1940,9 @@ mod tests {
     fn media_queries_follow_the_viewport() {
         let s = style_of("@media (max-width: 600px) { #t { color: red } } @media (min-width: 900px) { #t { color: blue } }", "<html><body><p id='t'>x</p></body></html>");
         assert_eq!(s.color, Color::new(0, 0, 255, 255));
+        let s = style_of("@media(min-width:40rem) { #t { padding: 1px } } @media (width >= 80rem) { #t { margin: 2px } } @media (400px < width <= 1000px) { #t { color: red } }", "<html><body><div id='t'>x</div></body></html>");
+        assert_eq!(s.padding[0], Len::px(1.0));
+        assert_eq!(s.margin[0], Len::ZERO);
+        assert_eq!(s.color, Color::new(255, 0, 0, 255));
     }
 }
