@@ -61,6 +61,23 @@ pub trait ScriptEngine {
     /// Runs one classic script. `origin` names it in errors (URL or "inline").
     fn run_script(&mut self, source: &str, origin: &str) -> Result<(), String>;
 
+    /// The specifiers an ES module requests, or `None` if this engine does
+    /// not run modules.
+    fn module_requests(&mut self, _source: &str) -> Option<Result<Vec<String>, String>> {
+        None
+    }
+
+    /// Whether the module at `url` already ran in this page.
+    fn has_module(&self, _url: &str) -> bool {
+        false
+    }
+
+    /// Links and runs the module graph rooted at `entry`; `modules` holds
+    /// (url, source, specifier -> resolved url) for each module not yet run.
+    fn run_modules(&mut self, _entry: &str, _modules: Vec<ModuleSource>) -> Result<(), String> {
+        Err("modules are not supported by this script engine".into())
+    }
+
     /// Makes the document visible to scripts, where the engine supports it.
     fn bind_document(&mut self, _document: Rc<RefCell<dom::Node>>) {}
 
@@ -84,6 +101,13 @@ pub trait ScriptEngine {
     fn dispatch_event(&mut self, _node: usize, _event_type: &str) -> bool {
         true
     }
+}
+
+/// One fetched ES module.
+pub struct ModuleSource {
+    pub url: String,
+    pub source: String,
+    pub resolved: std::collections::HashMap<String, String>,
 }
 
 pub fn default_engine() -> Box<dyn ScriptEngine> {
@@ -233,6 +257,29 @@ mod liora_engine {
             self.realm
                 .run_script(&host, source)
                 .map_err(|e| format!("{}: {}", origin, plain(&e.to_string())))
+        }
+
+        fn module_requests(&mut self, source: &str) -> Option<Result<Vec<String>, String>> {
+            Some(liora::realm::Realm::module_requests(source).map_err(|e| plain(&e.to_string())))
+        }
+
+        fn has_module(&self, url: &str) -> bool {
+            self.realm.has_module(url)
+        }
+
+        fn run_modules(&mut self, entry: &str, modules: Vec<super::ModuleSource>) -> Result<(), String> {
+            let host = ConsoleHost {
+                console: self.console.clone(),
+                web: Rc::clone(&self.web),
+                document: self.document.clone(),
+            };
+            let modules: Vec<liora::realm::ModuleSource> = modules
+                .into_iter()
+                .map(|m| liora::realm::ModuleSource { url: m.url, source: m.source, resolved: m.resolved })
+                .collect();
+            self.realm
+                .run_modules(&host, entry, &modules)
+                .map_err(|e| format!("{}: {}", entry, plain(&e.to_string())))
         }
 
         fn set_local_storage(&mut self, area: std::sync::Arc<crate::storage::StorageArea>) {

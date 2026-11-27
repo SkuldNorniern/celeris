@@ -196,6 +196,7 @@ impl Browser {
 
     /// Script errors go to the console as well, as `("error", message)`.
     fn report_script_error(&self, message: &str) {
+        log::warn!(target: "javascript", "{message}");
         if let Some(console) = &self.console {
             let _ = console.send(("error".to_string(), message.to_string()));
         }
@@ -401,6 +402,7 @@ impl Browser {
             let scripts = if self.config.enable_javascript { page_scripts(&root) } else { Vec::new() };
             let script_urls = scripts.iter().filter_map(|script| match script {
                 PageScript::External { src, .. } => Some(src.as_str()),
+                PageScript::Module { src, .. } => src.as_deref(),
                 PageScript::Inline { .. } => None,
             });
             let style_urls = sources.iter().filter_map(|source| match source {
@@ -655,9 +657,101 @@ impl Browser {
                     self.script.set_current_script(Some(node));
                     self.run_external_script(&src, base_uri, prefetch).await;
                 }
+                PageScript::Module { src, source, label, .. } => {
+                    let Some(base_uri) = base_uri else {
+                        continue;
+                    };
+                    // `document.currentScript` is null in module code.
+                    self.run_module_script(src.as_deref(), source, &label, base_uri, prefetch).await;
+                }
             }
             self.script.set_current_script(None);
         }
+    }
+
+    /// Fetches a module script's graph and runs it. An inline module is
+    /// named after the page, so its relative imports resolve against it.
+    async fn run_module_script(
+        &mut self,
+        src: Option<&str>,
+        inline: Option<String>,
+        label: &str,
+        base_uri: &crate::networking::Uri,
+        prefetch: &mut prefetch::Prefetch,
+    ) {
+        let page = base_uri.to_string();
+        debug!(target: "browser", "Loading {label} ({})", src.unwrap_or("inline"));
+        let (entry, entry_source) = match (src, inline) {
+            (Some(src), _) => match base_uri.resolve_reference(src) {
+                Ok(url) => (url, None),
+                Err(e) => {
+                    self.report_script_error(&format!("{label}: cannot resolve '{src}': {e}"));
+                    return;
+                }
+            },
+            (None, Some(source)) => (format!("{page}#{}", label.replace(' ', "-")), Some(source)),
+            (None, None) => return,
+        };
+        if self.script.has_module(&entry) {
+            return;
+        }
+        let mut modules: Vec<script::ModuleSource> = Vec::new();
+        let mut queue: std::collections::VecDeque<(String, Option<String>)> = std::collections::VecDeque::from([(entry.clone(), entry_source)]);
+        let mut seen = std::collections::HashSet::from([entry.clone()]);
+        while let Some((url, known)) = queue.pop_front() {
+            if modules.len() >= MAX_MODULES {
+                self.report_script_error(&format!("{entry}: more than {MAX_MODULES} modules"));
+                return;
+            }
+            let source = match known {
+                Some(source) => source,
+                None => match self.fetch_module(&url, prefetch).await {
+                    Ok(source) => source,
+                    Err(reason) => {
+                        self.report_script_error(&format!("{url}: {reason}"));
+                        return;
+                    }
+                },
+            };
+            let requests = match self.script.module_requests(&source) {
+                Some(Ok(requests)) => requests,
+                Some(Err(e)) => {
+                    self.report_script_error(&format!("{url}: {e}"));
+                    return;
+                }
+                None => return,
+            };
+            let module_base = crate::networking::Uri::parse(&url).unwrap_or_else(|_| base_uri.clone());
+            let mut resolved = std::collections::HashMap::new();
+            for specifier in requests {
+                let Some(target) = resolve_module_specifier(&specifier, &module_base) else {
+                    self.report_script_error(&format!("{url}: cannot resolve module specifier '{specifier}'"));
+                    return;
+                };
+                if !self.script.has_module(&target) && seen.insert(target.clone()) {
+                    prefetch.start(&target);
+                    queue.push_back((target.clone(), None));
+                }
+                resolved.insert(specifier, target);
+            }
+            modules.push(script::ModuleSource { url, source, resolved });
+        }
+        log::info!(target: "browser", "Running module graph {} ({} modules)", entry, modules.len());
+        if let Err(e) = self.script.run_modules(&entry, modules) {
+            log::warn!(target: "javascript", "Module error: {}", e);
+            self.report_script_error(&e);
+        }
+    }
+
+    async fn fetch_module(&mut self, url: &str, prefetch: &mut prefetch::Prefetch) -> Result<String, String> {
+        let response = prefetch.take(url).await?;
+        if let Some(reason) = unusable(&response, "javascript") {
+            return Err(reason);
+        }
+        if response.body.len() > MAX_EXTERNAL_SCRIPT_BYTES {
+            return Err(format!("module too large ({} bytes)", response.body.len()));
+        }
+        Ok(String::from_utf8_lossy(&response.body).into_owned())
     }
 
     async fn run_external_script(
@@ -794,6 +888,20 @@ fn percent_decode(text: &str) -> Vec<u8> {
 /// Largest external script run; bigger ones are skipped.
 const MAX_EXTERNAL_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
 
+/// Most modules one module script's graph may load.
+const MAX_MODULES: usize = 2000;
+
+/// A module specifier's URL: a full URL, or one relative to the importing
+/// module (`./`, `../`, `/`). Bare names (`"react"`) need an import map,
+/// which this does not read yet.
+fn resolve_module_specifier(specifier: &str, base: &crate::networking::Uri) -> Option<String> {
+    let relative = specifier.starts_with("./") || specifier.starts_with("../") || specifier.starts_with('/');
+    let absolute = specifier.split_once(':').is_some_and(|(scheme, _)| {
+        !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
+    if relative || absolute { base.resolve_reference(specifier).ok() } else { None }
+}
+
 /// A classic script found in the page.
 #[derive(Debug, PartialEq)]
 /// A script element to run; `node` is its element, `document.currentScript`
@@ -803,11 +911,14 @@ enum PageScript {
     Inline { source: String, node: usize, label: String },
     /// `defer` and `async` scripts run after the parser-blocking ones.
     External { src: String, deferred: bool, node: usize },
+    /// `<script type="module">`, external (`src`) or inline (`source`);
+    /// modules are deferred.
+    Module { src: Option<String>, source: Option<String>, node: usize, label: String },
 }
 
 impl PageScript {
     fn deferred(&self) -> bool {
-        matches!(self, Self::External { deferred: true, .. })
+        matches!(self, Self::External { deferred: true, .. } | Self::Module { .. })
     }
 }
 
@@ -823,10 +934,21 @@ fn collect_scripts(node: &dom::Node, out: &mut Vec<PageScript>) {
         return;
     };
     if tag_name == "script" {
-        if !is_javascript_script_tag(attributes) {
+        let has = |name: &str| attributes.iter().any(|a| a.name.eq_ignore_ascii_case(name));
+        let is_module = attributes
+            .iter()
+            .any(|a| a.name.eq_ignore_ascii_case("type") && a.value.trim().eq_ignore_ascii_case("module"));
+        if is_module {
+            let src = attributes.iter().find(|a| a.name.eq_ignore_ascii_case("src")).map(|a| a.value.clone());
+            let source = if src.is_some() { None } else { Some(script_text(node)) };
+            let position = out.iter().filter(|s| matches!(s, PageScript::Module { .. })).count() + 1;
+            out.push(PageScript::Module { src, source, node: node.id(), label: format!("module script {position}") });
             return;
         }
-        let has = |name: &str| attributes.iter().any(|a| a.name.eq_ignore_ascii_case(name));
+        // Browsers that run modules skip the fallbacks marked `nomodule`.
+        if !is_javascript_script_tag(attributes) || has("nomodule") {
+            return;
+        }
         if let Some(src) = attributes.iter().find(|a| a.name.eq_ignore_ascii_case("src")) {
             out.push(PageScript::External {
                 src: src.value.clone(),
@@ -858,6 +980,16 @@ fn collect_scripts(node: &dom::Node, out: &mut Vec<PageScript>) {
     for child in node.children() {
         collect_scripts(child, out);
     }
+}
+
+fn script_text(node: &dom::Node) -> String {
+    node.children()
+        .iter()
+        .filter_map(|child| match child.node_type() {
+            dom::NodeType::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn is_javascript_script_tag(attributes: &[dom::Attribute]) -> bool {
@@ -1258,6 +1390,7 @@ mod tests {
             .map(|script| match script {
                 PageScript::External { src, deferred, .. } => (src.clone(), *deferred),
                 PageScript::Inline { source, .. } => (format!("inline: {source}"), false),
+                PageScript::Module { src, source, .. } => (format!("module: {}", src.clone().or(source.clone()).unwrap_or_default()), true),
             })
             .collect();
         let expected = [
@@ -1271,7 +1404,7 @@ mod tests {
         let ids: std::collections::HashSet<usize> = scripts
             .iter()
             .map(|script| match script {
-                PageScript::External { node, .. } | PageScript::Inline { node, .. } => *node,
+                PageScript::External { node, .. } | PageScript::Inline { node, .. } | PageScript::Module { node, .. } => *node,
             })
             .collect();
         assert_eq!(ids.len(), scripts.len(), "each script names its own element");
