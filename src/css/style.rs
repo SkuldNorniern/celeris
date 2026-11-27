@@ -69,6 +69,19 @@ struct Candidate<'a> {
     selector: &'a Selector,
     declarations: &'a [Declaration],
     order: usize,
+    /// The cascade layer, by position in layer order; `None` is unlayered.
+    layer: Option<u32>,
+}
+
+/// Where a declaration's layer puts it in the cascade: unlayered beats every
+/// layer and later layers beat earlier ones, reversed for `!important`.
+fn layer_rank(layer: Option<u32>, important: bool) -> u32 {
+    match (layer, important) {
+        (None, false) => u32::MAX,
+        (None, true) => 0,
+        (Some(i), false) => i,
+        (Some(i), true) => u32::MAX - 1 - i,
+    }
 }
 
 /// Selectors bucketed by what their rightmost compound needs, so an
@@ -82,14 +95,14 @@ struct RuleIndex<'a> {
 }
 
 impl<'a> RuleIndex<'a> {
-    fn add(&mut self, selector: &'a Selector, declarations: &'a [Declaration], order: usize) {
+    fn add(&mut self, selector: &'a Selector, declarations: &'a [Declaration], order: usize, layer: Option<u32>) {
         let components = &selector.components;
         let start = components
             .iter()
             .rposition(|c| matches!(c, SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent))
             .map_or(0, |i| i + 1);
         let right = &components[start..];
-        let candidate = Candidate { selector, declarations, order };
+        let candidate = Candidate { selector, declarations, order, layer };
         if let Some(id) = right.iter().find_map(|c| match c { SelectorComponent::Id(id) => Some(id), _ => None }) {
             self.by_id.entry(id.clone()).or_default().push(candidate);
         } else if let Some(class) = right.iter().find_map(|c| match c { SelectorComponent::Class(c) => Some(c), _ => None }) {
@@ -183,21 +196,211 @@ fn media_feature(feature: &str, media: &Media) -> bool {
     }
 }
 
-fn walk_rules<'a>(rules: &mut dyn Iterator<Item = &'a Rule>, media: &Media, index: &mut RuleIndex<'a>, order: &mut usize) {
+/// Cascade layers in the order they were first named. Index 0 holds the
+/// initial values of registered custom properties, below every layer.
+#[derive(Default)]
+struct Layers {
+    names: Vec<String>,
+    anonymous: usize,
+}
+
+impl Layers {
+    fn position(&mut self, name: &str) -> u32 {
+        if self.names.is_empty() {
+            self.names.push(String::new());
+        }
+        match self.names.iter().position(|n| n == name) {
+            Some(i) => i as u32,
+            None => {
+                self.names.push(name.to_string());
+                (self.names.len() - 1) as u32
+            }
+        }
+    }
+
+    /// A layer named inside `parent` (`a.b`), or an anonymous one.
+    fn nested(&mut self, parent: Option<&str>, name: &str) -> String {
+        let name = if name.is_empty() {
+            self.anonymous += 1;
+            format!("\u{0}anonymous{}", self.anonymous)
+        } else {
+            name.to_string()
+        };
+        match parent {
+            Some(parent) => format!("{parent}.{name}"),
+            None => name,
+        }
+    }
+}
+
+thread_local! {
+    /// `* { --x: initial }` and `:root { --x: initial }`, the selectors that
+    /// carry registered custom properties' initial values.
+    static PROPERTY_SELECTORS: (Selector, Selector) = {
+        let sheet = super::parser::CssParser::new("* {} :root {}".to_string()).parse();
+        let mut selectors = sheet.style_rules().into_iter().filter_map(|rule| match rule {
+            Rule::StyleRule { selectors, .. } => selectors.first().cloned(),
+            _ => None,
+        });
+        (selectors.next().expect("universal selector"), selectors.next().expect("root selector"))
+    };
+}
+
+struct Walk<'a, 'm> {
+    media: &'m Media,
+    index: RuleIndex<'a>,
+    order: usize,
+    layers: Layers,
+}
+
+fn walk_rules<'a>(rules: &mut dyn Iterator<Item = &'a Rule>, walk: &mut Walk<'a, '_>, layer: Option<&str>) {
     for rule in rules {
         match rule {
             Rule::StyleRule { selectors, declarations } => {
+                let position = layer.map(|name| walk.layers.position(name));
                 for selector in selectors {
-                    index.add(selector, declarations, *order);
+                    walk.index.add(selector, declarations, walk.order, position);
                 }
-                *order += declarations.len().max(1);
+                walk.order += declarations.len().max(1);
             }
-            Rule::AtRule(super::AtRule::Media { condition, rules }) if media_matches(condition, media) => {
-                walk_rules(&mut rules.iter().map(|r| r.as_ref()), media, index, order);
+            Rule::AtRule(super::AtRule::Media { condition, rules }) if media_matches(condition, walk.media) => {
+                walk_rules(&mut rules.iter().map(|r| r.as_ref()), walk, layer);
+            }
+            Rule::AtRule(super::AtRule::Supports { condition, rules }) if supports_matches(condition) => {
+                walk_rules(&mut rules.iter().map(|r| r.as_ref()), walk, layer);
+            }
+            Rule::AtRule(super::AtRule::Layer { name, rules }) => {
+                let full = walk.layers.nested(layer, name.trim());
+                walk.layers.position(&full);
+                walk_rules(&mut rules.iter().map(|r| r.as_ref()), walk, Some(&full));
+            }
+            Rule::AtRule(super::AtRule::LayerOrder { names }) => {
+                for name in names {
+                    let full = walk.layers.nested(layer, name);
+                    walk.layers.position(&full);
+                }
             }
             _ => {}
         }
     }
+}
+
+/// Registered custom properties' initial values: (inherits, declaration).
+fn collect_properties(rules: &mut dyn Iterator<Item = &Rule>, media: &Media, out: &mut Vec<(bool, Declaration)>) {
+    for rule in rules {
+        match rule {
+            Rule::AtRule(super::AtRule::Media { condition, rules }) if media_matches(condition, media) => {
+                collect_properties(&mut rules.iter().map(|r| r.as_ref()), media, out);
+            }
+            Rule::AtRule(super::AtRule::Supports { condition, rules }) if supports_matches(condition) => {
+                collect_properties(&mut rules.iter().map(|r| r.as_ref()), media, out);
+            }
+            Rule::AtRule(super::AtRule::Layer { rules, .. }) => {
+                collect_properties(&mut rules.iter().map(|r| r.as_ref()), media, out);
+            }
+            Rule::AtRule(super::AtRule::Property { name, declarations }) => {
+                let value = |key: &str| declarations.iter().find(|d| d.property.eq_ignore_ascii_case(key)).map(|d| &d.value);
+                if let Some(initial) = value("initial-value") {
+                    let inherits = value("inherits")
+                        .is_some_and(|v| matches!(v, super::Value::Keyword(k) if k.eq_ignore_ascii_case("true")));
+                    out.push((inherits, Declaration::new(name.trim().to_string(), initial.clone())));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether an `@supports` condition holds: `not`, `and`, `or`, parenthesized
+/// declarations and `selector()`. Vendor-prefixed properties and features
+/// this engine does not render are unsupported.
+pub fn supports_matches(condition: &str) -> bool {
+    let condition = condition.trim();
+    if let Some(rest) = strip_keyword(condition, "not") {
+        return !supports_matches(rest);
+    }
+    let parts = split_top_level(condition);
+    if parts.len() > 1 {
+        let mut result = supports_term(parts[0]);
+        let mut i = 1;
+        while i + 1 < parts.len() {
+            let term = supports_term(parts[i + 1]);
+            result = if parts[i].eq_ignore_ascii_case("or") { result || term } else { result && term };
+            i += 2;
+        }
+        return result;
+    }
+    supports_term(condition)
+}
+
+fn strip_keyword<'s>(text: &'s str, keyword: &str) -> Option<&'s str> {
+    let lower = text.get(..keyword.len())?;
+    let rest = &text[keyword.len()..];
+    (lower.eq_ignore_ascii_case(keyword) && rest.starts_with(|c: char| c.is_whitespace() || c == '(')).then(|| rest.trim())
+}
+
+/// Splits `(a) and (b) or (c)` into terms and the words between them.
+fn split_top_level(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' => {
+                if depth == 0 && start < i && !text[start..i].trim().is_empty() {
+                    let word = text[start..i].trim();
+                    if !word.ends_with(|c: char| c.is_alphanumeric() || c == '-') || word.eq_ignore_ascii_case("and") || word.eq_ignore_ascii_case("or") {
+                        parts.push(word);
+                        start = i;
+                    }
+                }
+                if depth == 0 && text[start..i].trim().is_empty() {
+                    start = i;
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    parts.push(text[start..=i].trim());
+                    start = i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if start < text.len() && !text[start..].trim().is_empty() {
+        parts.push(text[start..].trim());
+    }
+    parts
+}
+
+fn supports_term(term: &str) -> bool {
+    let term = term.trim();
+    if let Some(inner) = term.strip_prefix("selector(").and_then(|t| t.strip_suffix(')')) {
+        return !inner.contains(":has(");
+    }
+    let Some(inner) = term.strip_prefix('(').and_then(|t| t.strip_suffix(')')) else {
+        return false;
+    };
+    let inner = inner.trim();
+    if inner.starts_with('(') || strip_keyword(inner, "not").is_some() {
+        return supports_matches(inner);
+    }
+    let Some((property, value)) = inner.split_once(':') else {
+        return false;
+    };
+    let property = property.trim().to_ascii_lowercase();
+    let value = value.trim().to_ascii_lowercase();
+    if property.starts_with('-') && !property.starts_with("--") {
+        return false;
+    }
+    const UNSUPPORTED: [&str; 6] = ["margin-trim", "anchor-name", "position-anchor", "field-sizing", "interpolate-size", "view-transition-name"];
+    if UNSUPPORTED.contains(&property.as_str()) {
+        return false;
+    }
+    // Relative colors and other syntax the value parser does not know.
+    !(value.contains(" from ") || value.contains("(from ") || value.contains("anchor(") || value.contains("light-dark("))
 }
 
 impl StyleEngine {
@@ -208,9 +411,17 @@ impl StyleEngine {
     /// Each element's own winning declarations (inheritance is the layout's
     /// job), with `@media` rules applied for `media`.
     pub fn cascade(&self, root: &Node, media: &Media) -> Cascade {
-        let mut index = RuleIndex::default();
-        let mut order = 0;
-        walk_rules(&mut self.stylesheet.rules().iter(), media, &mut index, &mut order);
+        let mut properties = Vec::new();
+        collect_properties(&mut self.stylesheet.rules().iter(), media, &mut properties);
+        let (universal, root_selector) = PROPERTY_SELECTORS.with(|selectors| selectors.clone());
+        let mut walk = Walk { media, index: RuleIndex::default(), order: 0, layers: Layers::default() };
+        // Registered properties' initial values sit below every layer.
+        for (inherits, declaration) in &properties {
+            let selector = if *inherits { &root_selector } else { &universal };
+            walk.index.add(selector, std::slice::from_ref(declaration), 0, Some(0));
+        }
+        walk_rules(&mut self.stylesheet.rules().iter(), &mut walk, None);
+        let index = walk.index;
         let mut out = HashMap::new();
         let mut ancestors = Vec::new();
         cascade_node(root, &mut ancestors, &index, &mut out);
@@ -321,7 +532,7 @@ impl StyleEngine {
     }
 }
 
-type Rank = (bool, (u32, u32, u32), usize);
+type Rank = (bool, u32, (u32, u32, u32), usize);
 
 fn keep(declaration: &Declaration, rank: Rank, winners: &mut HashMap<String, (Rank, Declaration)>) {
     let property = declaration.property.to_ascii_lowercase();
@@ -354,7 +565,8 @@ fn cascade_node<'a>(node: &'a Node, ancestors: &mut Vec<&'a Node>, index: &RuleI
             }
         };
         for (offset, declaration) in candidate.declarations.iter().enumerate() {
-            keep(declaration, (declaration.important, (s.0, s.1, s.2), candidate.order + offset), target);
+            let layer = layer_rank(candidate.layer, declaration.important);
+            keep(declaration, (declaration.important, layer, (s.0, s.1, s.2), candidate.order + offset), target);
         }
     }
     for (pseudo, found) in [(Pseudo::Before, before), (Pseudo::After, after)] {
@@ -371,7 +583,7 @@ fn cascade_node<'a>(node: &'a Node, ancestors: &mut Vec<&'a Node>, index: &RuleI
             if let Rule::StyleRule { declarations, .. } = rule {
                 for declaration in declarations {
                     order += 1;
-                    keep(declaration, (declaration.important, (u32::MAX, 0, 0), order), &mut winners);
+                    keep(declaration, (declaration.important, layer_rank(None, declaration.important), (u32::MAX, 0, 0), order), &mut winners);
                 }
             }
         }

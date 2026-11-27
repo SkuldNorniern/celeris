@@ -198,12 +198,123 @@ impl CssParser {
             "keyframes" => self.parse_keyframes_rule(),
             "font-face" => self.parse_font_face_rule(),
             "import" => self.parse_import_rule(),
+            "layer" => self.parse_layer_rule(),
+            "supports" => self.parse_conditional_group(|condition, rules| super::AtRule::Supports { condition, rules }),
+            "property" => self.parse_property_rule(),
             _ => {
-                // Skip unknown at-rules
-                self.skip_to_closing_brace();
+                self.skip_at_rule();
                 None
             }
         }
+    }
+
+    /// Skips an at-rule this parser does not model: a statement up to its
+    /// `;`, or a block with its braces.
+    fn skip_at_rule(&mut self) {
+        while !self.eof() {
+            match self.peek_char() {
+                ';' => {
+                    self.next_char();
+                    return;
+                }
+                '{' => {
+                    self.skip_to_closing_brace();
+                    return;
+                }
+                '}' => return,
+                _ => {
+                    self.next_char();
+                }
+            }
+        }
+    }
+
+    /// The prelude of an at-rule, up to (not including) its `{` or `;`.
+    fn parse_prelude(&mut self) -> String {
+        let mut prelude = String::new();
+        let mut depth = 0usize;
+        while !self.eof() {
+            let c = self.peek_char();
+            if depth == 0 && (c == '{' || c == ';' || c == '}') {
+                break;
+            }
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            prelude.push(self.next_char());
+        }
+        prelude.trim().to_string()
+    }
+
+    /// `@layer name { rules }` or the ordering statement `@layer a, b;`.
+    fn parse_layer_rule(&mut self) -> Option<Rule> {
+        self.consume_whitespace();
+        let prelude = self.parse_prelude();
+        if self.peek_char() == ';' {
+            self.next_char();
+            let names = prelude.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
+            return Some(Rule::AtRule(super::AtRule::LayerOrder { names }));
+        }
+        let rules = self.parse_block_rules()?;
+        Some(Rule::AtRule(super::AtRule::Layer { name: prelude, rules }))
+    }
+
+    /// An at-rule whose prelude is a condition over a block of rules.
+    fn parse_conditional_group(&mut self, make: fn(String, Vec<Box<Rule>>) -> super::AtRule) -> Option<Rule> {
+        self.consume_whitespace();
+        let condition = self.parse_prelude();
+        let rules = self.parse_block_rules()?;
+        Some(Rule::AtRule(make(condition, rules)))
+    }
+
+    /// `@property --name { syntax; inherits; initial-value }`.
+    fn parse_property_rule(&mut self) -> Option<Rule> {
+        self.consume_whitespace();
+        let name = self.parse_prelude();
+        if !self.expect_char('{') {
+            self.skip_at_rule();
+            return None;
+        }
+        let declarations = self.parse_declarations();
+        if !self.expect_char('}') {
+            return None;
+        }
+        Some(Rule::AtRule(super::AtRule::Property { name, declarations }))
+    }
+
+    /// `{ rules }` of a grouping at-rule, nested at most 64 deep.
+    fn parse_block_rules(&mut self) -> Option<Vec<Box<Rule>>> {
+        if self.media_depth >= 64 || !self.expect_char('{') {
+            self.skip_at_rule();
+            return None;
+        }
+        self.media_depth += 1;
+        let mut rules = Vec::new();
+        let mut iterations = 0;
+        while self.peek_char() != '}' && !self.eof() && iterations < 100_000 {
+            self.consume_whitespace();
+            if self.peek_char() == '}' || self.eof() {
+                break;
+            }
+            let start = self.position;
+            if let Some(rule) = self.parse_rule() {
+                rules.push(Box::new(rule));
+            } else if self.position == start || self.peek_char() != '}' {
+                self.position = start;
+                self.skip_rule();
+            }
+            iterations += 1;
+            if self.position == start && self.peek_char() != '}' {
+                self.next_char();
+            }
+        }
+        self.media_depth -= 1;
+        if !self.expect_char('}') {
+            return None;
+        }
+        Some(rules)
     }
 
     fn parse_media_rule(&mut self) -> Option<Rule> {

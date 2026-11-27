@@ -34,6 +34,21 @@ pub enum AtRule {
         condition: String,
         rules: Vec<Box<Rule>>,
     },
+    /// A cascade layer block; an empty name is an anonymous layer.
+    Layer {
+        name: String,
+        rules: Vec<Box<Rule>>,
+    },
+    /// `@layer a, b;`, fixing the layers' order before their rules appear.
+    LayerOrder {
+        names: Vec<String>,
+    },
+    /// A registered custom property; its `initial-value` applies where the
+    /// property is not set.
+    Property {
+        name: String,
+        declarations: Vec<Declaration>,
+    },
 }
 
 /// CSS declaration (property-value pair)
