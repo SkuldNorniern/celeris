@@ -4,6 +4,7 @@ mod html;
 pub mod image;
 pub mod logger;
 mod networking;
+pub mod parallel;
 mod prefetch;
 pub mod rendering;
 pub mod storage;

@@ -450,6 +450,12 @@ impl StyleEngine {
     /// Each element's own winning declarations (inheritance is the layout's
     /// job), with `@media` rules applied for `media`.
     pub fn cascade(&self, root: &Node, media: &Media) -> Cascade {
+        let parallel = crate::parallel::threads() > 1
+            && element_count(root, PARALLEL_MIN_ELEMENTS) >= PARALLEL_MIN_ELEMENTS;
+        self.cascade_with(root, media, parallel)
+    }
+
+    fn cascade_with(&self, root: &Node, media: &Media, parallel: bool) -> Cascade {
         let mut properties = Vec::new();
         collect_properties(&mut self.stylesheet.rules().iter(), media, &mut properties);
         let (universal, root_selector) = PROPERTY_SELECTORS.with(|selectors| selectors.clone());
@@ -462,8 +468,11 @@ impl StyleEngine {
         walk_rules(&mut self.stylesheet.rules().iter(), &mut walk, None);
         let index = walk.index;
         let mut out = HashMap::new();
-        let mut ancestors = Vec::new();
-        cascade_node(root, &mut ancestors, &index, &mut out);
+        if parallel {
+            cascade_parallel(root, &index, &mut out);
+        } else {
+            cascade_node(root, &mut Vec::new(), &index, &mut out);
+        }
         out
     }
 
@@ -580,7 +589,86 @@ fn keep(declaration: &Declaration, rank: Rank, winners: &mut HashMap<String, (Ra
     }
 }
 
+/// Documents smaller than this are styled on the calling thread; spawning
+/// workers costs more than it saves.
+const PARALLEL_MIN_ELEMENTS: usize = 2000;
+
+/// Elements under `node`, counting no further than `limit`.
+fn element_count(node: &Node, limit: usize) -> usize {
+    let mut count = 0;
+    let mut stack = vec![node];
+    while let Some(next) = stack.pop() {
+        if matches!(next.node_type(), NodeType::Element { .. }) {
+            count += 1;
+            if count >= limit {
+                break;
+            }
+            stack.extend(next.children());
+        }
+    }
+    count
+}
+
+/// Each element's style depends only on the element, its ancestors and its
+/// siblings, never on another element's result, so subtrees are styled in
+/// parallel. The largest subtree is split (its root styled here, its children
+/// queued) until every unit is a small share of the document; workers then
+/// take whole units.
+fn cascade_parallel(root: &Node, index: &RuleIndex<'_>, out: &mut Cascade) {
+    let mut sizes = HashMap::new();
+    let total = subtree_sizes(root, &mut sizes);
+    let target = (total / (crate::parallel::threads() * 8)).max(64);
+    let size = |node: &Node| sizes.get(&node.id()).copied().unwrap_or(0);
+    let mut units: Vec<(&Node, Vec<&Node>)> = vec![(root, Vec::new())];
+    while let Some(largest) = (0..units.len()).max_by_key(|&i| size(units[i].0)) {
+        if size(units[largest].0) <= target {
+            break;
+        }
+        let (node, ancestors) = units.swap_remove(largest);
+        cascade_element(node, &ancestors, index, out);
+        let mut path = ancestors;
+        path.push(node);
+        units.extend(
+            node.children()
+                .iter()
+                .filter(|child| matches!(child.node_type(), NodeType::Element { .. }))
+                .map(|child| (child, path.clone())),
+        );
+    }
+    let styled = crate::parallel::map(&units, |(node, ancestors)| {
+        let mut part = HashMap::new();
+        cascade_node(node, &mut ancestors.clone(), index, &mut part);
+        part
+    });
+    for part in styled {
+        out.extend(part);
+    }
+}
+
+/// Elements in each element's subtree, itself included, keyed by node id.
+fn subtree_sizes(node: &Node, sizes: &mut HashMap<usize, usize>) -> usize {
+    if !matches!(node.node_type(), NodeType::Element { .. }) {
+        return 0;
+    }
+    let size = 1 + node.children().iter().map(|child| subtree_sizes(child, sizes)).sum::<usize>();
+    sizes.insert(node.id(), size);
+    size
+}
+
 fn cascade_node<'a>(node: &'a Node, ancestors: &mut Vec<&'a Node>, index: &RuleIndex<'_>, out: &mut Cascade) {
+    if !matches!(node.node_type(), NodeType::Element { .. }) {
+        return;
+    }
+    cascade_element(node, ancestors, index, out);
+    ancestors.push(node);
+    for child in node.children() {
+        cascade_node(child, ancestors, index, out);
+    }
+    ancestors.pop();
+}
+
+/// One element's winning declarations, and its `::before`/`::after` ones.
+fn cascade_element(node: &Node, ancestors: &[&Node], index: &RuleIndex<'_>, out: &mut Cascade) {
     let NodeType::Element { tag_name, .. } = node.node_type() else {
         return;
     };
@@ -630,11 +718,6 @@ fn cascade_node<'a>(node: &'a Node, ancestors: &mut Vec<&'a Node>, index: &RuleI
     let mut own: Vec<(Rank, Declaration)> = winners.into_values().collect();
     own.sort_by_key(|(rank, _)| *rank);
     out.insert(node.id(), own.into_iter().map(|(_, d)| d).collect());
-    ancestors.push(node);
-    for child in node.children() {
-        cascade_node(child, ancestors, index, out);
-    }
-    ancestors.pop();
 }
 
 thread_local! {
@@ -926,6 +1009,31 @@ mod pseudo_tests {
         }
         walk(&root, &cascade, &mut out);
         out
+    }
+
+    #[test]
+    fn parallel_cascade_matches_the_serial_one() {
+        let mut html = String::from("<html><body>");
+        for i in 0..400 {
+            html.push_str(&format!(
+                "<div class='card c{m}' id='d{i}'><p>t</p><span class='x'>a</span><ul><li>1</li><li>2</li></ul></div>",
+                m = i % 7
+            ));
+        }
+        html.push_str("</body></html>");
+        let dom = crate::html::parser::Parser::new(html).parse();
+        let root = dom.root().expect("root").clone();
+        let sheet = crate::css::parser::CssParser::new(
+            ".card p { color: red } .c3 > span { margin: 1px } li:nth-child(2) { padding: 2px }              span + ul { border: 1px solid } #d7 li::before { content: 'x' } div:not(.c1) li { color: blue }"
+                .to_string(),
+        )
+        .parse();
+        let engine = StyleEngine::new(sheet);
+        let media = Media { width: 800.0, height: 600.0 };
+        let serial = engine.cascade_with(&root, &media, false);
+        let parallel = engine.cascade_with(&root, &media, true);
+        assert!(serial.len() > 2000);
+        assert_eq!(serial, parallel);
     }
 
     #[test]
