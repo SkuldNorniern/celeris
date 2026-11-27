@@ -13,7 +13,7 @@ webpki-roots = "0.26.7"
 flate2 = "1.0"
 # OS randomness for crypto.getRandomValues (already built for rustls).
 ring = "0.17"
-liora = { git = "https://github.com/SkuldNorniern/liora", rev = "f792de80cbfdcf8656d6ab315402e204d6ec9c8e", optional = true }
+liora = { git = "https://github.com/SkuldNorniern/liora", rev = "e441bae0b1791c3f2024a791cc54b796597d1f87", optional = true }
 
 [features]
 default = ["liora"]
@@ -35,6 +35,7 @@ members = ["shell"]
 
 # Liora depends on Lamina, whose own crates.io patch is ignored for dependents.
 [patch.crates-io]
-lamina-platform = { git = "https://github.com/SkuldNorniern/lamina", rev = "85eeb63308efa1ff40b505c69d09a1a50a44253c" }
-lamina-mir = { git = "https://github.com/SkuldNorniern/lamina", rev = "85eeb63308efa1ff40b505c69d09a1a50a44253c" }
-lamina-codegen = { git = "https://github.com/SkuldNorniern/lamina", rev = "85eeb63308efa1ff40b505c69d09a1a50a44253c" }
+lamina-platform = { git = "https://github.com/SkuldNorniern/lamina", rev = "b354778f8257e60b315fd2df265754aebff28395" }
+lamina-mir = { git = "https://github.com/SkuldNorniern/lamina", rev = "b354778f8257e60b315fd2df265754aebff28395" }
+lamina-codegen = { git = "https://github.com/SkuldNorniern/lamina", rev = "b354778f8257e60b315fd2df265754aebff28395" }
+lamina-ras = { git = "https://github.com/Project-Lamina/ras", rev = "c403d903c076b0a2996f9a123a1a8c2514f9b638" }
