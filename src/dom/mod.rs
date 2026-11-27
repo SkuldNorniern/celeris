@@ -96,6 +96,11 @@ impl Node {
         self.id
     }
     
+    /// This node, same id, without its children.
+    pub fn without_children(&self) -> Self {
+        Self { node_type: self.node_type.clone(), children: Vec::new(), id: self.id }
+    }
+
     pub fn children_mut(&mut self) -> &mut Vec<Node> {
         &mut self.children
     }

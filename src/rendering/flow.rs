@@ -66,12 +66,11 @@ pub const GENERATED_TAG: &str = "::pseudo";
 
 /// A copy of `node` with the boxes its `content` declarations generate.
 fn with_generated_content(node: &Node, cascade: &Cascade, out: &mut Cascade) -> Node {
-    let mut copy = node.clone();
     if !matches!(node.node_type(), NodeType::Element { .. }) {
-        return copy;
+        return node.clone();
     }
-    let children: Vec<Node> = node.children().iter().map(|child| with_generated_content(child, cascade, out)).collect();
-    *copy.children_mut() = children;
+    let mut copy = node.without_children();
+    *copy.children_mut() = node.children().iter().map(|child| with_generated_content(child, cascade, out)).collect();
     for pseudo in [Pseudo::Before, Pseudo::After] {
         let Some(declarations) = cascade.get(&pseudo_key(node.id(), pseudo)) else { continue };
         let Some(text) = generated_text(node, declarations) else { continue };
