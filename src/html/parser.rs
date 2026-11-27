@@ -65,6 +65,12 @@ impl Parser {
                     if is_void_element(&name) {
                         continue;
                     }
+                    // `</body>` and `</html>` only end the document's
+                    // content model: anything after them (often scripts)
+                    // still goes into the body, which closes at the end.
+                    if name.eq_ignore_ascii_case("body") || name.eq_ignore_ascii_case("html") {
+                        continue;
+                    }
 
                     // Pop and attach nodes until we close a matching start tag, or we hit the
                     // document root (basic error recovery for mismatched tags).
@@ -184,5 +190,30 @@ fn node_is_element_named(node: &Node, expected: &str) -> bool {
     match node.node_type() {
         NodeType::Element { tag_name, .. } => tag_name.eq_ignore_ascii_case(expected),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tags(node: &Node, out: &mut Vec<String>) {
+        if let NodeType::Element { tag_name, .. } = node.node_type() {
+            out.push(tag_name.clone());
+        }
+        for child in node.children() {
+            tags(child, out);
+        }
+    }
+
+    #[test]
+    fn content_after_body_and_html_goes_into_the_body() {
+        let dom = Parser::new("<html><head></head><body><p>a</p></body></html> <script>x()</script><div>late</div>".into()).parse();
+        let root = dom.root().expect("root");
+        let html = root.children().iter().find(|c| node_is_element_named(c, "html")).expect("html");
+        let body = html.children().iter().find(|c| node_is_element_named(c, "body")).expect("body");
+        let mut found = Vec::new();
+        tags(body, &mut found);
+        assert_eq!(found, ["body", "p", "script", "div"]);
     }
 }
