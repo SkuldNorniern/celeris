@@ -1293,7 +1293,13 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
     let font = style.font_size;
     let len = |v: &Value| length(v, font, viewport);
     let k = keyword(value);
-    if k.as_deref() == Some("inherit") {
+    // `unset` inherits the properties that inherit anyway.
+    let inherited = matches!(
+        property,
+        "color" | "font" | "font-size" | "font-family" | "font-weight" | "font-style" | "line-height" | "text-align"
+            | "white-space" | "text-transform" | "visibility" | "list-style" | "list-style-type"
+    );
+    if k.as_deref() == Some("inherit") || (k.as_deref() == Some("unset") && inherited) {
         inherit_one(property, style, parent);
         return;
     }
@@ -1803,6 +1809,29 @@ fn inherit_one(property: &str, style: &mut Style, parent: &Style) {
         "background" | "background-color" => style.background = parent.background,
         "width" => style.width = parent.width,
         "height" => style.height = parent.height,
+        "text-decoration" | "text-decoration-line" => {
+            style.underline = parent.underline;
+            style.strike = parent.strike;
+        }
+        "font-style" => style.italic = parent.italic,
+        "font" => {
+            style.italic = parent.italic;
+            style.weight = parent.weight;
+            style.font_size = parent.font_size;
+            style.line_height = parent.line_height;
+            style.families = parent.families.clone();
+        }
+        "text-align" => {
+            style.align = parent.align;
+            style.center_blocks = parent.center_blocks;
+        }
+        "white-space" | "white-space-collapse" | "text-wrap" | "text-wrap-mode" => {
+            style.pre = parent.pre;
+            style.nowrap = parent.nowrap;
+        }
+        "text-transform" => style.uppercase = parent.uppercase,
+        "visibility" => style.visible = parent.visible,
+        "list-style" | "list-style-type" => style.list_style = parent.list_style,
         _ => {}
     }
 }
