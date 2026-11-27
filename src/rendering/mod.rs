@@ -237,8 +237,18 @@ impl Renderer {
             height: self.layout_engine.viewport_height() as f32,
         };
         let media = crate::css::style::Media { width: viewport.width, height: viewport.height };
+        let started = std::time::Instant::now();
         let cascade = styles.cascade(root, &media);
-        flow::layout(root, &cascade, self.layout_engine.measure(), viewport, images)
+        let styled = started.elapsed();
+        let list = flow::layout(root, &cascade, self.layout_engine.measure(), viewport, images);
+        log::debug!(
+            "style {:.1} ms ({} styles, {} threads), layout {:.1} ms",
+            styled.as_secs_f64() * 1000.0,
+            cascade.len(),
+            crate::parallel::threads(),
+            (started.elapsed() - styled).as_secs_f64() * 1000.0
+        );
+        list
     }
 }
 
