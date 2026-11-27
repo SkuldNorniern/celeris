@@ -55,6 +55,8 @@ pub enum Display {
     InlineBlock,
     Flex,
     InlineFlex,
+    Grid,
+    InlineGrid,
     ListItem,
     Table,
     TableRow,
@@ -67,12 +69,44 @@ pub enum Display {
 
 impl Display {
     pub fn is_inline_level(self) -> bool {
-        matches!(self, Display::Inline | Display::InlineBlock | Display::InlineFlex)
+        matches!(self, Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid)
     }
 
     pub fn is_flex(self) -> bool {
         matches!(self, Display::Flex | Display::InlineFlex)
     }
+
+    pub fn is_grid(self) -> bool {
+        matches!(self, Display::Grid | Display::InlineGrid)
+    }
+}
+
+/// One grid track's sizing function.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Track {
+    Fixed(Len),
+    Fr(f32),
+    Auto,
+    MinContent,
+    MaxContent,
+    MinMax(Box<Track>, Box<Track>),
+}
+
+/// A track list: fixed tracks, with an optional `repeat(auto-fill | auto-fit,
+/// ...)` inserted at `at`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tracks {
+    pub list: Vec<Track>,
+    pub auto_repeat: Option<(usize, Vec<Track>)>,
+}
+
+/// Where an item sits on one grid axis: 1-based lines (negative from the
+/// end) and a span.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GridPlacement {
+    pub start: Option<i32>,
+    pub end: Option<i32>,
+    pub span: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +216,11 @@ pub struct Style {
     pub shrink: f32,
     pub basis: Len,
     pub order: i32,
+    // Grid.
+    pub grid_columns: Rc<Tracks>,
+    pub grid_rows: Rc<Tracks>,
+    pub grid_column: GridPlacement,
+    pub grid_row: GridPlacement,
     pub vertical_middle: bool,
     /// `<center>` and `align="center"`: block children are centred too.
     pub center_blocks: bool,
@@ -252,6 +291,10 @@ impl Style {
             shrink: 1.0,
             basis: Len::Auto,
             order: 0,
+            grid_columns: Rc::new(Tracks::default()),
+            grid_rows: Rc::new(Tracks::default()),
+            grid_column: GridPlacement::default(),
+            grid_row: GridPlacement::default(),
             vertical_middle: false,
             center_blocks: false,
             cell_spacing: None,
@@ -346,6 +389,88 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
         style.display = Display::None;
     }
     style
+}
+
+/// A `grid-template-*` track list: lengths, `fr`, `auto`, `min-content`,
+/// `max-content`, `minmax()`, `fit-content()` and `repeat()`.
+fn track_list(value: &Value, len: &dyn Fn(&Value) -> Option<Len>) -> Tracks {
+    fn one(value: &Value, len: &dyn Fn(&Value) -> Option<Len>) -> Option<Track> {
+        match value {
+            Value::Keyword(k) => {
+                let k = k.to_ascii_lowercase();
+                if let Some(fr) = k.strip_suffix("fr") {
+                    return fr.parse().ok().map(Track::Fr);
+                }
+                match k.as_str() {
+                    "auto" => Some(Track::Auto),
+                    "min-content" => Some(Track::MinContent),
+                    "max-content" => Some(Track::MaxContent),
+                    _ => len(value).map(Track::Fixed),
+                }
+            }
+            Value::Function(name, args) if name.eq_ignore_ascii_case("minmax") && args.len() >= 2 => {
+                Some(Track::MinMax(Box::new(one(&args[0], len)?), Box::new(one(&args[args.len() - 1], len)?)))
+            }
+            Value::Function(name, args) if name.eq_ignore_ascii_case("fit-content") => {
+                Some(Track::MinMax(Box::new(Track::Auto), Box::new(Track::Fixed(len(args.first()?)?))))
+            }
+            other => len(other).map(Track::Fixed),
+        }
+    }
+    let mut tracks = Tracks::default();
+    for part in parts(value) {
+        match part {
+            Value::Keyword(k) if k.starts_with('[') || k.ends_with(']') || k.eq_ignore_ascii_case("none") => {}
+            Value::Function(name, args) if name.eq_ignore_ascii_case("repeat") && !args.is_empty() => {
+                let inner: Vec<Track> = args[1..]
+                    .iter()
+                    .flat_map(|a| match a {
+                        Value::Multiple(values) => values.iter().collect::<Vec<_>>(),
+                        other => vec![other],
+                    })
+                    .filter_map(|a| one(a, len))
+                    .collect();
+                match &args[0] {
+                    Value::Keyword(k) if k.eq_ignore_ascii_case("auto-fill") || k.eq_ignore_ascii_case("auto-fit") => {
+                        tracks.auto_repeat = Some((tracks.list.len(), inner));
+                    }
+                    count => {
+                        let n = number(count).unwrap_or(1.0).clamp(1.0, 1000.0) as usize;
+                        for _ in 0..n {
+                            tracks.list.extend(inner.iter().cloned());
+                        }
+                    }
+                }
+            }
+            other => {
+                if let Some(track) = one(other, len) {
+                    tracks.list.push(track);
+                }
+            }
+        }
+    }
+    tracks
+}
+
+/// The keyword tokens on each side of a `/`.
+fn split_slash(value: &Value) -> (Vec<String>, Vec<String>) {
+    let tokens: Vec<String> = parts(value).iter().filter_map(|v| keyword(v)).collect();
+    match tokens.iter().position(|t| t == "/") {
+        Some(i) => (tokens[..i].to_vec(), tokens[i + 1..].to_vec()),
+        None => (tokens, Vec::new()),
+    }
+}
+
+/// Applies one side of a grid placement (`3`, `-1`, `span 2`, `auto`).
+fn placement_side(tokens: &[String], mut placement: GridPlacement, start: bool) -> GridPlacement {
+    let span = tokens.iter().any(|t| t.eq_ignore_ascii_case("span"));
+    let number = tokens.iter().find_map(|t| t.parse::<i32>().ok());
+    if span {
+        placement.span = Some(number.unwrap_or(1).max(1) as u32);
+    } else if let Some(line) = number.filter(|n| *n != 0) {
+        if start { placement.start = Some(line) } else { placement.end = Some(line) }
+    }
+    placement
 }
 
 /// Replaces `var(--x)` references, depth-limited against cycles.
@@ -1185,8 +1310,10 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
             } else if has("inline-flex") || has("-webkit-inline-flex") || has("-webkit-inline-box") {
                 Display::InlineFlex
             } else if has("grid") {
-                if has("inline") { Display::InlineBlock } else { Display::Block }
-            } else if has("inline-grid") || has("inline-block") || has("inline-table") || (has("inline") && has("flow-root")) {
+                if has("inline") { Display::InlineGrid } else { Display::Grid }
+            } else if has("inline-grid") {
+                Display::InlineGrid
+            } else if has("inline-block") || has("inline-table") || (has("inline") && has("flow-root")) {
                 Display::InlineBlock
             } else if has("list-item") {
                 Display::ListItem
@@ -1614,6 +1741,46 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                 style.basis = l;
             } else if k.as_deref() == Some("content") {
                 style.basis = Len::Auto;
+            }
+        }
+        "grid-template-columns" | "grid-template-rows" => {
+            let tracks = Rc::new(track_list(value, &len));
+            if property == "grid-template-columns" {
+                style.grid_columns = tracks;
+            } else {
+                style.grid_rows = tracks;
+            }
+        }
+        "grid-column" | "grid-row" => {
+            let (start, end) = split_slash(value);
+            let mut placement = placement_side(&start, GridPlacement::default(), true);
+            placement = if end.is_empty() {
+                // `grid-column: 2` ends one track later; a span stays a span.
+                placement
+            } else {
+                placement_side(&end, placement, false)
+            };
+            if property == "grid-column" { style.grid_column = placement } else { style.grid_row = placement }
+        }
+        "grid-column-start" | "grid-column-end" | "grid-row-start" | "grid-row-end" => {
+            let tokens: Vec<String> = parts(value).iter().filter_map(|v| keyword(v)).collect();
+            let target = if property.starts_with("grid-column") { &mut style.grid_column } else { &mut style.grid_row };
+            *target = placement_side(&tokens, *target, property.ends_with("-start"));
+        }
+        "grid-area" => {
+            let tokens: Vec<String> = parts(value).iter().filter_map(|v| keyword(v)).collect();
+            let sides: Vec<Vec<String>> = tokens.split(|t| t == "/").map(|s| s.to_vec()).collect();
+            if let Some(row_start) = sides.first() {
+                style.grid_row = placement_side(row_start, GridPlacement::default(), true);
+            }
+            if let Some(column_start) = sides.get(1) {
+                style.grid_column = placement_side(column_start, GridPlacement::default(), true);
+            }
+            if let Some(row_end) = sides.get(2) {
+                style.grid_row = placement_side(row_end, style.grid_row, false);
+            }
+            if let Some(column_end) = sides.get(3) {
+                style.grid_column = placement_side(column_end, style.grid_column, false);
             }
         }
         "order" => {

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::computed::{self, Align, Display, Items, Justify, Len, ListStyle, Position, Style, Viewport};
+use super::computed::{self, Align, Display, GridPlacement, Items, Justify, Len, ListStyle, Position, Style, Track, Viewport};
 use super::{Color, ControlKind, DisplayItem, DisplayList, TextMeasure, TextStyle};
 use crate::css::style::{Cascade, Pseudo, is_pseudo_key, pseudo_key};
 use crate::dom::{Node, NodeType};
@@ -422,7 +422,7 @@ impl<'a> Context<'a> {
         let mut width = sizing.width.or_else(|| definite(style.width, cb).map(to_border_box));
         let min_w = definite(style.min_width, cb).map(to_border_box).unwrap_or(0.0);
         let max_w = definite(style.max_width, cb).map(to_border_box);
-        let shrink = sizing.measure || in_line || style.float || matches!(style.display, Display::InlineBlock | Display::InlineFlex | Display::TableCell) || style.is_out_of_flow();
+        let shrink = sizing.measure || in_line || style.float || matches!(style.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::TableCell) || style.is_out_of_flow();
 
         // Replaced elements have their own content size.
         if let Some((rw, rh, mut paint)) = self.replaced(node, &tag, style, cb, width.map(|w| w - frame_w)) {
@@ -493,6 +493,7 @@ impl<'a> Context<'a> {
         });
         let (content_h, extent, baseline) = match style.display {
             d if d.is_flex() => self.layout_flex(node, style, content_w, explicit_h, sizing.measure, &mut frag, content_x, content_y),
+            d if d.is_grid() => self.layout_grid(node, style, content_w, explicit_h, sizing.measure, &mut frag, content_x, content_y),
             Display::Table => self.layout_table(node, style, content_w, sizing.measure, &mut frag, content_x, content_y),
             Display::TableRow => self.layout_row(node, style, content_w, sizing.measure, &mut frag, content_x, content_y),
             _ => self.layout_flow(node, style, content_w, sizing.measure, &mut frag, content_x, content_y),
@@ -1363,6 +1364,306 @@ impl<'a> Context<'a> {
         result
     }
 
+    /// Grid container children: tracks sized from the template and the
+    /// items, items auto-placed row by row. Returns content height, extent,
+    /// baseline.
+    #[allow(clippy::too_many_arguments)]
+    fn layout_grid(&self, node: &Node, style: &Style, width: f32, height: Option<f32>, measure: bool, frag: &mut Frag, x: f32, y: f32) -> (f32, f32, Option<f32>) {
+        let mut items: Vec<(&Node, Rc<Style>)> = Vec::new();
+        let mut absolutes = Vec::new();
+        for child in node.children() {
+            match child.node_type() {
+                NodeType::Text(t) if !t.trim().is_empty() => items.push((child, Rc::new(style_for_text(style)))),
+                NodeType::Element { .. } => {
+                    let s = self.style(child, style);
+                    if s.display == Display::None {
+                        continue;
+                    }
+                    if s.is_out_of_flow() {
+                        if !escapes(&s) {
+                            absolutes.push((child, s));
+                        }
+                        continue;
+                    }
+                    items.push((child, s));
+                }
+                _ => {}
+            }
+        }
+        items.sort_by_key(|(_, s)| s.order);
+        let (col_gap, row_gap) = (style.column_gap, style.row_gap);
+        let finite = !measure && width < INFINITE;
+
+        // Explicit columns, with auto-repeat filled to the container.
+        let mut columns: Vec<Track> = style.grid_columns.list.clone();
+        if let Some((at, repeated)) = &style.grid_columns.auto_repeat {
+            let size_of = |t: &Track| match t {
+                Track::Fixed(l) => definite(*l, width),
+                Track::MinMax(min, max) => match (min.as_ref(), max.as_ref()) {
+                    (Track::Fixed(l), _) => definite(*l, width),
+                    (_, Track::Fixed(l)) => definite(*l, width),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let fixed: f32 = columns.iter().filter_map(size_of).sum::<f32>() + col_gap * columns.len() as f32;
+            let unit: f32 = repeated.iter().map(|t| size_of(t).unwrap_or(0.0)).sum::<f32>() + col_gap * repeated.len() as f32;
+            let count = if finite && unit > 0.0 { (((width - fixed + col_gap) / unit).floor() as usize).max(1) } else { 1 };
+            let at = (*at).min(columns.len());
+            for _ in 0..count.min(1000) {
+                for (k, t) in repeated.iter().enumerate() {
+                    columns.insert(at + k, t.clone());
+                }
+            }
+        }
+        if columns.is_empty() {
+            columns.push(Track::Fr(1.0));
+        }
+
+        // Placement: explicit positions first, then the rest row by row.
+        let column_count = columns.len();
+        let resolve_line = |line: i32, count: usize| -> usize {
+            if line > 0 { (line - 1) as usize } else { (count as i32 + 1 + line).max(0) as usize }
+        };
+        let column_range = |p: &GridPlacement| -> (Option<usize>, usize) {
+            let start = p.start.map(|l| resolve_line(l, column_count));
+            let end = p.end.map(|l| resolve_line(l, column_count));
+            let span = match (start, end, p.span) {
+                (Some(s), Some(e), _) if e > s => e - s,
+                (None, Some(e), Some(n)) => {
+                    return (Some(e.saturating_sub(n as usize)), n as usize);
+                }
+                (_, _, Some(n)) => n as usize,
+                _ => 1,
+            };
+            (start, span.clamp(1, column_count))
+        };
+        let mut occupied: Vec<Vec<bool>> = Vec::new();
+        let mut placed: Vec<(usize, usize, usize, usize)> = Vec::new(); // row, col, row span, col span
+        let fits = |occupied: &Vec<Vec<bool>>, row: usize, col: usize, rows: usize, cols: usize| {
+            (row..row + rows).all(|r| (col..col + cols).all(|c| occupied.get(r).is_none_or(|line| !line.get(c).copied().unwrap_or(false))))
+        };
+        let mark = |occupied: &mut Vec<Vec<bool>>, row: usize, col: usize, rows: usize, cols: usize| {
+            for r in row..row + rows {
+                while occupied.len() <= r {
+                    occupied.push(vec![false; column_count]);
+                }
+                for c in col..(col + cols).min(column_count) {
+                    occupied[r][c] = true;
+                }
+            }
+        };
+        let (mut cursor_row, mut cursor_col) = (0usize, 0usize);
+        for (_, s) in &items {
+            let (col_start, col_span) = column_range(&s.grid_column);
+            let row_start = s.grid_row.start.filter(|l| *l > 0).map(|l| (l - 1) as usize);
+            let row_span = match (s.grid_row.start, s.grid_row.end, s.grid_row.span) {
+                (Some(a), Some(b), _) if b > a => (b - a) as usize,
+                (_, _, Some(n)) => n as usize,
+                _ => 1,
+            }
+            .max(1);
+            let (row, col) = match (row_start, col_start) {
+                (Some(r), Some(c)) => (r, c.min(column_count - col_span)),
+                (None, Some(c)) => {
+                    let c = c.min(column_count - col_span);
+                    let mut r = 0;
+                    while !fits(&occupied, r, c, row_span, col_span) {
+                        r += 1;
+                    }
+                    (r, c)
+                }
+                (Some(r), None) => {
+                    let mut c = 0;
+                    while c + col_span <= column_count && !fits(&occupied, r, c, row_span, col_span) {
+                        c += 1;
+                    }
+                    (r, c.min(column_count - col_span))
+                }
+                (None, None) => {
+                    loop {
+                        if cursor_col + col_span > column_count {
+                            cursor_row += 1;
+                            cursor_col = 0;
+                        }
+                        if fits(&occupied, cursor_row, cursor_col, row_span, col_span) {
+                            break;
+                        }
+                        cursor_col += 1;
+                    }
+                    let spot = (cursor_row, cursor_col);
+                    cursor_col += col_span;
+                    spot
+                }
+            };
+            mark(&mut occupied, row, col, row_span, col_span);
+            placed.push((row, col, row_span, col_span));
+        }
+        let row_count = occupied.len().max(style.grid_rows.list.len());
+
+        // Column sizes: fixed tracks, then content-sized tracks, then the
+        // free space shared by `fr` tracks (or by auto tracks without any).
+        let content = |col: usize, max: bool| -> f32 {
+            items
+                .iter()
+                .zip(&placed)
+                .filter(|(_, p)| p.1 == col && p.3 == 1)
+                .map(|((n, s), _)| if max { self.item_max_content(n, s, style) } else { self.item_min_content(n, s, style) })
+                .fold(0.0, f32::max)
+        };
+        let mut sizes = vec![0.0f32; column_count];
+        let mut flex = vec![0.0f32; column_count];
+        for (i, track) in columns.iter().enumerate() {
+            let (min, max) = match track {
+                Track::MinMax(min, max) => (min.as_ref(), max.as_ref()),
+                other => (other, other),
+            };
+            let base = match min {
+                Track::Fixed(l) => definite(*l, width).unwrap_or(0.0),
+                Track::MinContent | Track::Auto if !matches!(max, Track::Fr(_)) || matches!(track, Track::MinMax(..)) => content(i, false),
+                Track::MaxContent => content(i, true),
+                _ => 0.0,
+            };
+            sizes[i] = match max {
+                Track::Fr(f) => {
+                    flex[i] = *f;
+                    if measure { content(i, true).max(base) } else { base }
+                }
+                Track::Fixed(l) => definite(*l, width).unwrap_or(0.0).max(base),
+                Track::MinContent => content(i, false).max(base),
+                Track::MaxContent | Track::Auto => content(i, true).max(base),
+                Track::MinMax(..) => base,
+            };
+        }
+        let gaps = col_gap * column_count.saturating_sub(1) as f32;
+        if finite {
+            let total_flex: f32 = flex.iter().sum();
+            if total_flex > 0.0 {
+                // Each fr track gets its share, but never less than its base.
+                let mut free = width - gaps - sizes.iter().zip(&flex).filter(|(_, f)| **f == 0.0).map(|(s, _)| s).sum::<f32>();
+                let mut active: Vec<usize> = (0..column_count).filter(|i| flex[*i] > 0.0).collect();
+                loop {
+                    let share: f32 = active.iter().map(|i| flex[*i]).sum::<f32>().max(1.0);
+                    let per = free.max(0.0) / share;
+                    let small: Vec<usize> = active.iter().copied().filter(|i| sizes[*i] > per * flex[*i]).collect();
+                    if small.is_empty() {
+                        for i in &active {
+                            sizes[*i] = per * flex[*i];
+                        }
+                        break;
+                    }
+                    for i in small {
+                        free -= sizes[i];
+                        active.retain(|a| *a != i);
+                    }
+                    if active.is_empty() {
+                        break;
+                    }
+                }
+            } else {
+                let used: f32 = sizes.iter().sum::<f32>() + gaps;
+                let autos: Vec<usize> = (0..column_count).filter(|i| matches!(columns[*i], Track::Auto)).collect();
+                if used < width && !autos.is_empty() {
+                    let extra = (width - used) / autos.len() as f32;
+                    for i in autos {
+                        sizes[i] += extra;
+                    }
+                }
+            }
+        }
+        let mut column_x = Vec::with_capacity(column_count);
+        let mut at = 0.0f32;
+        for size in &sizes {
+            column_x.push(at);
+            at += size + col_gap;
+        }
+        let extent = sizes.iter().sum::<f32>() + gaps;
+
+        // Lay items out at their cell widths, then size the rows.
+        let mut laid: Vec<Laid> = Vec::with_capacity(items.len());
+        for ((node, s), &(_, col, _, cols)) in items.iter().zip(&placed) {
+            let cell = sizes[col..col + cols].iter().sum::<f32>() + col_gap * (cols - 1) as f32;
+            let margins = resolve_edges(&s.margin, cell);
+            let frame = resolve_edges(&s.padding, cell)[1] + resolve_edges(&s.padding, cell)[3] + s.border[1] + s.border[3];
+            let size = match definite(s.width, cell) {
+                Some(w) => if s.border_box { w } else { w + frame },
+                None => (cell - margins[1] - margins[3]).max(0.0),
+            };
+            let sizing = if measure { Sizing { width: Some(size), height: None, measure: true } } else { Sizing::width(size) };
+            laid.push(self.flex_item(node, s, style, cell, sizing));
+        }
+        let mut rows = vec![0.0f32; row_count];
+        for (i, track) in style.grid_rows.list.iter().enumerate() {
+            let min = match track {
+                Track::MinMax(min, _) => min.as_ref(),
+                other => other,
+            };
+            if let Track::Fixed(l) = min {
+                rows[i] = definite(*l, height.unwrap_or(0.0)).unwrap_or(0.0);
+            }
+        }
+        for (l, &(row, _, row_span, _)) in laid.iter().zip(&placed) {
+            if row_span == 1 && row < rows.len() {
+                rows[row] = rows[row].max(l.frag.h + l.margin[0] + l.margin[2]);
+            }
+        }
+        for (l, &(row, _, row_span, _)) in laid.iter().zip(&placed) {
+            if row_span > 1 {
+                let end = (row + row_span).min(rows.len());
+                let have = rows[row..end].iter().sum::<f32>() + row_gap * (end - row - 1) as f32;
+                let need = l.frag.h + l.margin[0] + l.margin[2];
+                if need > have && end > row {
+                    rows[end - 1] += need - have;
+                }
+            }
+        }
+        let mut row_y = Vec::with_capacity(rows.len());
+        let mut at = 0.0f32;
+        for size in &rows {
+            row_y.push(at);
+            at += size + row_gap;
+        }
+        let content_h = (at - if rows.is_empty() { 0.0 } else { row_gap }).max(0.0);
+
+        let mut baseline = None;
+        for (((_, s), mut l), &(row, col, row_span, _)) in items.iter().zip(laid).zip(&placed) {
+            let end = (row + row_span).min(rows.len());
+            let area_h = rows[row..end].iter().sum::<f32>() + row_gap * (end.saturating_sub(row + 1)) as f32;
+            let outer_h = l.frag.h + l.margin[0] + l.margin[2];
+            let dy = match s.align_self.unwrap_or(style.align_items) {
+                Items::Center => (area_h - outer_h) / 2.0,
+                Items::End => area_h - outer_h,
+                Items::Stretch => {
+                    if !measure && s.height.is_auto() {
+                        let stretched = area_h - l.margin[0] - l.margin[2];
+                        if stretched > l.frag.h {
+                            l.frag.h = stretched;
+                            l.frag.decoration.clear();
+                            self.decorate(&mut l.frag, s);
+                        }
+                    }
+                    0.0
+                }
+                _ => 0.0,
+            };
+            l.frag.x = x + column_x[col] + l.margin[3];
+            l.frag.y = y + row_y[row] + dy + l.margin[0];
+            self.offset_relative(&mut l.frag, s, width);
+            if baseline.is_none() && row == 0 {
+                baseline = l.baseline.map(|b| b + row_y[row] + dy);
+            }
+            frag.children.push(l.frag);
+        }
+        if !measure {
+            for (child, s) in absolutes {
+                let laid = self.layout_absolute(child, &s, width, height.unwrap_or(content_h), x, y);
+                frag.overlays.push(laid);
+            }
+        }
+        (height.unwrap_or(content_h).max(if height.is_some() { 0.0 } else { content_h }), extent, baseline)
+    }
+
+
     /// Lays out a flex item (an element, or text as an anonymous block).
     fn flex_item(&self, node: &Node, style: &Style, parent: &Style, cb: f32, sizing: Sizing) -> Laid {
         if let NodeType::Text(_) = node.node_type() {
@@ -1785,7 +2086,7 @@ fn establishes_context(style: &Style, tag: &str) -> bool {
     style.float
         || style.is_out_of_flow()
         || style.overflow_hidden
-        || matches!(style.display, Display::InlineBlock | Display::Flex | Display::InlineFlex | Display::TableCell | Display::Table)
+        || matches!(style.display, Display::InlineBlock | Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid | Display::TableCell | Display::Table)
         || tag == "html"
         || tag == "#document"
 }
@@ -2067,6 +2368,26 @@ mod tests {
         let (cx, cy) = text_at(&centered, "Hi");
         assert_eq!(cx, 200.0 - 8.0);
         assert!(cy > 30.0 && cy < 60.0, "{cy}");
+    }
+
+    #[test]
+    fn grids_place_items_in_tracks_and_rows() {
+        let html = "<html><body><div class='g'><p>A</p><p>B</p><p class='wide'>C</p><p>D</p></div></body></html>";
+        let items = render(html, "body{margin:0} p{margin:0} .g{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px} .wide{grid-column:span 2 / span 2}", 210.0);
+        let (ax, ay) = text_at(&items, "A");
+        let (bx, by) = text_at(&items, "B");
+        let (cx, cy) = text_at(&items, "C");
+        let (dx, dy) = text_at(&items, "D");
+        assert_eq!((ax, bx), (0.0, 110.0));
+        assert_eq!(ay, by);
+        assert_eq!(cx, 0.0);
+        assert!(cy > ay && dy > cy, "{ay} {cy} {dy}");
+        assert_eq!(dx, 0.0);
+        let filled = render(html, "body{margin:0} p{margin:0} .g{display:grid; grid-template-columns:repeat(auto-fill,minmax(100px,1fr))}", 350.0);
+        let xs: Vec<f32> = ["A", "B", "C"].iter().map(|t| text_at(&filled, t).0).collect();
+        assert_eq!(xs, [0.0, 350.0 / 3.0, 700.0 / 3.0]);
+        let fixed = render(html, "body{margin:0} p{margin:0} .g{display:grid; grid-template-columns:50px 1fr auto}", 300.0);
+        assert_eq!(text_at(&fixed, "B").0, 50.0);
     }
 
     #[test]
