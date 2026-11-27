@@ -594,11 +594,194 @@ pub fn color(value: &Value, current: Color) -> Option<Color> {
                     };
                     Some(Color::new(channel((r + m) * 255.0), channel((g + m) * 255.0), channel((b + m) * 255.0), alpha(3)))
                 }
+                "color-mix" => color_mix(args, current),
+                space @ ("oklch" | "oklab" | "lab" | "lch" | "hwb") => {
+                    let (c, a) = components(args)?;
+                    let [r, g, b] = match space {
+                        "oklab" => oklab_to_srgb(c[0].unit(1.0), c[1].unit(0.4), c[2].unit(0.4)),
+                        "oklch" => {
+                            let (l, chroma, hue) = (c[0].unit(1.0), c[1].unit(0.4), c[2].value.to_radians());
+                            oklab_to_srgb(l, chroma * hue.cos(), chroma * hue.sin())
+                        }
+                        "lab" => lab_to_srgb(c[0].unit(100.0), c[1].unit(125.0), c[2].unit(125.0)),
+                        "lch" => {
+                            let (l, chroma, hue) = (c[0].unit(100.0), c[1].unit(150.0), c[2].value.to_radians());
+                            lab_to_srgb(l, chroma * hue.cos(), chroma * hue.sin())
+                        }
+                        _ => {
+                            // hwb(h w b): an hsl hue diluted with white and black.
+                            let (h, w, bk) = (c[0].value, c[1].unit(100.0) / 100.0, c[2].unit(100.0) / 100.0);
+                            if w + bk >= 1.0 {
+                                let gray = w / (w + bk);
+                                [gray, gray, gray]
+                            } else {
+                                let hue = |n: f32| {
+                                    let k = (n + h / 30.0).rem_euclid(12.0);
+                                    0.5 - 0.5 * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)
+                                };
+                                [hue(0.0), hue(8.0), hue(4.0)].map(|v| v * (1.0 - w - bk) + w)
+                            }
+                        }
+                    };
+                    Some(Color::new(unit_channel(r), unit_channel(g), unit_channel(b), unit_channel(a)))
+                }
                 _ => None,
             }
         }
         _ => None,
     }
+}
+
+/// One color component: its number, and whether it was a percentage.
+#[derive(Clone, Copy)]
+struct Component {
+    value: f32,
+    percent: bool,
+}
+
+impl Component {
+    /// The component on its own scale, where 100% is `full`.
+    fn unit(self, full: f32) -> f32 {
+        if self.percent { self.value / 100.0 * full } else { self.value }
+    }
+}
+
+/// The three components and the alpha (0..1) of a modern color function:
+/// `f(a b c)`, `f(a b c / alpha)` or the comma form. `none` is zero.
+fn components(args: &[Value]) -> Option<([Component; 3], f32)> {
+    let mut found = Vec::new();
+    let mut alpha = None;
+    let mut after_slash = false;
+    for arg in args {
+        let component = match arg {
+            Value::Keyword(k) if k == "," => continue,
+            Value::Keyword(k) if k == "/" => {
+                after_slash = true;
+                continue;
+            }
+            Value::Keyword(k) if k.eq_ignore_ascii_case("none") => Component { value: 0.0, percent: false },
+            Value::Keyword(k) => Component { value: k.trim_end_matches("deg").parse().ok()?, percent: false },
+            Value::Length(n, Unit::Percent) => Component { value: *n, percent: true },
+            Value::Length(n, _) => Component { value: *n, percent: false },
+            _ => return None,
+        };
+        if after_slash {
+            alpha = Some(component.unit(1.0));
+        } else {
+            found.push(component);
+        }
+    }
+    if found.len() < 3 {
+        return None;
+    }
+    let alpha = match (alpha, found.get(3)) {
+        (Some(a), _) => a,
+        (None, Some(a)) => a.unit(1.0),
+        (None, None) => 1.0,
+    };
+    Some(([found[0], found[1], found[2]], alpha.clamp(0.0, 1.0)))
+}
+
+fn unit_channel(v: f32) -> u8 {
+    (v * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn to_gamma(v: f32) -> f32 {
+    if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.max(0.0).powf(1.0 / 2.4) - 0.055 }
+}
+
+fn to_linear(v: f32) -> f32 {
+    if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Oklab to gamma-encoded sRGB, each 0..1 (unclamped).
+fn oklab_to_srgb(l: f32, a: f32, b: f32) -> [f32; 3] {
+    let l_ = (l + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
+    let m_ = (l - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
+    let s_ = (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
+    [
+        to_gamma(4.076_741_7 * l_ - 3.307_711_6 * m_ + 0.230_969_94 * s_),
+        to_gamma(-1.268_438 * l_ + 2.609_757_4 * m_ - 0.341_319_38 * s_),
+        to_gamma(-0.004_196_086_3 * l_ - 0.703_418_6 * m_ + 1.707_614_7 * s_),
+    ]
+}
+
+/// Gamma-encoded sRGB (0..1) to Oklab.
+fn srgb_to_oklab(rgb: [f32; 3]) -> [f32; 3] {
+    let [r, g, b] = rgb.map(to_linear);
+    let l = (0.412_221_47 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    [
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    ]
+}
+
+/// CIE Lab (D50) to gamma-encoded sRGB, each 0..1 (unclamped).
+fn lab_to_srgb(l: f32, a: f32, b: f32) -> [f32; 3] {
+    const EPSILON: f32 = 216.0 / 24389.0;
+    const KAPPA: f32 = 24389.0 / 27.0;
+    let fy = (l + 16.0) / 116.0;
+    let fx = fy + a / 500.0;
+    let fz = fy - b / 200.0;
+    let inverse = |t: f32| if t.powi(3) > EPSILON { t.powi(3) } else { (116.0 * t - 16.0) / KAPPA };
+    let y = if l > KAPPA * EPSILON { fy.powi(3) } else { l / KAPPA };
+    let (x, z) = (inverse(fx) * 0.964_22, inverse(fz) * 0.825_21);
+    [
+        to_gamma(3.133_856 * x - 1.616_866_7 * y - 0.490_614_6 * z),
+        to_gamma(-0.978_768_4 * x + 1.916_141_5 * y + 0.033_454 * z),
+        to_gamma(0.071_945_3 * x - 0.228_991_4 * y + 1.405_242_7 * z),
+    ]
+}
+
+/// `color-mix(in <space>, <color> [<p>%], <color> [<p>%])`, mixed with
+/// premultiplied alpha in Oklab (for the Lab-like spaces) or sRGB.
+fn color_mix(args: &[Value], current: Color) -> Option<Color> {
+    // The parser keeps no commas here: `in <space> [<hue method>]`, then
+    // each color with an optional percentage.
+    let mut perceptual = false;
+    let mut sides: Vec<(Color, Option<f32>)> = Vec::new();
+    for arg in args.iter().flat_map(|a| match a {
+        Value::Multiple(values) => values.iter().collect::<Vec<_>>(),
+        other => vec![other],
+    }) {
+        match arg {
+            Value::Keyword(k) if matches!(k.to_ascii_lowercase().as_str(), "oklab" | "oklch" | "lab" | "lch") && sides.is_empty() => {
+                perceptual = true;
+            }
+            Value::Keyword(k) if k == "," || (sides.is_empty() && color(arg, current).is_none()) => {}
+            Value::Length(n, Unit::Percent) => {
+                if let Some(side) = sides.last_mut() {
+                    side.1 = Some(n / 100.0);
+                }
+            }
+            other => sides.push((color(other, current)?, None)),
+        }
+    }
+    let [(c1, p1), (c2, p2)] = sides.as_slice() else {
+        return None;
+    };
+    let (c1, p1, c2, p2) = (*c1, *p1, *c2, *p2);
+    let (w1, w2) = match (p1, p2) {
+        (None, None) => (0.5, 0.5),
+        (Some(a), None) => (a, 1.0 - a),
+        (None, Some(b)) => (1.0 - b, b),
+        (Some(a), Some(b)) if a + b > 0.0 => (a / (a + b), b / (a + b)),
+        _ => return None,
+    };
+    let scale = match (p1, p2) {
+        (Some(a), Some(b)) if a + b < 1.0 => a + b,
+        _ => 1.0,
+    };
+    let rgb = |c: Color| [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0];
+    let (a1, a2) = (c1.a as f32 / 255.0, c2.a as f32 / 255.0);
+    let (v1, v2) = if perceptual { (srgb_to_oklab(rgb(c1)), srgb_to_oklab(rgb(c2))) } else { (rgb(c1), rgb(c2)) };
+    let alpha = a1 * w1 + a2 * w2;
+    let mixed = if alpha > 0.0 { [0, 1, 2].map(|i| (v1[i] * a1 * w1 + v2[i] * a2 * w2) / alpha) } else { [0.0; 3] };
+    let [r, g, b] = if perceptual { oklab_to_srgb(mixed[0], mixed[1], mixed[2]) } else { mixed };
+    Some(Color::new(unit_channel(r), unit_channel(g), unit_channel(b), unit_channel(alpha * scale)))
 }
 
 fn named(name: &str) -> Option<Color> {
@@ -1545,6 +1728,33 @@ mod tests {
         assert_eq!(s.line_px(), 48.0);
         assert_eq!(s.families, ["Georgia", "serif"]);
         assert_eq!(s.width.resolve(200.0), Some(90.0));
+    }
+
+    #[test]
+    fn modern_color_functions_and_mixing_resolve() {
+        let s = style_of(
+            ".c { color: oklch(62.8% 0.2577 29.23); background: color-mix(in oklab, #0000ff 50%, transparent); border: 1px solid lab(100 0 0) }",
+            "<html><body><div class='c' id='t'>x</div></body></html>",
+        );
+        let near = |a: Color, b: (u8, u8, u8, u8)| {
+            let d = |x: u8, y: u8| (x as i16 - y as i16).abs() <= 2;
+            assert!(d(a.r, b.0) && d(a.g, b.1) && d(a.b, b.2) && d(a.a, b.3), "{a:?} vs {b:?}");
+        };
+        near(s.color, (255, 0, 0, 255));
+        near(s.background.expect("mixed background"), (0, 0, 255, 128));
+        near(s.border_color[0], (255, 255, 255, 255));
+    }
+
+    #[test]
+    fn cascade_layers_supports_and_registered_properties_apply() {
+        let s = style_of(
+            "@layer base, utilities; @property --tw-border-style { syntax: '*'; inherits: false; initial-value: solid }              @layer utilities { .u { color: #00ff00; padding: 3px } } @layer base { #t { color: #ff0000; padding: 9px !important } }              .u { border-width: 2px; border-style: var(--tw-border-style) }              @supports (display: grid) { .u { margin: 5px } } @supports (-webkit-hyphens: none) { .u { margin: 1px } }",
+            "<html><body><div class='u' id='t'>x</div></body></html>",
+        );
+        assert_eq!(s.color, Color::new(0, 255, 0, 255), "a later layer beats a more specific earlier one");
+        assert_eq!(s.padding[0], Len::px(9.0), "an earlier layer's !important wins");
+        assert_eq!(s.border, [2.0; 4], "the registered property's initial value applies");
+        assert_eq!(s.margin[0], Len::px(5.0));
     }
 
     #[test]
