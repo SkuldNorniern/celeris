@@ -150,7 +150,7 @@ pub(super) struct DocumentHost {
     base: Option<crate::url::Url>,
     detached: RefCell<Vec<Node>>,
     document: usize,
-    element_proto: usize,
+    protos: Prototypes,
     style_proto: usize,
     class_proto: usize,
     /// Node ID -> wrapper object.
@@ -162,6 +162,103 @@ pub(super) struct DocumentHost {
     class_lists: RefCell<HashMap<usize, usize>>,
     style_of: RefCell<HashMap<usize, usize>>,
     class_list_of: RefCell<HashMap<usize, usize>>,
+}
+
+/// The DOM interface prototypes node wrappers are created with.
+struct Prototypes {
+    text: usize,
+    comment: usize,
+    fragment: usize,
+    html_element: usize,
+    unknown: usize,
+    svg_element: usize,
+    svg_svg: usize,
+    /// Lowercase tag name -> its interface's prototype.
+    by_tag: HashMap<&'static str, usize>,
+}
+
+/// HTML elements with their own interface; any other known tag is a plain
+/// `HTMLElement`.
+const HTML_INTERFACES: &[(&str, &[&str])] = &[
+    ("HTMLAnchorElement", &["a"]),
+    ("HTMLAreaElement", &["area"]),
+    ("HTMLAudioElement", &["audio"]),
+    ("HTMLBRElement", &["br"]),
+    ("HTMLBaseElement", &["base"]),
+    ("HTMLBodyElement", &["body"]),
+    ("HTMLButtonElement", &["button"]),
+    ("HTMLCanvasElement", &["canvas"]),
+    ("HTMLDListElement", &["dl"]),
+    ("HTMLDataListElement", &["datalist"]),
+    ("HTMLDetailsElement", &["details"]),
+    ("HTMLDialogElement", &["dialog"]),
+    ("HTMLDivElement", &["div"]),
+    ("HTMLEmbedElement", &["embed"]),
+    ("HTMLFieldSetElement", &["fieldset"]),
+    ("HTMLFormElement", &["form"]),
+    ("HTMLHRElement", &["hr"]),
+    ("HTMLHeadElement", &["head"]),
+    ("HTMLHeadingElement", &["h1", "h2", "h3", "h4", "h5", "h6"]),
+    ("HTMLHtmlElement", &["html"]),
+    ("HTMLIFrameElement", &["iframe"]),
+    ("HTMLImageElement", &["img"]),
+    ("HTMLInputElement", &["input"]),
+    ("HTMLLIElement", &["li"]),
+    ("HTMLLabelElement", &["label"]),
+    ("HTMLLegendElement", &["legend"]),
+    ("HTMLLinkElement", &["link"]),
+    ("HTMLMapElement", &["map"]),
+    ("HTMLMetaElement", &["meta"]),
+    ("HTMLMeterElement", &["meter"]),
+    ("HTMLModElement", &["del", "ins"]),
+    ("HTMLOListElement", &["ol"]),
+    ("HTMLObjectElement", &["object"]),
+    ("HTMLOptGroupElement", &["optgroup"]),
+    ("HTMLOptionElement", &["option"]),
+    ("HTMLOutputElement", &["output"]),
+    ("HTMLParagraphElement", &["p"]),
+    ("HTMLPictureElement", &["picture"]),
+    ("HTMLPreElement", &["pre", "listing", "xmp"]),
+    ("HTMLProgressElement", &["progress"]),
+    ("HTMLQuoteElement", &["q", "blockquote"]),
+    ("HTMLScriptElement", &["script"]),
+    ("HTMLSelectElement", &["select"]),
+    ("HTMLSlotElement", &["slot"]),
+    ("HTMLSourceElement", &["source"]),
+    ("HTMLSpanElement", &["span"]),
+    ("HTMLStyleElement", &["style"]),
+    ("HTMLTableCaptionElement", &["caption"]),
+    ("HTMLTableCellElement", &["td", "th"]),
+    ("HTMLTableColElement", &["col", "colgroup"]),
+    ("HTMLTableElement", &["table"]),
+    ("HTMLTableRowElement", &["tr"]),
+    ("HTMLTableSectionElement", &["thead", "tbody", "tfoot"]),
+    ("HTMLTemplateElement", &["template"]),
+    ("HTMLTextAreaElement", &["textarea"]),
+    ("HTMLTimeElement", &["time"]),
+    ("HTMLTitleElement", &["title"]),
+    ("HTMLTrackElement", &["track"]),
+    ("HTMLUListElement", &["ul"]),
+    ("HTMLVideoElement", &["video"]),
+];
+
+/// Tags that are `HTMLElement` itself rather than `HTMLUnknownElement`.
+const PLAIN_HTML_TAGS: &[&str] = &[
+    "abbr", "address", "article", "aside", "b", "bdi", "bdo", "cite", "code", "dd", "dfn", "dt", "em",
+    "figcaption", "figure", "footer", "header", "hgroup", "i", "kbd", "main", "mark", "nav", "noscript", "rp",
+    "rt", "ruby", "s", "samp", "search", "section", "small", "strong", "sub", "summary", "sup", "u", "var",
+    "wbr", "center", "nobr", "acronym", "big", "tt", "strike", "font", "marquee", "menu",
+];
+
+/// A constructor object for an interface whose prototype is `proto`.
+fn interface(realm: &mut Realm, name: &str, proto: usize) -> usize {
+    let heap = realm.heap_mut();
+    let constructor = heap.alloc_object();
+    heap.set_prop(constructor, "prototype", Value::Object(proto));
+    heap.set_prop(proto, "constructor", Value::Object(constructor));
+    heap.set_prop(constructor, "name", Value::String(name.to_string()));
+    realm.set_global(name, Value::Object(constructor));
+    constructor
 }
 
 fn methods(heap: &mut Heap, object: usize, list: &[(u32, &str, u16)]) {
@@ -180,7 +277,81 @@ fn accessors(heap: &mut Heap, object: usize, list: &[(&str, u32, Option<u32>)]) 
 impl DocumentHost {
     pub(super) fn install(realm: &mut Realm, root: Rc<RefCell<Node>>, base_url: &str) -> Self {
         let heap = realm.heap_mut();
-        let element_proto = heap.alloc_object();
+        // EventTarget <- Node <- CharacterData <- Text / Comment,
+        //                     <- Element <- HTMLElement / SVGElement,
+        //                     <- DocumentFragment, Document.
+        let event_target_proto = heap.alloc_object();
+        let node_proto = heap.alloc_object_with_prototype(Some(event_target_proto));
+        methods(heap, node_proto, &[
+            (APPEND_CHILD, "appendChild", 1),
+            (REMOVE_CHILD, "removeChild", 1),
+            (INSERT_BEFORE, "insertBefore", 2),
+            (REPLACE_CHILD, "replaceChild", 2),
+            (CONTAINS, "contains", 1),
+            (CLONE_NODE, "cloneNode", 1),
+            (HAS_CHILD_NODES, "hasChildNodes", 0),
+        ]);
+        accessors(heap, node_proto, &[
+            ("textContent", TEXT_GET, Some(TEXT_SET)),
+            ("nodeName", NODE_NAME, None),
+            ("nodeType", NODE_TYPE, None),
+            ("parentNode", PARENT_NODE, None),
+            ("parentElement", PARENT_ELEMENT, None),
+            ("childNodes", CHILD_NODES, None),
+            ("firstChild", FIRST_CHILD, None),
+            ("lastChild", LAST_CHILD, None),
+            ("nextSibling", NEXT_SIBLING, None),
+            ("previousSibling", PREVIOUS_SIBLING, None),
+            ("ownerDocument", OWNER_DOCUMENT, None),
+            ("isConnected", IS_CONNECTED, None),
+            ("nodeValue", DATA_GET, Some(DATA_SET)),
+        ]);
+        for (name, value) in [
+            ("ELEMENT_NODE", 1), ("ATTRIBUTE_NODE", 2), ("TEXT_NODE", 3), ("CDATA_SECTION_NODE", 4),
+            ("PROCESSING_INSTRUCTION_NODE", 7), ("COMMENT_NODE", 8), ("DOCUMENT_NODE", 9),
+            ("DOCUMENT_TYPE_NODE", 10), ("DOCUMENT_FRAGMENT_NODE", 11),
+            ("DOCUMENT_POSITION_DISCONNECTED", 1), ("DOCUMENT_POSITION_PRECEDING", 2),
+            ("DOCUMENT_POSITION_FOLLOWING", 4), ("DOCUMENT_POSITION_CONTAINS", 8),
+            ("DOCUMENT_POSITION_CONTAINED_BY", 16),
+        ] {
+            heap.set_prop(node_proto, name, Value::Int(value));
+        }
+        // Members of the ChildNode and NonDocumentTypeChildNode mixins.
+        let child_members = |heap: &mut Heap, proto: usize| {
+            methods(heap, proto, &[(REMOVE, "remove", 0)]);
+            accessors(heap, proto, &[
+                ("nextElementSibling", NEXT_ELEMENT, None),
+                ("previousElementSibling", PREVIOUS_ELEMENT, None),
+            ]);
+        };
+        let character_data_proto = heap.alloc_object_with_prototype(Some(node_proto));
+        accessors(heap, character_data_proto, &[("data", DATA_GET, Some(DATA_SET))]);
+        child_members(heap, character_data_proto);
+        let text_proto = heap.alloc_object_with_prototype(Some(character_data_proto));
+        let cdata_proto = heap.alloc_object_with_prototype(Some(text_proto));
+        let comment_proto = heap.alloc_object_with_prototype(Some(character_data_proto));
+        let instruction_proto = heap.alloc_object_with_prototype(Some(character_data_proto));
+        // Members of the ParentNode mixin.
+        let parent_members = |heap: &mut Heap, proto: usize| {
+            methods(heap, proto, &[
+                (QUERY_SELECTOR, "querySelector", 1),
+                (QUERY_SELECTOR_ALL, "querySelectorAll", 1),
+                (APPEND, "append", 1),
+                (PREPEND, "prepend", 1),
+            ]);
+            accessors(heap, proto, &[
+                ("children", CHILDREN, None),
+                ("firstElementChild", FIRST_ELEMENT, None),
+                ("lastElementChild", LAST_ELEMENT, None),
+                ("childElementCount", ELEMENT_COUNT, None),
+            ]);
+        };
+        let fragment_proto = heap.alloc_object_with_prototype(Some(node_proto));
+        parent_members(heap, fragment_proto);
+        methods(heap, fragment_proto, &[(GET_BY_ID, "getElementById", 1)]);
+        let element_proto = heap.alloc_object_with_prototype(Some(node_proto));
+        parent_members(heap, element_proto);
+        child_members(heap, element_proto);
         methods(heap, element_proto, &[
             (GET_ATTRIBUTE, "getAttribute", 1),
             (HAS_ATTRIBUTE, "hasAttribute", 1),
@@ -188,54 +359,22 @@ impl DocumentHost {
             (REMOVE_ATTRIBUTE, "removeAttribute", 1),
             (INSERT_TEXT, "insertAdjacentText", 2),
             (INSERT_HTML, "insertAdjacentHTML", 2),
-            (APPEND_CHILD, "appendChild", 1),
-            (REMOVE_CHILD, "removeChild", 1),
-            (INSERT_BEFORE, "insertBefore", 2),
-            (REPLACE_CHILD, "replaceChild", 2),
-            (REMOVE, "remove", 0),
-            (CONTAINS, "contains", 1),
-            (CLONE_NODE, "cloneNode", 1),
-            (QUERY_SELECTOR, "querySelector", 1),
-            (QUERY_SELECTOR_ALL, "querySelectorAll", 1),
             (BY_TAG, "getElementsByTagName", 1),
             (BY_CLASS, "getElementsByClassName", 1),
             (MATCHES, "matches", 1),
             (CLOSEST, "closest", 1),
-            (APPEND, "append", 1),
-            (PREPEND, "prepend", 1),
-            (HAS_CHILD_NODES, "hasChildNodes", 0),
             (NOTHING, "focus", 0),
             (NOTHING, "blur", 0),
             (NOTHING, "scrollIntoView", 0),
             (RECT, "getBoundingClientRect", 0),
         ]);
         accessors(heap, element_proto, &[
-            ("textContent", TEXT_GET, Some(TEXT_SET)),
             ("innerText", TEXT_GET, Some(TEXT_SET)),
             ("innerHTML", HTML_GET, Some(HTML_SET)),
             ("outerHTML", OUTER_HTML, None),
             ("tagName", TAG_NAME, None),
-            ("nodeName", NODE_NAME, None),
-            ("nodeType", NODE_TYPE, None),
-            ("parentNode", PARENT_NODE, None),
-            ("parentElement", PARENT_ELEMENT, None),
-            ("children", CHILDREN, None),
-            ("childNodes", CHILD_NODES, None),
-            ("firstChild", FIRST_CHILD, None),
-            ("lastChild", LAST_CHILD, None),
-            ("firstElementChild", FIRST_ELEMENT, None),
-            ("lastElementChild", LAST_ELEMENT, None),
-            ("nextSibling", NEXT_SIBLING, None),
-            ("previousSibling", PREVIOUS_SIBLING, None),
-            ("nextElementSibling", NEXT_ELEMENT, None),
-            ("previousElementSibling", PREVIOUS_ELEMENT, None),
-            ("childElementCount", ELEMENT_COUNT, None),
             ("style", STYLE, None),
             ("classList", CLASS_LIST, None),
-            ("data", DATA_GET, Some(DATA_SET)),
-            ("nodeValue", DATA_GET, Some(DATA_SET)),
-            ("ownerDocument", OWNER_DOCUMENT, None),
-            ("isConnected", IS_CONNECTED, None),
         ]);
         for (index, (name, _)) in REFLECTED.iter().enumerate() {
             let index = index as u32;
@@ -308,22 +447,82 @@ impl DocumentHost {
             ("lastElementChild", LAST_ELEMENT, None),
             ("childElementCount", ELEMENT_COUNT, None),
         ]);
+        heap.set_prototype(document_proto, Some(node_proto));
         heap.set_prototype(document, Some(document_proto));
         heap.set_prop(document, "nodeType", Value::Int(9));
         heap.set_prop(document, "nodeName", Value::String("#document".into()));
 
-        let element = heap.alloc_object();
-        heap.set_prop(element, "prototype", Value::Object(element_proto));
-        realm.set_global("Element", Value::Object(element));
-        realm.set_global("Node", Value::Object(element));
-        realm.set_global("HTMLElement", Value::Object(element));
+        let html_element_proto = heap.alloc_object_with_prototype(Some(element_proto));
+        let unknown_proto = heap.alloc_object_with_prototype(Some(html_element_proto));
+        let svg_element_proto = heap.alloc_object_with_prototype(Some(element_proto));
+        let svg_graphics_proto = heap.alloc_object_with_prototype(Some(svg_element_proto));
+        let svg_svg_proto = heap.alloc_object_with_prototype(Some(svg_graphics_proto));
+        let mut by_tag = HashMap::new();
+        let mut tag_interfaces = Vec::new();
+        for (name, tags) in HTML_INTERFACES {
+            // Audio and video share HTMLMediaElement.
+            let proto = heap.alloc_object_with_prototype(Some(html_element_proto));
+            for tag in *tags {
+                by_tag.insert(*tag, proto);
+            }
+            tag_interfaces.push((*name, proto));
+        }
+        for tag in PLAIN_HTML_TAGS {
+            by_tag.insert(*tag, html_element_proto);
+        }
+        let media_proto = heap.alloc_object_with_prototype(Some(html_element_proto));
+        for tag in ["audio", "video"] {
+            if let Some(proto) = by_tag.get(tag) {
+                heap.set_prototype(*proto, Some(media_proto));
+            }
+        }
         realm.set_global("document", Value::Object(document));
+        for (name, proto) in [
+            ("EventTarget", event_target_proto),
+            ("Node", node_proto),
+            ("CharacterData", character_data_proto),
+            ("Text", text_proto),
+            ("CDATASection", cdata_proto),
+            ("Comment", comment_proto),
+            ("ProcessingInstruction", instruction_proto),
+            ("DocumentFragment", fragment_proto),
+            ("Document", document_proto),
+            ("Element", element_proto),
+            ("HTMLElement", html_element_proto),
+            ("HTMLUnknownElement", unknown_proto),
+            ("HTMLMediaElement", media_proto),
+            ("SVGElement", svg_element_proto),
+            ("SVGGraphicsElement", svg_graphics_proto),
+            ("SVGSVGElement", svg_svg_proto),
+        ]
+        .into_iter()
+        .chain(tag_interfaces)
+        {
+            let constructor = interface(realm, name, proto);
+            if name != "Node" {
+                continue;
+            }
+            let heap = realm.heap_mut();
+            for name in ["ELEMENT_NODE", "TEXT_NODE", "COMMENT_NODE", "DOCUMENT_NODE", "DOCUMENT_FRAGMENT_NODE", "ATTRIBUTE_NODE", "CDATA_SECTION_NODE", "PROCESSING_INSTRUCTION_NODE", "DOCUMENT_TYPE_NODE"] {
+                let value = heap.get_prop(node_proto, name);
+                heap.set_prop(constructor, name, value);
+            }
+        }
         Self {
             root,
             base: crate::url::Url::parse(base_url).ok(),
             detached: RefCell::new(Vec::new()),
             document,
-            element_proto,
+            protos: Prototypes {
+                text: text_proto,
+                comment: comment_proto,
+                fragment: fragment_proto,
+                html_element: html_element_proto,
+                unknown: unknown_proto,
+                svg_element: svg_element_proto,
+                svg_svg: svg_svg_proto,
+                by_tag,
+            },
             style_proto,
             class_proto,
             wrappers: RefCell::new(HashMap::new()),
@@ -354,10 +553,43 @@ impl DocumentHost {
         if let Some(object) = self.wrappers.borrow().get(&id) {
             return Value::Object(*object);
         }
-        let object = heap.alloc_object_with_prototype(Some(self.element_proto));
+        let proto = self.prototype_of(id);
+        let object = heap.alloc_object_with_prototype(Some(proto));
         self.wrappers.borrow_mut().insert(id, object);
         self.nodes.borrow_mut().insert(object, id);
         Value::Object(object)
+    }
+
+    /// The interface prototype for node `id`: by node kind, then by tag, with
+    /// elements inside `<svg>` being SVG elements.
+    fn prototype_of(&self, id: usize) -> usize {
+        let protos = &self.protos;
+        self.with_forest(|forest| {
+            let Some(node) = forest.get_ref(id) else { return protos.html_element };
+            if dom_tree::is_fragment(node) {
+                return protos.fragment;
+            }
+            let tag = match node.node_type() {
+                NodeType::Text(_) => return protos.text,
+                NodeType::Comment(_) => return protos.comment,
+                NodeType::Element { tag_name, .. } => tag_name.to_ascii_lowercase(),
+            };
+            if tag == "svg" {
+                return protos.svg_svg;
+            }
+            let mut at = id;
+            while let Some((parent, _)) = forest.parent_of(at) {
+                if forest.get_ref(parent).is_some_and(|p| p.is_element("svg")) {
+                    return protos.svg_element;
+                }
+                at = parent;
+            }
+            if let Some(proto) = protos.by_tag.get(tag.as_str()) {
+                return *proto;
+            }
+            // Custom elements (names with a hyphen) are HTMLElements.
+            if tag.contains('-') { protos.html_element } else { protos.unknown }
+        })
     }
 
     /// Points `document.currentScript` at element `node`, or at null.

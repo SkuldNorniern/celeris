@@ -778,17 +778,13 @@
     this.entries = function () { return entries.slice()[Symbol.iterator](); };
   });
 
-  var noopTarget = ['HTMLDivElement', 'HTMLAnchorElement', 'HTMLInputElement', 'HTMLFormElement', 'HTMLImageElement',
-    'HTMLScriptElement', 'HTMLIFrameElement', 'HTMLButtonElement', 'HTMLSelectElement', 'HTMLTextAreaElement',
-    'HTMLVideoElement', 'HTMLMediaElement', 'HTMLCanvasElement', 'HTMLTemplateElement', 'HTMLStyleElement',
-    'HTMLLinkElement', 'HTMLBodyElement', 'HTMLHeadElement', 'HTMLHtmlElement', 'HTMLSpanElement',
-    'HTMLParagraphElement', 'SVGElement', 'Text', 'Comment', 'DocumentFragment', 'Document', 'ShadowRoot',
-    'CharacterData', 'HTMLUnknownElement', 'HTMLDocument'];
-  for (var n = 0; n < noopTarget.length; n++) define(window, noopTarget[n], Element);
-  define(window, 'EventTarget', function EventTarget() {});
-  window.EventTarget.prototype.addEventListener = Element.prototype.addEventListener;
-  window.EventTarget.prototype.removeEventListener = Element.prototype.removeEventListener;
-  window.EventTarget.prototype.dispatchEvent = Element.prototype.dispatchEvent;
+  // The DOM interfaces (Node, Element, HTMLDivElement, Text, ...) come from
+  // the host; these two have no nodes of their own yet.
+  define(window, 'HTMLDocument', window.Document);
+  function ShadowRoot() { throw new TypeError('Illegal constructor'); }
+  ShadowRoot.prototype = Object.create(DocumentFragment.prototype);
+  ShadowRoot.prototype.constructor = ShadowRoot;
+  define(window, 'ShadowRoot', ShadowRoot);
   ['UIEvent', 'MouseEvent', 'KeyboardEvent', 'FocusEvent', 'InputEvent', 'PointerEvent', 'TouchEvent',
     'WheelEvent', 'ErrorEvent', 'MessageEvent', 'PopStateEvent', 'HashChangeEvent', 'StorageEvent',
     'ProgressEvent', 'AnimationEvent', 'TransitionEvent', 'SubmitEvent', 'PageTransitionEvent'].forEach(function (name) {
@@ -1098,8 +1094,7 @@
   });
   ctx2d.reset = function () { this.__stack = []; CanvasRenderingContext2D.call(this, this.canvas); };
   define(window, 'CanvasRenderingContext2D', CanvasRenderingContext2D);
-  Element.prototype.getContext = function (kind) {
-    if (String(this.tagName).toLowerCase() !== 'canvas') return undefined;
+  HTMLCanvasElement.prototype.getContext = function (kind) {
     if (String(kind) !== '2d') return null;
     if (!this.__context2d) this.__context2d = new CanvasRenderingContext2D(this);
     return this.__context2d;

@@ -355,7 +355,7 @@ fn tree_walkers_canvas_state_and_css_supports() {
         ctx.fillStyle = 'not a color'; var b = ctx.fillStyle;
         ctx.save(); ctx.strokeStyle = 'rgba(0, 0, 255, 0.5)'; ctx.translate(5, 6); var c = ctx.strokeStyle + ' ' + ctx.getTransform().e;
         ctx.restore();
-        console.log(a, b, c, ctx.strokeStyle, ctx.getTransform().e, canvas.getContext('webgl'), document.createElement('div').getContext('2d'));
+        console.log(a, b, c, ctx.strokeStyle, ctx.getTransform().e, canvas.getContext('webgl'), document.createElement('div').getContext);
         console.log(CSS.supports('display', 'grid'), CSS.supports('(display: grid) and (color: red)'), CSS.supports('display', 'bogus'), CSS.supports('selector(:has(a))'));
     "#, "walk.js").unwrap();
     assert_eq!(logs(&rx), [

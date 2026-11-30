@@ -136,7 +136,8 @@
     return !event.defaultPrevented;
   }
 
-  var targets = [Element.prototype, document, window];
+  // Nodes (the document too) inherit these from EventTarget.prototype.
+  var targets = [EventTarget.prototype, window];
   for (var t = 0; t < targets.length; t++) {
     targets[t].addEventListener = addEventListener;
     targets[t].removeEventListener = removeEventListener;
