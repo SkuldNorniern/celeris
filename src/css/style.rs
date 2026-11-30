@@ -417,7 +417,7 @@ fn split_top_level(text: &str) -> Vec<&str> {
 fn supports_term(term: &str) -> bool {
     let term = term.trim();
     if let Some(inner) = term.strip_prefix("selector(").and_then(|t| t.strip_suffix(')')) {
-        return !inner.contains(":has(");
+        return !inner_selectors(inner).is_empty();
     }
     let Some(inner) = term.strip_prefix('(').and_then(|t| t.strip_suffix(')')) else {
         return false;
@@ -438,8 +438,37 @@ fn supports_term(term: &str) -> bool {
     if UNSUPPORTED.contains(&property.as_str()) {
         return false;
     }
+    if let Some(allowed) = keywords_of(&property)
+        && !value.starts_with("var(")
+        && !matches!(value.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer")
+        && !value.split_whitespace().all(|word| allowed.contains(&word))
+    {
+        return false;
+    }
     // Relative colors and other syntax the value parser does not know.
     !(value.contains(" from ") || value.contains("(from ") || value.contains("anchor(") || value.contains("light-dark("))
+}
+
+/// The keywords a keyword-only property accepts.
+fn keywords_of(property: &str) -> Option<&'static [&'static str]> {
+    Some(match property {
+        "display" => &[
+            "block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid", "none", "contents",
+            "list-item", "table", "table-row", "table-cell", "table-row-group", "table-header-group",
+            "table-footer-group", "table-column", "table-column-group", "table-caption", "inline-table",
+            "flow", "flow-root", "run-in", "-webkit-box", "-webkit-inline-box", "-webkit-flex", "-webkit-inline-flex",
+        ],
+        "position" => &["static", "relative", "absolute", "fixed", "sticky", "-webkit-sticky"],
+        "visibility" => &["visible", "hidden", "collapse"],
+        "float" => &["left", "right", "none", "inline-start", "inline-end"],
+        "box-sizing" => &["content-box", "border-box"],
+        "flex-direction" => &["row", "row-reverse", "column", "column-reverse"],
+        "flex-wrap" => &["nowrap", "wrap", "wrap-reverse"],
+        "overflow" | "overflow-x" | "overflow-y" => &["visible", "hidden", "clip", "scroll", "auto"],
+        "white-space" => &["normal", "nowrap", "pre", "pre-wrap", "pre-line", "break-spaces"],
+        "text-align" => &["left", "right", "center", "justify", "start", "end", "match-parent"],
+        _ => return None,
+    })
 }
 
 impl StyleEngine {

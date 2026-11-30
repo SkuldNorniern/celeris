@@ -746,7 +746,9 @@
     return image;
   });
   define(window, 'CSS', {
-    supports: function () { return false; },
+    supports: function (property, value) {
+      return arguments.length > 1 ? __celeris_css_supports(String(property), String(value)) : __celeris_css_supports(String(property));
+    },
     escape: function (text) { return String(text).replace(/([^\w-])/g, '\\$1'); }
   });
   define(window, 'customElements', {
@@ -809,4 +811,297 @@
   document.defaultView = window;
   document.fonts = { ready: Promise.resolve(), check: function () { return true; }, load: function () { return Promise.resolve([]); }, addEventListener: function () {}, add: function () {}, forEach: function () {} };
   if (!document.currentScript) document.currentScript = null;
+
+  // Tree traversal: NodeFilter, TreeWalker, NodeIterator.
+  var NodeFilter = {
+    FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3,
+    SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 0x1, SHOW_ATTRIBUTE: 0x2, SHOW_TEXT: 0x4,
+    SHOW_CDATA_SECTION: 0x8, SHOW_PROCESSING_INSTRUCTION: 0x40, SHOW_COMMENT: 0x80,
+    SHOW_DOCUMENT: 0x100, SHOW_DOCUMENT_TYPE: 0x200, SHOW_DOCUMENT_FRAGMENT: 0x400
+  };
+  define(window, 'NodeFilter', NodeFilter);
+  function acceptNode(walker, node) {
+    var bit = 1 << ((node.nodeType || 1) - 1);
+    if (!(walker.whatToShow & bit)) return NodeFilter.FILTER_SKIP;
+    var filter = walker.filter;
+    if (!filter) return NodeFilter.FILTER_ACCEPT;
+    return typeof filter === 'function' ? filter(node) : filter.acceptNode(node);
+  }
+  function TreeWalker(root, whatToShow, filter) {
+    this.root = root;
+    this.whatToShow = whatToShow === undefined ? NodeFilter.SHOW_ALL : whatToShow >>> 0;
+    this.filter = filter || null;
+    this.currentNode = root;
+  }
+  // The first or last accepted child, descending through skipped ones.
+  function walkChild(walker, first) {
+    var node = first ? walker.currentNode.firstChild : walker.currentNode.lastChild;
+    while (node) {
+      var result = acceptNode(walker, node);
+      if (result === NodeFilter.FILTER_ACCEPT) { walker.currentNode = node; return node; }
+      if (result === NodeFilter.FILTER_SKIP) {
+        var child = first ? node.firstChild : node.lastChild;
+        if (child) { node = child; continue; }
+      }
+      while (node) {
+        var sibling = first ? node.nextSibling : node.previousSibling;
+        if (sibling) { node = sibling; break; }
+        var parent = node.parentNode;
+        if (!parent || parent === walker.root || parent === walker.currentNode) return null;
+        node = parent;
+      }
+    }
+    return null;
+  }
+  function walkSibling(walker, next) {
+    var node = walker.currentNode;
+    if (node === walker.root) return null;
+    while (true) {
+      var sibling = next ? node.nextSibling : node.previousSibling;
+      while (sibling) {
+        node = sibling;
+        var result = acceptNode(walker, node);
+        if (result === NodeFilter.FILTER_ACCEPT) { walker.currentNode = node; return node; }
+        sibling = next ? node.firstChild : node.lastChild;
+        if (result === NodeFilter.FILTER_REJECT || !sibling) sibling = next ? node.nextSibling : node.previousSibling;
+      }
+      node = node.parentNode;
+      if (!node || node === walker.root) return null;
+      if (acceptNode(walker, node) === NodeFilter.FILTER_ACCEPT) return null;
+    }
+  }
+  TreeWalker.prototype.parentNode = function () {
+    var node = this.currentNode;
+    while (node && node !== this.root) {
+      node = node.parentNode;
+      if (node && acceptNode(this, node) === NodeFilter.FILTER_ACCEPT) { this.currentNode = node; return node; }
+    }
+    return null;
+  };
+  TreeWalker.prototype.firstChild = function () { return walkChild(this, true); };
+  TreeWalker.prototype.lastChild = function () { return walkChild(this, false); };
+  TreeWalker.prototype.nextSibling = function () { return walkSibling(this, true); };
+  TreeWalker.prototype.previousSibling = function () { return walkSibling(this, false); };
+  TreeWalker.prototype.nextNode = function () {
+    var node = this.currentNode, result = NodeFilter.FILTER_ACCEPT;
+    while (true) {
+      while (result !== NodeFilter.FILTER_REJECT && node.firstChild) {
+        node = node.firstChild;
+        result = acceptNode(this, node);
+        if (result === NodeFilter.FILTER_ACCEPT) { this.currentNode = node; return node; }
+      }
+      var next = null, temp = node;
+      while (temp && temp !== this.root) {
+        if (temp.nextSibling) { next = temp.nextSibling; break; }
+        temp = temp.parentNode;
+      }
+      if (!next) return null;
+      node = next;
+      result = acceptNode(this, node);
+      if (result === NodeFilter.FILTER_ACCEPT) { this.currentNode = node; return node; }
+    }
+  };
+  TreeWalker.prototype.previousNode = function () {
+    var node = this.currentNode;
+    while (node !== this.root) {
+      var sibling = node.previousSibling;
+      while (sibling) {
+        node = sibling;
+        var result = acceptNode(this, node);
+        while (result !== NodeFilter.FILTER_REJECT && node.lastChild) {
+          node = node.lastChild;
+          result = acceptNode(this, node);
+        }
+        if (result === NodeFilter.FILTER_ACCEPT) { this.currentNode = node; return node; }
+        sibling = node.previousSibling;
+      }
+      if (node === this.root || !node.parentNode) return null;
+      node = node.parentNode;
+      if (acceptNode(this, node) === NodeFilter.FILTER_ACCEPT) { this.currentNode = node; return node; }
+    }
+    return null;
+  };
+  function NodeIterator(root, whatToShow, filter) {
+    this.root = root;
+    this.whatToShow = whatToShow === undefined ? NodeFilter.SHOW_ALL : whatToShow >>> 0;
+    this.filter = filter || null;
+    this.referenceNode = root;
+    this.pointerBeforeReferenceNode = true;
+  }
+  function followingNode(node, root) {
+    if (node.firstChild) return node.firstChild;
+    while (node && node !== root) {
+      if (node.nextSibling) return node.nextSibling;
+      node = node.parentNode;
+    }
+    return null;
+  }
+  function precedingNode(node, root) {
+    if (node === root) return null;
+    var sibling = node.previousSibling;
+    if (!sibling) return node.parentNode;
+    while (sibling.lastChild) sibling = sibling.lastChild;
+    return sibling;
+  }
+  NodeIterator.prototype.nextNode = function () {
+    var node = this.referenceNode, before = this.pointerBeforeReferenceNode;
+    while (true) {
+      if (before) before = false;
+      else { node = followingNode(node, this.root); if (!node) return null; }
+      if (acceptNode(this, node) === NodeFilter.FILTER_ACCEPT) {
+        this.referenceNode = node; this.pointerBeforeReferenceNode = false; return node;
+      }
+    }
+  };
+  NodeIterator.prototype.previousNode = function () {
+    var node = this.referenceNode, before = this.pointerBeforeReferenceNode;
+    while (true) {
+      if (!before) before = true;
+      else { node = precedingNode(node, this.root); if (!node) return null; }
+      if (acceptNode(this, node) === NodeFilter.FILTER_ACCEPT) {
+        this.referenceNode = node; this.pointerBeforeReferenceNode = true; return node;
+      }
+    }
+  };
+  NodeIterator.prototype.detach = function () {};
+  define(window, 'TreeWalker', TreeWalker);
+  define(window, 'NodeIterator', NodeIterator);
+  document.createTreeWalker = function (root, whatToShow, filter) { return new TreeWalker(root, whatToShow, filter); };
+  document.createNodeIterator = function (root, whatToShow, filter) { return new NodeIterator(root, whatToShow, filter); };
+
+  // Canvas 2D context. Drawing state, styles and transforms behave as the
+  // spec says; the bitmap is not rasterized yet, so drawing calls change no
+  // pixels and pixel reads return transparent black.
+  function CanvasRenderingContext2D(canvas) {
+    this.canvas = canvas;
+    this.__state = {
+      fillStyle: '#000000', strokeStyle: '#000000', lineWidth: 1, globalAlpha: 1,
+      font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic', lineCap: 'butt',
+      lineJoin: 'miter', miterLimit: 10, globalCompositeOperation: 'source-over', shadowBlur: 0,
+      shadowColor: 'rgba(0, 0, 0, 0)', shadowOffsetX: 0, shadowOffsetY: 0, direction: 'inherit',
+      imageSmoothingEnabled: true, lineDashOffset: 0, filter: 'none',
+      transform: [1, 0, 0, 1, 0, 0], dash: []
+    };
+    this.__stack = [];
+  }
+  var ctx2d = CanvasRenderingContext2D.prototype;
+  ['fillStyle', 'strokeStyle', 'shadowColor'].forEach(function (name) {
+    Object.defineProperty(ctx2d, name, {
+      get: function () { return this.__state[name]; },
+      set: function (value) {
+        if (typeof value === 'object' && value !== null) { if (name !== 'shadowColor') this.__state[name] = value; return; }
+        var parsed = __celeris_parse_color(String(value));
+        if (parsed !== null) this.__state[name] = parsed;
+      }
+    });
+  });
+  ['lineWidth', 'miterLimit'].forEach(function (name) {
+    Object.defineProperty(ctx2d, name, {
+      get: function () { return this.__state[name]; },
+      set: function (value) { var n = Number(value); if (isFinite(n) && n > 0) this.__state[name] = n; }
+    });
+  });
+  ['shadowBlur'].forEach(function (name) {
+    Object.defineProperty(ctx2d, name, {
+      get: function () { return this.__state[name]; },
+      set: function (value) { var n = Number(value); if (isFinite(n) && n >= 0) this.__state[name] = n; }
+    });
+  });
+  ['shadowOffsetX', 'shadowOffsetY', 'lineDashOffset'].forEach(function (name) {
+    Object.defineProperty(ctx2d, name, {
+      get: function () { return this.__state[name]; },
+      set: function (value) { var n = Number(value); if (isFinite(n)) this.__state[name] = n; }
+    });
+  });
+  Object.defineProperty(ctx2d, 'globalAlpha', {
+    get: function () { return this.__state.globalAlpha; },
+    set: function (value) { var n = Number(value); if (isFinite(n) && n >= 0 && n <= 1) this.__state.globalAlpha = n; }
+  });
+  ['font', 'textAlign', 'textBaseline', 'lineCap', 'lineJoin', 'globalCompositeOperation', 'direction', 'filter'].forEach(function (name) {
+    Object.defineProperty(ctx2d, name, {
+      get: function () { return this.__state[name]; },
+      set: function (value) { this.__state[name] = String(value); }
+    });
+  });
+  Object.defineProperty(ctx2d, 'imageSmoothingEnabled', {
+    get: function () { return this.__state.imageSmoothingEnabled; },
+    set: function (value) { this.__state.imageSmoothingEnabled = !!value; }
+  });
+  ctx2d.save = function () {
+    var copy = {};
+    for (var key in this.__state) copy[key] = this.__state[key];
+    copy.transform = this.__state.transform.slice();
+    copy.dash = this.__state.dash.slice();
+    this.__stack.push(copy);
+  };
+  ctx2d.restore = function () { if (this.__stack.length) this.__state = this.__stack.pop(); };
+  ctx2d.setTransform = function (a, b, c, d, e, f) {
+    if (typeof a === 'object' && a) { this.__state.transform = [a.a, a.b, a.c, a.d, a.e, a.f].map(Number); return; }
+    if (a === undefined) { this.__state.transform = [1, 0, 0, 1, 0, 0]; return; }
+    this.__state.transform = [a, b, c, d, e, f].map(Number);
+  };
+  ctx2d.resetTransform = function () { this.__state.transform = [1, 0, 0, 1, 0, 0]; };
+  ctx2d.transform = function (a, b, c, d, e, f) {
+    var m = this.__state.transform;
+    this.__state.transform = [m[0] * a + m[2] * b, m[1] * a + m[3] * b, m[0] * c + m[2] * d, m[1] * c + m[3] * d,
+      m[0] * e + m[2] * f + m[4], m[1] * e + m[3] * f + m[5]];
+  };
+  ctx2d.translate = function (x, y) { this.transform(1, 0, 0, 1, x, y); };
+  ctx2d.scale = function (x, y) { this.transform(x, 0, 0, y, 0, 0); };
+  ctx2d.rotate = function (angle) { var c = Math.cos(angle), s = Math.sin(angle); this.transform(c, s, -s, c, 0, 0); };
+  ctx2d.getTransform = function () {
+    var m = this.__state.transform;
+    return { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5], is2D: true, isIdentity: m.join() === '1,0,0,1,0,0' };
+  };
+  ctx2d.setLineDash = function (segments) {
+    var list = Array.prototype.slice.call(segments || []).map(Number);
+    if (list.some(function (n) { return !isFinite(n) || n < 0; })) return;
+    this.__state.dash = list.length % 2 ? list.concat(list) : list;
+  };
+  ctx2d.getLineDash = function () { return this.__state.dash.slice(); };
+  ctx2d.measureText = function (text) {
+    // Estimated advance: about half an em per character.
+    var size = parseFloat((/(\d+(?:\.\d+)?)px/.exec(this.__state.font) || [0, 10])[1]);
+    var width = String(text).length * size * 0.5;
+    return { width: width, actualBoundingBoxLeft: 0, actualBoundingBoxRight: width,
+      actualBoundingBoxAscent: size * 0.8, actualBoundingBoxDescent: size * 0.2,
+      fontBoundingBoxAscent: size * 0.8, fontBoundingBoxDescent: size * 0.2 };
+  };
+  function ImageData(data, width, height) {
+    if (typeof data === 'number') { height = width; width = data; data = null; }
+    this.width = width >>> 0;
+    this.height = height >>> 0;
+    this.data = data || new Uint8ClampedArray(this.width * this.height * 4);
+    this.colorSpace = 'srgb';
+  }
+  define(window, 'ImageData', ImageData);
+  ctx2d.createImageData = function (w, h) {
+    return typeof w === 'object' ? new ImageData(w.width, w.height) : new ImageData(Math.abs(w), Math.abs(h));
+  };
+  ctx2d.getImageData = function (x, y, w, h) { return new ImageData(Math.abs(w), Math.abs(h)); };
+  function CanvasGradient() { this.__stops = []; }
+  CanvasGradient.prototype.addColorStop = function (offset, color) {
+    var at = Number(offset);
+    if (!(at >= 0 && at <= 1)) throw new DOMException('offset out of range', 'IndexSizeError');
+    var parsed = __celeris_parse_color(String(color));
+    if (parsed === null) throw new SyntaxError('invalid color');
+    this.__stops.push([at, parsed]);
+  };
+  define(window, 'CanvasGradient', CanvasGradient);
+  ctx2d.createLinearGradient = ctx2d.createRadialGradient = ctx2d.createConicGradient = function () { return new CanvasGradient(); };
+  ctx2d.createPattern = function (image, repetition) { return { image: image, repetition: repetition === undefined ? 'repeat' : String(repetition) }; };
+  ctx2d.isPointInPath = ctx2d.isPointInStroke = function () { return false; };
+  ['beginPath', 'closePath', 'moveTo', 'lineTo', 'bezierCurveTo', 'quadraticCurveTo', 'arc', 'arcTo', 'ellipse',
+   'rect', 'roundRect', 'fill', 'stroke', 'clip', 'fillRect', 'strokeRect', 'clearRect', 'fillText', 'strokeText',
+   'drawImage', 'putImageData', 'drawFocusIfNeeded'].forEach(function (name) {
+    ctx2d[name] = function () {};
+  });
+  ctx2d.reset = function () { this.__stack = []; CanvasRenderingContext2D.call(this, this.canvas); };
+  define(window, 'CanvasRenderingContext2D', CanvasRenderingContext2D);
+  Element.prototype.getContext = function (kind) {
+    if (String(this.tagName).toLowerCase() !== 'canvas') return undefined;
+    if (String(kind) !== '2d') return null;
+    if (!this.__context2d) this.__context2d = new CanvasRenderingContext2D(this);
+    return this.__context2d;
+  };
 })();

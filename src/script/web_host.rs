@@ -31,6 +31,8 @@ const UTF8_DECODE: u32 = FIRST + 8;
 const RANDOM_FILL: u32 = FIRST + 9;
 const STORAGE: u32 = FIRST + 10;
 const QUEUE_MICROTASK: u32 = FIRST + 11;
+const CSS_SUPPORTS: u32 = FIRST + 12;
+const PARSE_COLOR: u32 = FIRST + 13;
 
 /// What the page reaches through the host: its requests to the browser,
 /// waiting for the embedder, and the cookie jar.
@@ -98,6 +100,8 @@ pub(super) fn install(realm: &mut Realm) {
         (RANDOM_FILL, "__celeris_random_fill", 1),
         (STORAGE, "__celeris_storage", 5),
         (QUEUE_MICROTASK, "__celeris_queue_microtask", 1),
+        (CSS_SUPPORTS, "__celeris_css_supports", 2),
+        (PARSE_COLOR, "__celeris_parse_color", 1),
     ] {
         let function = realm.heap_mut().alloc_host_function(binding, name, length);
         realm.set_global(name, function);
@@ -111,6 +115,33 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
         Some(other) => Some(other.to_string()),
     };
     match binding {
+        CSS_SUPPORTS => {
+            let condition = match (text(0), text(1)) {
+                (Some(property), Some(value)) => format!("({property}: {value})"),
+                (Some(condition), None) => condition,
+                _ => return Ok(Value::Bool(false)),
+            };
+            Ok(Value::Bool(crate::css::style::supports_matches(&condition)))
+        }
+        PARSE_COLOR => {
+            // Canvas styles serialize as `#rrggbb`, or `rgba(...)` when
+            // translucent; `null` for anything that is not a color.
+            let source = text(0).unwrap_or_default();
+            let sheet = crate::css::parser::CssParser::new(format!("a{{color:{source}}}")).parse();
+            let parsed = sheet.style_rules().into_iter().find_map(|rule| match rule {
+                crate::css::rules::Rule::StyleRule { declarations, .. } => declarations.first().map(|d| d.value.clone()),
+                _ => None,
+            });
+            let black = crate::rendering::Color::new(0, 0, 0, 255);
+            Ok(match parsed.and_then(|value| crate::rendering::computed::color(&value, black)).map(|c| c.rgba()) {
+                Some((r, g, b, 255)) => Value::String(format!("#{r:02x}{g:02x}{b:02x}")),
+                Some((r, g, b, a)) => {
+                    let alpha = (f32::from(a) / 255.0 * 1000.0).round() / 1000.0;
+                    Value::String(format!("rgba({r}, {g}, {b}, {alpha})"))
+                }
+                None => Value::Null,
+            })
+        }
         QUEUE_MICROTASK => {
             heap.enqueue_microtask(args.first().cloned().unwrap_or(Value::Undefined));
             Ok(Value::Undefined)

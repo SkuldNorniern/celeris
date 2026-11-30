@@ -336,3 +336,31 @@ fn legacy_event_creation_and_namespaced_elements() {
     "#, "events.js").unwrap();
     assert_eq!(logs(&rx), ["foo:true: body foo:false:x true true", "true 1"]);
 }
+
+#[test]
+fn tree_walkers_canvas_state_and_css_supports() {
+    let (mut engine, _root, rx) = page("<html><body><div id='d'><p>a<b>b</b></p><!--c--><span>s</span></div></body></html>");
+    engine.run_script(r#"
+        var d = document.getElementById('d');
+        var w = document.createTreeWalker(d, NodeFilter.SHOW_ELEMENT);
+        var names = [];
+        for (var n = w.nextNode(); n; n = w.nextNode()) names.push(n.tagName);
+        var texts = [];
+        var it = document.createNodeIterator(d, NodeFilter.SHOW_TEXT);
+        for (var t = it.nextNode(); t; t = it.nextNode()) texts.push(t.data || t.textContent);
+        console.log(names.join(','), texts.join(','), w.previousNode().tagName);
+        var canvas = document.createElement('canvas');
+        var ctx = canvas.getContext('2d');
+        ctx.fillStyle = 'red'; var a = ctx.fillStyle;
+        ctx.fillStyle = 'not a color'; var b = ctx.fillStyle;
+        ctx.save(); ctx.strokeStyle = 'rgba(0, 0, 255, 0.5)'; ctx.translate(5, 6); var c = ctx.strokeStyle + ' ' + ctx.getTransform().e;
+        ctx.restore();
+        console.log(a, b, c, ctx.strokeStyle, ctx.getTransform().e, canvas.getContext('webgl'), document.createElement('div').getContext('2d'));
+        console.log(CSS.supports('display', 'grid'), CSS.supports('(display: grid) and (color: red)'), CSS.supports('display', 'bogus'), CSS.supports('selector(:has(a))'));
+    "#, "walk.js").unwrap();
+    assert_eq!(logs(&rx), [
+        "P,B,SPAN a,b,s B",
+        "#ff0000 #ff0000 rgba(0, 0, 255, 0.502) 5 #000000 0 null undefined",
+        "true true false true",
+    ]);
+}
