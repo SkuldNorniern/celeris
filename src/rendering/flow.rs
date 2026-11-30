@@ -52,8 +52,9 @@ pub fn image_source(node: &Node) -> Option<String> {
 /// viewport and returns what to paint.
 pub fn layout(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewport: Viewport, images: &ImageSizes) -> DisplayList {
     // `::before` / `::after` boxes become real children of a copy of the
-    // tree, styled by their own cascade entries.
-    if cascade.keys().any(|key| is_pseudo_key(*key)) {
+    // tree, styled by their own cascade entries; `display: contents`
+    // elements are replaced by their children in that copy.
+    if cascade.keys().any(|key| is_pseudo_key(*key)) || cascade.values().any(|own| is_contents(own)) {
         let mut styled = cascade.clone();
         let tree = with_generated_content(root, cascade, &mut styled);
         return layout_tree(&tree, &styled, measure, viewport, images);
@@ -70,7 +71,14 @@ fn with_generated_content(node: &Node, cascade: &Cascade, out: &mut Cascade) -> 
         return node.clone();
     }
     let mut copy = node.without_children();
-    *copy.children_mut() = node.children().iter().map(|child| with_generated_content(child, cascade, out)).collect();
+    for child in node.children() {
+        let built = with_generated_content(child, cascade, out);
+        if cascade.get(&child.id()).is_some_and(|own| is_contents(own)) {
+            splice_contents(built, cascade, out, copy.children_mut());
+        } else {
+            copy.children_mut().push(built);
+        }
+    }
     for pseudo in [Pseudo::Before, Pseudo::After] {
         let Some(declarations) = cascade.get(&pseudo_key(node.id(), pseudo)) else { continue };
         let Some(text) = generated_text(node, declarations) else { continue };
@@ -85,6 +93,45 @@ fn with_generated_content(node: &Node, cascade: &Cascade, out: &mut Cascade) -> 
         }
     }
     copy
+}
+
+/// Whether an element's winning declarations make it `display: contents`.
+fn is_contents(own: &[crate::css::rules::Declaration]) -> bool {
+    own.iter()
+        .rev()
+        .find(|d| d.property.eq_ignore_ascii_case("display"))
+        .is_some_and(|d| matches!(&d.value, crate::css::values::Value::Keyword(k) if k.eq_ignore_ascii_case("contents")))
+}
+
+/// Moves a `display: contents` element's children into `into`. They still
+/// inherit what the element declared: its inherited declarations go ahead of
+/// each child element's own.
+fn splice_contents(element: Node, cascade: &Cascade, out: &mut Cascade, into: &mut Vec<Node>) {
+    let inherited: Vec<crate::css::rules::Declaration> = cascade
+        .get(&element.id())
+        .map(|own| own.iter().filter(|d| inherits(&d.property)).cloned().collect())
+        .unwrap_or_default();
+    let mut element = element;
+    for child in std::mem::take(element.children_mut()) {
+        if !inherited.is_empty() && matches!(child.node_type(), NodeType::Element { .. }) {
+            let own = out.get(&child.id()).cloned().unwrap_or_default();
+            out.insert(child.id(), inherited.iter().cloned().chain(own).collect());
+        }
+        into.push(child);
+    }
+}
+
+/// Properties a child takes from its parent when it does not set them.
+fn inherits(property: &str) -> bool {
+    let p = property.to_ascii_lowercase();
+    p.starts_with("--")
+        || p.starts_with("font")
+        || p.starts_with("list-style")
+        || matches!(
+            p.as_str(),
+            "color" | "line-height" | "text-align" | "text-transform" | "text-indent" | "visibility" | "white-space"
+                | "letter-spacing" | "word-spacing" | "cursor" | "direction" | "quotes" | "text-decoration-color"
+        )
 }
 
 /// What `content` generates: `None` for `none`/`normal` (no box), else the
@@ -896,7 +943,7 @@ impl<'a> Context<'a> {
         let text_style = style.text_style();
         let line = style.line_px();
         match tag {
-            "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" | "picture" => {
+            "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" => {
                 let src = image_source(node).or_else(|| node.get_attribute("data").map(str::to_string)).unwrap_or_default();
                 let loaded = self.images.get(&src);
                 let intrinsic = loaded.map(|i| (i.width, i.height)).or_else(|| match tag {
@@ -2422,6 +2469,20 @@ mod tests {
             _ => None,
         });
         assert_eq!(svg, Some((80.0, 20.0)));
+    }
+
+    #[test]
+    fn display_contents_children_join_the_parent_and_inherit() {
+        let html = "<html><body><p>a <picture class='w'><b>b</b></picture> c</p><div class='w'><p>d</p></div></body></html>";
+        let items = render(html, "body{margin:0} p{margin:0} .w{display:contents;color:#ff0000;margin:40px;padding:40px}", 400.0);
+        let (ax, ay) = text_at(&items, "a");
+        let (bx, by) = text_at(&items, "b");
+        let (cx, cy) = text_at(&items, "c");
+        assert!(ax < bx && bx < cx && ay == by && by == cy, "{items:?}");
+        let red = |content: &str| items.iter().any(|i| matches!(i, DisplayItem::Text { content: t, color, .. } if t == content && color.rgba() == (255, 0, 0, 255)));
+        assert!(red("b") && red("d") && !red("a"));
+        // The element itself has no box: no margin or padding.
+        assert_eq!(text_at(&items, "d").0, 0.0);
     }
 
     #[test]
