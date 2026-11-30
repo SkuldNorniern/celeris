@@ -137,6 +137,14 @@ impl Browser {
         Some(self.renderer.layout_document(&root, &page.styles, &page.images))
     }
 
+    /// The current document as HTML markup, after scripts changed it.
+    pub fn document_html(&self) -> Option<String> {
+        let page = self.page.as_ref()?;
+        let mut out = String::new();
+        script::dom_tree::serialize(&page.root.borrow(), &mut out);
+        Some(out)
+    }
+
     /// Fetches the page's images that have not loaded yet, in parallel.
     /// Returns whether any arrived; call [`Browser::reflow`] then.
     pub async fn load_images(&mut self) -> bool {
