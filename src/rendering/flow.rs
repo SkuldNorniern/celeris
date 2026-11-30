@@ -330,6 +330,12 @@ fn flatten(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
 }
 
 /// Moves a box's content (not its own background) down by `dy`.
+/// Moves a placed box by its `transform` translation.
+fn translate(frag: &mut Frag, style: &Style) {
+    frag.x += style.translate[0].or_zero(frag.w);
+    frag.y += style.translate[1].or_zero(frag.h);
+}
+
 fn shift_contents(frag: &mut Frag, dy: f32) {
     for item in &mut frag.items {
         shift(item, 0.0, dy);
@@ -826,6 +832,7 @@ impl<'a> Context<'a> {
     }
 
     fn offset_relative(&self, frag: &mut Frag, style: &Style, cb: f32) {
+        translate(frag, style);
         if style.position != Position::Relative {
             return;
         }
@@ -858,6 +865,7 @@ impl<'a> Context<'a> {
             (None, Some(b)) => cb_h - b - frag.h - laid.margin[2],
             (None, None) => static_y + laid.margin[0],
         };
+        translate(&mut frag, style);
         if style.position == Position::Fixed && t.is_none() && b.is_none() {
             frag.y = static_y + laid.margin[0];
         }
@@ -2367,6 +2375,18 @@ mod tests {
         let (cx, cy) = text_at(&centered, "Hi");
         assert_eq!(cx, 200.0 - 8.0);
         assert!(cy > 30.0 && cy < 60.0, "{cy}");
+    }
+
+    #[test]
+    fn transforms_translate_boxes_by_length_or_own_size() {
+        let html = "<html><body><div class='a'>A</div><div class='b'>B</div></body></html>";
+        let css = "body{margin:0} div{margin:0;width:100px;height:20px} .a{transform:translate(10px, 5px)} .b{transform:translateX(-50%) translateY(100%)}";
+        let plain = render(html, "body{margin:0} div{margin:0;width:100px;height:20px}", 400.0);
+        let laid = render(html, css, 400.0);
+        let (ax, ay) = text_at(&laid, "A");
+        let (bx, by) = text_at(&laid, "B");
+        assert_eq!((ax, (ay - text_at(&plain, "A").1).round()), (10.0, 5.0));
+        assert_eq!((bx, (by - text_at(&plain, "B").1).round()), (-50.0, 20.0));
     }
 
     #[test]

@@ -172,6 +172,9 @@ pub struct Style {
     pub clear: u8,
     pub visible: bool,
     pub opacity: f32,
+    /// The translation part of `transform` / `translate`; percentages are
+    /// of the box's own border box.
+    pub translate: [Len; 2],
     pub width: Len,
     pub height: Len,
     pub min_width: Len,
@@ -250,6 +253,7 @@ impl Style {
             clear: 0,
             visible: true,
             opacity: 1.0,
+            translate: [Len::ZERO; 2],
             width: Len::Auto,
             height: Len::Auto,
             min_width: Len::ZERO,
@@ -389,6 +393,35 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
         style.display = Display::None;
     }
     style
+}
+
+/// The summed translations of a `transform` list. Other transform functions
+/// (scale, rotate, matrix) are not drawn yet and contribute nothing.
+fn transform_translation(value: &Value, font: f32, viewport: Viewport) -> [Len; 2] {
+    let functions: Vec<&Value> = match value {
+        Value::Multiple(parts) => parts.iter().collect(),
+        other => vec![other],
+    };
+    let add = |a: Len, b: Len| match (a, b) {
+        (Len::Fixed { px, pct }, Len::Fixed { px: px2, pct: pct2 }) => Len::Fixed { px: px + px2, pct: pct + pct2 },
+        _ => a,
+    };
+    let mut out = [Len::ZERO; 2];
+    for function in functions {
+        let Value::Function(name, args) = function else { continue };
+        let args: Vec<Len> = args.iter().filter_map(|a| length(a, font, viewport).or_else(|| number(a).filter(|n| *n == 0.0).map(|_| Len::ZERO))).collect();
+        let first = args.first().copied().unwrap_or(Len::ZERO);
+        match name.to_ascii_lowercase().as_str() {
+            "translate" | "translate3d" => {
+                out[0] = add(out[0], first);
+                out[1] = add(out[1], args.get(1).copied().unwrap_or(Len::ZERO));
+            }
+            "translatex" => out[0] = add(out[0], first),
+            "translatey" => out[1] = add(out[1], first),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// A `grid-template-*` track list: lengths, `fr`, `auto`, `min-content`,
@@ -1372,6 +1405,15 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
             }
         }
         "visibility" => style.visible = !matches!(k.as_deref(), Some("hidden") | Some("collapse")),
+        "transform" => style.translate = transform_translation(value, font, viewport),
+        "translate" => {
+            let parts: Vec<&Value> = match value {
+                Value::Multiple(parts) => parts.iter().collect(),
+                other => vec![other],
+            };
+            let at = |i: usize| parts.get(i).and_then(|v| length(v, font, viewport)).unwrap_or(Len::ZERO);
+            style.translate = if matches!(value, Value::Keyword(k) if k.eq_ignore_ascii_case("none")) { [Len::ZERO; 2] } else { [at(0), at(1)] };
+        }
         "opacity" => {
             if let Some(n) = number(value) {
                 style.opacity = n.clamp(0.0, 1.0);
