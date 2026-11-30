@@ -231,6 +231,7 @@ impl Renderer {
         root: &crate::dom::Node,
         styles: &crate::css::style::StyleEngine,
         images: &flow::ImageSizes,
+        frames: &flow::Frames,
     ) -> DisplayList {
         let viewport = computed::Viewport {
             width: self.layout_engine.viewport_width() as f32,
@@ -240,7 +241,7 @@ impl Renderer {
         let started = std::time::Instant::now();
         let cascade = styles.cascade(root, &media);
         let styled = started.elapsed();
-        let list = flow::layout(root, &cascade, self.layout_engine.measure(), viewport, images);
+        let list = flow::layout(root, &cascade, self.layout_engine.measure(), viewport, images, frames);
         log::debug!(
             "style {:.1} ms ({} styles, {} threads), layout {:.1} ms",
             styled.as_secs_f64() * 1000.0,

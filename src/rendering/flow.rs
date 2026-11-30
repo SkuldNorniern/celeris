@@ -38,6 +38,9 @@ pub struct LoadedImage {
 /// Loaded images by the source written in the page (see [`image_source`]).
 pub type ImageSizes = HashMap<String, LoadedImage>;
 
+/// Laid-out child documents of `<iframe>` elements, by the iframe's node ID.
+pub type Frames = HashMap<usize, Arc<DisplayList>>;
+
 /// What an `<img>` (or `<input type=image>`) loads: `src`, else the first
 /// `srcset` candidate.
 pub fn image_source(node: &Node) -> Option<String> {
@@ -50,16 +53,16 @@ pub fn image_source(node: &Node) -> Option<String> {
 
 /// Lays out the document rooted at `root` (normally `<html>`) for a
 /// viewport and returns what to paint.
-pub fn layout(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewport: Viewport, images: &ImageSizes) -> DisplayList {
+pub fn layout(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewport: Viewport, images: &ImageSizes, frames: &Frames) -> DisplayList {
     // `::before` / `::after` boxes become real children of a copy of the
     // tree, styled by their own cascade entries; `display: contents`
     // elements are replaced by their children in that copy.
     if cascade.keys().any(|key| is_pseudo_key(*key)) || cascade.values().any(|own| is_contents(own)) {
         let mut styled = cascade.clone();
         let tree = with_generated_content(root, cascade, &mut styled);
-        return layout_tree(&tree, &styled, measure, viewport, images);
+        return layout_tree(&tree, &styled, measure, viewport, images, frames);
     }
-    layout_tree(root, cascade, measure, viewport, images)
+    layout_tree(root, cascade, measure, viewport, images, frames)
 }
 
 /// The tag of a generated `::before` / `::after` box.
@@ -165,12 +168,13 @@ fn generated_text(node: &Node, declarations: &[crate::css::rules::Declaration]) 
 }
 
 
-fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewport: Viewport, images: &ImageSizes) -> DisplayList {
+fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewport: Viewport, images: &ImageSizes, frames: &Frames) -> DisplayList {
     let context = Context {
         cascade,
         measure,
         viewport,
         images,
+        frames,
         styles: RefCell::new(HashMap::new()),
         max_content: RefCell::new(HashMap::new()),
         min_content: RefCell::new(HashMap::new()),
@@ -232,6 +236,7 @@ struct Context<'a> {
     measure: &'a dyn TextMeasure,
     viewport: Viewport,
     images: &'a ImageSizes,
+    frames: &'a Frames,
     styles: RefCell<HashMap<usize, Rc<Style>>>,
     max_content: RefCell<HashMap<usize, f32>>,
     min_content: RefCell<HashMap<usize, f32>>,
@@ -981,6 +986,14 @@ impl<'a> Context<'a> {
                         markup = markup.replace(lower, proper);
                     }
                     paint.push(DisplayItem::Vector { markup: markup.into(), x: 0.0, y: 0.0, width: w, height: h, color: style.color });
+                }
+                // A loaded iframe shows its document, clipped to the frame.
+                if tag == "iframe" && w > 0.0 && h > 0.0 && style.visible
+                    && let Some(frame) = self.frames.get(&node.id())
+                {
+                    paint.push(DisplayItem::Clip { x: 0.0, y: 0.0, width: w, height: h });
+                    paint.extend(frame.items().iter().cloned());
+                    paint.push(DisplayItem::Unclip);
                 }
                 if tag == "img" && (w > 0.0 || h > 0.0) {
                     paint.push(DisplayItem::Image { url: src, x: 0.0, y: 0.0, width: w, height: h, alt: node.get_attribute("alt").unwrap_or("").to_string(), data: loaded.map(|i| Arc::clone(&i.data)) });
@@ -2403,7 +2416,7 @@ mod tests {
         }
         let viewport = Viewport { width, height: 600.0 };
         let cascade = StyleEngine::new(sheet).cascade(&root, &Media { width, height: 600.0 });
-        layout(&root, &cascade, &Fixed, viewport, &ImageSizes::new()).items().to_vec()
+        layout(&root, &cascade, &Fixed, viewport, &ImageSizes::new(), &Frames::new()).items().to_vec()
     }
 
     fn collect_styles(node: &Node, out: &mut String) {

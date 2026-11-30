@@ -61,6 +61,10 @@ pub struct Browser {
     console: Option<std::sync::mpsc::Sender<(String, String)>>,
     page: Option<Page>,
     viewport: (u32, u32),
+    /// How many frames this browser's document is nested in.
+    frame_depth: u32,
+    /// The embedder's text measurer, handed on to child frames.
+    measure: Option<std::sync::Arc<dyn rendering::TextMeasure>>,
 }
 
 /// The loaded document stays owned by the browser after its first frame.
@@ -71,6 +75,8 @@ struct Page {
     styles: css::style::StyleEngine,
     /// The page's images that have loaded.
     images: rendering::flow::ImageSizes,
+    /// Its iframes' documents, laid out.
+    frames: rendering::flow::Frames,
     /// What relative URLs in the page resolve against.
     base_url: String,
 }
@@ -105,6 +111,8 @@ impl Browser {
             console: None,
             page: None,
             viewport: (1280, 800),
+            frame_depth: 0,
+            measure: None,
         };
         
         // In headless mode, use a reasonable default viewport size for layout calculations
@@ -134,7 +142,7 @@ impl Browser {
     pub fn reflow(&mut self) -> Option<rendering::DisplayList> {
         let page = self.page.as_ref()?;
         let root = page.root.borrow();
-        Some(self.renderer.layout_document(&root, &page.styles, &page.images))
+        Some(self.renderer.layout_document(&root, &page.styles, &page.images, &page.frames))
     }
 
     /// The current document as HTML markup, after scripts changed it.
@@ -200,6 +208,7 @@ impl Browser {
     /// Measures text the way the embedder will draw it; without this,
     /// layout guesses widths from character counts.
     pub fn set_text_measure(&mut self, measure: std::sync::Arc<dyn rendering::TextMeasure>) {
+        self.measure = Some(std::sync::Arc::clone(&measure));
         self.renderer.set_text_measure(measure);
     }
 
@@ -467,7 +476,9 @@ impl Browser {
             images: rendering::flow::ImageSizes::new(),
             base_url: url.to_string(),
             requests: Vec::new(),
+            frames: rendering::flow::Frames::new(),
         });
+        self.load_frames().await;
         let display_list = self.reflow().ok_or("No loaded document")?;
         self.renderer.paint(&display_list)?;
 
@@ -676,6 +687,47 @@ impl Browser {
                 }
             }
             self.script.set_current_script(None);
+        }
+    }
+
+    /// Loads each `<iframe src>` of the page as a document of its own, sized
+    /// to the frame, sharing this browser's network and cookies. Frames do
+    /// not nest further, and a page gets at most a few.
+    async fn load_frames(&mut self) {
+        const MAX_FRAMES: usize = 8;
+        const MAX_DEPTH: u32 = 1;
+        if self.frame_depth >= MAX_DEPTH || !self.config.enable_javascript {
+            return;
+        }
+        let Some(page) = self.page.as_ref() else { return };
+        let Ok(base) = crate::networking::Uri::parse(&page.base_url) else { return };
+        let mut wanted = Vec::new();
+        collect_frames(&page.root.borrow(), &mut wanted);
+        let mut frames = rendering::flow::Frames::new();
+        for (node, src, width, height) in wanted.into_iter().take(MAX_FRAMES) {
+            let Ok(url) = base.resolve_reference(&src) else { continue };
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                continue;
+            }
+            let Ok(mut child) = Browser::with_network(self.config.clone(), self.networking.clone()) else { continue };
+            child.frame_depth = self.frame_depth + 1;
+            if let Some(measure) = &self.measure {
+                child.set_text_measure(std::sync::Arc::clone(measure));
+            }
+            if let Some(console) = &self.console {
+                child.set_console_log_sender(console.clone());
+            }
+            child.set_viewport_size(width, height);
+            match Box::pin(child.load_url(&url)).await {
+                Ok((list, _)) => {
+                    let list = if child.load_images().await { child.reflow().unwrap_or(list) } else { list };
+                    frames.insert(node, std::sync::Arc::new(list));
+                }
+                Err(e) => log::warn!(target: "browser", "Frame {url} did not load: {e}"),
+            }
+        }
+        if let Some(page) = self.page.as_mut() {
+            page.frames = frames;
         }
     }
 
@@ -989,6 +1041,25 @@ impl PageScript {
     }
 }
 
+/// The page's `<iframe>` elements with a `src`: (node ID, src, width, height),
+/// the size from the `width`/`height` attributes or the 300 x 150 default.
+fn collect_frames(node: &dom::Node, out: &mut Vec<(usize, String, u32, u32)>) {
+    if node.is_element("iframe")
+        && let Some(src) = node.get_attribute("src").map(str::trim).filter(|s| !s.is_empty())
+    {
+        let size = |name: &str, default: u32| {
+            node.get_attribute(name)
+                .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+                .filter(|v| *v > 0.0)
+                .map_or(default, |v| v as u32)
+        };
+        out.push((node.id(), src.to_string(), size("width", 300), size("height", 150)));
+    }
+    for child in node.children() {
+        collect_frames(child, out);
+    }
+}
+
 /// The page's classic scripts in document order.
 fn page_scripts(node: &dom::Node) -> Vec<PageScript> {
     let mut scripts = Vec::new();
@@ -1246,6 +1317,28 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn iframes_show_their_own_document_inside_the_frame() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buffer = [0; 2048];
+                let _ = stream.read(&mut buffer);
+                let body = "<html><body style='margin:0'><p style='margin:0'>inner</p></body></html>";
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let html = "<html><body style='margin:0'><p style='margin:0;height:40px'>top</p><iframe src='/inner' width='200' height='50'></iframe></body></html>";
+        let (list, _) = browser.load_html(html, &format!("{base}/page")).await.unwrap();
+        let items = list.items();
+        let clip = items.iter().position(|i| matches!(i, crate::rendering::DisplayItem::Clip { width, height, .. } if *width == 200.0 && *height == 50.0));
+        let text = items.iter().position(|i| matches!(i, crate::rendering::DisplayItem::Text { content, y, .. } if content == "inner" && *y >= 40.0));
+        assert!(clip.is_some() && text.is_some() && clip < text, "{items:?}");
+    }
+
+    #[tokio::test]
     async fn scripts_inserted_by_scripts_run_and_fire_load() {
         let base = serve_slow_scripts(std::time::Duration::ZERO);
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
