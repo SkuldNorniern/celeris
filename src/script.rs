@@ -234,6 +234,20 @@ mod liora_engine {
         }
     }
 
+    impl LioraEngine {
+        /// Runs engine-provided shim code; its functions print as native.
+        fn run_native_script(&mut self, source: &str, origin: &str) -> Result<(), String> {
+            let host = ConsoleHost {
+                console: self.console.clone(),
+                web: Rc::clone(&self.web),
+                document: self.document.clone(),
+            };
+            self.realm
+                .run_native_script(&host, source)
+                .map_err(|e| format!("{}: {}", origin, plain(&e.to_string())))
+        }
+    }
+
     impl ScriptEngine for LioraEngine {
         fn set_interrupt_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
             self.realm.set_interrupt_flag(flag.clone());
@@ -320,7 +334,7 @@ mod liora_engine {
                 self.realm.set_global(name, value);
             }
             for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude")] {
-                if let Err(e) = self.run_script(source, origin) {
+                if let Err(e) = self.run_native_script(source, origin) {
                     log::error!(target: "javascript", "{} failed: {}", origin, e);
                     if let Some(console) = &self.console {
                         let _ = console.send(("error".to_string(), e));
