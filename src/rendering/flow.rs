@@ -130,6 +130,8 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         widths: RefCell::new(HashMap::new()),
         floats: RefCell::new(vec![Vec::new()]),
         origin: Cell::new((0.0, 0.0)),
+        // The initial containing block is the viewport.
+        cb_height: Cell::new(viewport.height),
     };
     let initial = Rc::new(Style::initial());
     let mut list = DisplayList::new();
@@ -154,10 +156,6 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
             .find(|c| c.is_element("body"))
             .and_then(|body| context.style(body, &style).background)
     });
-    if let Some(color) = canvas {
-        let height = (laid.frag.h + laid.margin[0] + laid.margin[2]).max(viewport.height);
-        list.add_item(DisplayItem::Rectangle { x: 0.0, y: 0.0, width: viewport.width, height, color });
-    }
     let mut frag = laid.frag;
     frag.x += laid.margin[3];
     frag.y += laid.margin[0];
@@ -170,6 +168,15 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         frag.overlays.push(placed);
     }
     flatten(&frag, 0.0, 0.0, &mut list);
+    if let Some(color) = canvas {
+        // Content can overflow a root sized to the viewport (`height: 100%`).
+        let bottom = list.items().iter().fold(page_h, |max, item| match item {
+            DisplayItem::Rectangle { y, height, .. } => max.max(y + height),
+            DisplayItem::Text { y, style, .. } => max.max(y + style.line_height),
+            _ => max,
+        });
+        list.items.insert(0, DisplayItem::Rectangle { x: 0.0, y: 0.0, width: viewport.width, height: bottom, color });
+    }
     list
 }
 
@@ -188,6 +195,9 @@ struct Context<'a> {
     /// Border-box origin of the box being laid out, in its formatting
     /// context's coordinates.
     origin: Cell<(f32, f32)>,
+    /// Content height of the containing block when it is definite, else
+    /// `INFINITE`: what percentage heights resolve against.
+    cb_height: Cell<f32>,
 }
 
 /// A placed float's margin box.
@@ -443,7 +453,7 @@ impl<'a> Context<'a> {
                 paint.push(DisplayItem::Control { node: node.id(), kind, value, x: 0.0, y: 0.0, width: rw, height: rh });
             }
             let w = width.unwrap_or(rw + frame_w).max(min_w).min(max_w.unwrap_or(f32::MAX));
-            let h = sizing.height.or_else(|| definite(style.height, self.viewport.height).filter(|_| !style.height.has_percent()).map(|h| if style.border_box { h } else { h + frame_h })).unwrap_or(rh + frame_h);
+            let h = sizing.height.or_else(|| definite(style.height, self.cb_height.get()).map(|h| if style.border_box { h } else { h + frame_h })).unwrap_or(rh + frame_h);
             let mut frag = Frag { w, h, ..Frag::default() };
             self.decorate(&mut frag, style);
             let origin = (border[3] + padding[3], border[0] + padding[0]);
@@ -493,9 +503,12 @@ impl<'a> Context<'a> {
             self.floats.borrow_mut().push(Vec::new());
             self.origin.set((0.0, 0.0));
         }
+        let base_h = self.cb_height.get();
         let explicit_h = sizing.height.map(|h| (h - frame_h).max(0.0)).or_else(|| {
-            definite(style.height, if style.height.has_percent() { INFINITE } else { 0.0 }).map(|h| if style.border_box { (h - frame_h).max(0.0) } else { h })
+            definite(style.height, base_h).map(|h| if style.border_box { (h - frame_h).max(0.0) } else { h })
         });
+        // Children's percentage heights resolve against this box's height.
+        self.cb_height.set(explicit_h.unwrap_or(INFINITE));
         let (content_h, extent, baseline) = match style.display {
             d if d.is_flex() => self.layout_flex(node, style, content_w, explicit_h, sizing.measure, &mut frag, content_x, content_y),
             d if d.is_grid() => self.layout_grid(node, style, content_w, explicit_h, sizing.measure, &mut frag, content_x, content_y),
@@ -503,6 +516,7 @@ impl<'a> Context<'a> {
             Display::TableRow => self.layout_row(node, style, content_w, sizing.measure, &mut frag, content_x, content_y),
             _ => self.layout_flow(node, style, content_w, sizing.measure, &mut frag, content_x, content_y),
         };
+        self.cb_height.set(base_h);
         let mut content_h = content_h;
         let mut extent = extent;
         if new_context {
@@ -518,8 +532,8 @@ impl<'a> Context<'a> {
         }
         let w = w.unwrap_or(0.0);
         let to_content_h = |h: f32| if style.border_box { (h - frame_h).max(0.0) } else { h };
-        let min_h = definite(style.min_height, 0.0).map(to_content_h).unwrap_or(0.0);
-        let max_h = definite(style.max_height, 0.0).map(to_content_h);
+        let min_h = definite(style.min_height, base_h).map(to_content_h).unwrap_or(0.0);
+        let max_h = definite(style.max_height, base_h).map(to_content_h);
         let mut h = explicit_h.unwrap_or(content_h).max(min_h);
         if let Some(max) = max_h {
             h = h.min(max);
@@ -851,7 +865,9 @@ impl<'a> Context<'a> {
     /// An absolutely positioned box, placed within its parent's padding box
     /// (`cb_w` x `cb_h`), or where it would have been when no inset is set.
     fn layout_absolute(&self, node: &Node, style: &Style, cb_w: f32, cb_h: f32, static_x: f32, static_y: f32) -> Frag {
+        let saved = self.cb_height.replace(cb_h);
         let laid = self.layout_box(node, style, cb_w, cb_w, Sizing::fill(), false);
+        self.cb_height.set(saved);
         let mut frag = laid.frag;
         let (l, r) = (definite(style.inset[3], cb_w), definite(style.inset[1], cb_w));
         let (t, b) = (definite(style.inset[0], cb_h), definite(style.inset[2], cb_h));
@@ -876,7 +892,7 @@ impl<'a> Context<'a> {
     fn replaced(&self, node: &Node, tag: &str, style: &Style, cb: f32, width: Option<f32>) -> Option<(f32, f32, Vec<DisplayItem>)> {
         let attr = |name: &str| node.get_attribute(name).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
         let css_w = width.or_else(|| definite(style.width, cb).map(|w| if style.border_box { (w - style.border[1] - style.border[3]).max(0.0) } else { w }));
-        let css_h = definite(style.height, 0.0).filter(|_| !style.height.has_percent());
+        let css_h = definite(style.height, self.cb_height.get());
         let text_style = style.text_style();
         let line = style.line_px();
         match tag {
@@ -2390,6 +2406,25 @@ mod tests {
     }
 
     #[test]
+    fn percentage_heights_resolve_against_definite_parents() {
+        let html = "<html><body><div class='box'><div class='half'></div><svg viewBox='0 0 40 10'><path d='M0 0h40v10z'/></svg></div><div class='auto'><div class='half'></div></div></body></html>";
+        let css = "body{margin:0} .box{height:200px} .half{height:50%;background:red} svg{height:10%;width:auto;display:block} .auto .half{background:blue}";
+        let items = render(html, css, 400.0);
+        let rects: Vec<(f32, Color)> = items.iter().filter_map(|i| match i {
+            DisplayItem::Rectangle { height, color, .. } => Some((*height, *color)),
+            _ => None,
+        }).collect();
+        assert!(rects.contains(&(100.0, Color::new(255, 0, 0, 255))), "{rects:?}");
+        // Under an auto-height parent the percentage behaves as auto.
+        assert!(rects.contains(&(0.0, Color::new(0, 0, 255, 255))), "{rects:?}");
+        let svg = items.iter().find_map(|i| match i {
+            DisplayItem::Vector { width, height, .. } => Some((*width, *height)),
+            _ => None,
+        });
+        assert_eq!(svg, Some((80.0, 20.0)));
+    }
+
+    #[test]
     fn grids_place_items_in_tracks_and_rows() {
         let html = "<html><body><div class='g'><p>A</p><p>B</p><p class='wide'>C</p><p>D</p></div></body></html>";
         let items = render(html, "body{margin:0} p{margin:0} .g{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px} .wide{grid-column:span 2 / span 2}", 210.0);
@@ -2518,4 +2553,3 @@ mod tests {
         assert_eq!(all[1].0, "  c");
     }
 }
-
