@@ -785,6 +785,13 @@
   ShadowRoot.prototype = Object.create(DocumentFragment.prototype);
   ShadowRoot.prototype.constructor = ShadowRoot;
   define(window, 'ShadowRoot', ShadowRoot);
+  // `window` inherits from Window.prototype, which reaches EventTarget, so
+  // `window instanceof Window` holds and library feature checks see the global.
+  function Window() { throw new TypeError('Illegal constructor'); }
+  Window.prototype = Object.create(EventTarget.prototype);
+  Window.prototype.constructor = Window;
+  try { Object.setPrototypeOf(window, Window.prototype); } catch (error) { /* keep the plain global */ }
+  define(window, 'Window', Window);
   ['UIEvent', 'MouseEvent', 'KeyboardEvent', 'FocusEvent', 'InputEvent', 'PointerEvent', 'TouchEvent',
     'WheelEvent', 'ErrorEvent', 'MessageEvent', 'PopStateEvent', 'HashChangeEvent', 'StorageEvent',
     'ProgressEvent', 'AnimationEvent', 'TransitionEvent', 'SubmitEvent', 'PageTransitionEvent'].forEach(function (name) {

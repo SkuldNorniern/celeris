@@ -385,3 +385,10 @@ fn tree_walkers_canvas_state_and_css_supports() {
         "true true false true",
     ]);
 }
+
+#[test]
+fn window_is_a_global_window_interface() {
+    let (mut engine, _root, rx) = fixture();
+    engine.run_script("console.log(typeof Window, window instanceof Window, window instanceof EventTarget, typeof Window.prototype.addEventListener);", "window.js").unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "function true true function");
+}

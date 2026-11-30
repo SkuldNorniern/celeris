@@ -1014,7 +1014,7 @@ fn percent_decode(text: &str) -> Vec<u8> {
 }
 
 /// Largest external script run; bigger ones are skipped.
-const MAX_EXTERNAL_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_EXTERNAL_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Most modules one module script's graph may load.
 const MAX_MODULES: usize = 2000;
