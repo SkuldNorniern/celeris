@@ -46,6 +46,13 @@ fn attributes_expose_named_and_indexed_entries() {
 }
 
 #[test]
+fn document_node_members_have_document_values() {
+    let (mut engine, _root, rx) = fixture();
+    engine.run_script("console.log(document.nodeType, document.nodeName, document.parentNode === null, document.parentElement === null, document.isConnected);", "docnode.js").unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "9 #document true true true");
+}
+
+#[test]
 fn invalid_receivers_and_arguments_throw_without_mutating() {
     let (mut engine, root, rx) = fixture();
     engine

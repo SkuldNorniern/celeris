@@ -680,8 +680,11 @@ impl DocumentHost {
     fn document_call(&self, binding: u32, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
         let root_id = self.root.borrow().id();
         match binding {
-            // A document has no owner document.
-            OWNER_DOCUMENT => Ok(Value::Null),
+            // A document has no owner document, parent or siblings.
+            OWNER_DOCUMENT | PARENT_NODE | PARENT_ELEMENT | NEXT_SIBLING | PREVIOUS_SIBLING | DATA_GET => Ok(Value::Null),
+            NODE_TYPE => Ok(Value::Int(9)),
+            NODE_NAME => Ok(Value::String("#document".to_string())),
+            IS_CONNECTED => Ok(Value::Bool(true)),
             GET_BY_ID => {
                 let id = string_argument(args, 0)?;
                 // An empty id attribute does not give an element an ID.
