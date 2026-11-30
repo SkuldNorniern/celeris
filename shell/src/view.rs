@@ -85,7 +85,11 @@ pub fn content_height(list: &DisplayList) -> f32 {
             DisplayItem::Rectangle { y, height, .. }
             | DisplayItem::Image { y, height, .. }
             | DisplayItem::Button { y, height, .. }
-            | DisplayItem::Link { y, height, .. } => *y + *height,
+            | DisplayItem::Link { y, height, .. }
+            | DisplayItem::RoundedBox { y, height, .. }
+            | DisplayItem::Vector { y, height, .. }
+            | DisplayItem::Control { y, height, .. } => *y + *height,
+            DisplayItem::Clip { .. } | DisplayItem::Unclip => 0.0,
         };
         max.max(bottom)
     })
@@ -282,6 +286,32 @@ fn paint_item(
             draw::outline(ctx, area, 1.0, color::BORDER)?;
             draw::centred(ctx, text, area, small, color::TEXT)
         }
+        // The reference shell draws boxes square and leaves vector art,
+        // clipping and control state to Rune.
+        DisplayItem::RoundedBox { x, y, width, height, fill, border, border_color, .. } => {
+            if !visible(*y, *height) {
+                return Ok(());
+            }
+            let area = Area::new(*x, *y, width.max(1.0), height.max(1.0));
+            if let Some(c) = fill {
+                let (r, g, b, alpha) = c.rgba();
+                draw::fill(ctx, area, Color::rgba(r, g, b, alpha))?;
+            }
+            if *border > 0.0 {
+                let (r, g, b, alpha) = border_color.rgba();
+                draw::outline(ctx, area, *border, Color::rgba(r, g, b, alpha))?;
+            }
+            Ok(())
+        }
+        DisplayItem::Control { x, y, width, height, value, .. } => {
+            if !visible(*y, *height) {
+                return Ok(());
+            }
+            let area = Area::new(*x, *y, width.max(1.0), height.max(1.0));
+            draw::outline(ctx, area, 1.0, color::BORDER)?;
+            draw::text(ctx, value, area.x + 4.0, area.y + 4.0, small, color::TEXT)
+        }
+        DisplayItem::Vector { .. } | DisplayItem::Clip { .. } | DisplayItem::Unclip => Ok(()),
     }
 }
 
