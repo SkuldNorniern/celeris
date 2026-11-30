@@ -282,6 +282,11 @@ impl Browser {
             ("input", "submit" | "image") | ("button", "submit" | "") => {
                 self.submit(node);
             }
+            ("label", _) => {
+                if let Some(control) = self.label_control(node) {
+                    self.activate(control);
+                }
+            }
             _ => {}
         }
         true
@@ -323,6 +328,17 @@ impl Browser {
         drop(root);
         page.requests.push(PageRequest::Navigate { url: url.to_string(), replace: false });
         true
+    }
+
+    /// The control a `<label>` names: its `for` target, else its first control.
+    fn label_control(&self, label: usize) -> Option<usize> {
+        let page = self.page.as_ref()?;
+        let root = page.root.borrow();
+        let label_node = find_node(&root, label)?;
+        match label_node.get_attribute("for") {
+            Some(target) => element_with_id(&root, target).filter(|found| is_labelable(found)).map(|found| found.id()),
+            None => first_labelable(label_node).map(|found| found.id()),
+        }
     }
 
     fn toggle_checked(&mut self, node: usize, set: Option<bool>) {
@@ -1494,6 +1510,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn label_click_activates_its_control() {
+        use crate::rendering::{ControlKind, DisplayItem};
+        fn tags(node: &dom::Node, tag: &str, out: &mut Vec<usize>) {
+            if node.is_element(tag) {
+                out.push(node.id());
+            }
+            for child in node.children() {
+                tags(child, tag, out);
+            }
+        }
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: cfg!(feature = "liora"),
+        }).unwrap();
+        let html = "<html><body><label for='a'>First</label><input type='checkbox' id='a'>            <label><input type='checkbox' id='b'>Second</label></body></html>";
+        let (frame, _) = browser.load_html(html, "https://fixture.invalid/labels").await.unwrap();
+        let checkboxes: Vec<usize> = frame.items().iter().filter_map(|item| match item {
+            DisplayItem::Control { node, kind: ControlKind::Checkbox, .. } => Some(*node),
+            _ => None,
+        }).collect();
+        assert_eq!(checkboxes.len(), 2);
+        let mut labels = Vec::new();
+        let checked = |browser: &super::Browser, node: usize| {
+            let page = browser.page.as_ref().unwrap();
+            let root = page.root.borrow();
+            find_node(&root, node).unwrap().get_attribute("checked").is_some()
+        };
+        {
+            let page = browser.page.as_ref().unwrap();
+            tags(&page.root.borrow(), "label", &mut labels);
+        }
+        assert_eq!(labels.len(), 2);
+        assert!(browser.activate(labels[0]));
+        assert!(checked(&browser, checkboxes[0]) && !checked(&browser, checkboxes[1]));
+        assert!(browser.activate(labels[1]));
+        assert!(checked(&browser, checkboxes[1]));
+    }
+
+    #[tokio::test]
     async fn reflow_retains_the_page_without_refetching_or_replaying_scripts() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1606,6 +1660,29 @@ fn find_node_mut(node: &mut dom::Node, id: usize) -> Option<&mut dom::Node> {
         return Some(node);
     }
     node.children_mut().iter_mut().find_map(|child| find_node_mut(child, id))
+}
+
+/// Controls a `<label>` can name.
+fn is_labelable(node: &dom::Node) -> bool {
+    let Some(tag) = node.tag_name() else { return false };
+    match tag.to_ascii_lowercase().as_str() {
+        "input" => !node.get_attribute("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+        "select" | "textarea" | "button" => true,
+        _ => false,
+    }
+}
+
+/// The element whose `id` attribute is `id`.
+fn element_with_id<'a>(node: &'a dom::Node, id: &str) -> Option<&'a dom::Node> {
+    if node.tag_name().is_some() && node.get_attribute("id") == Some(id) {
+        return Some(node);
+    }
+    node.children().iter().find_map(|child| element_with_id(child, id))
+}
+
+/// The first control inside `node`, in document order.
+fn first_labelable(node: &dom::Node) -> Option<&dom::Node> {
+    node.children().iter().find_map(|child| if is_labelable(child) { Some(child) } else { first_labelable(child) })
 }
 
 /// The `<form>` around `id`.
