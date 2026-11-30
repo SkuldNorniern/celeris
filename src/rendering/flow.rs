@@ -1769,6 +1769,7 @@ impl<'a> Context<'a> {
         struct Item {
             base: f32,
             min: f32,
+            max: f32,
             grow: f32,
             shrink: f32,
             margins: [f32; 4],
@@ -1792,11 +1793,9 @@ impl<'a> Context<'a> {
             } else {
                 (self.item_min_content(node, s, style) - margins[1] - margins[3]).min(base)
             };
-            let base = match definite(s.max_width, width) {
-                Some(m) => base.min(to_border(m)),
-                None => base,
-            };
-            sized.push(Item { base: base.max(min), min, grow: s.grow, shrink: s.shrink, margins, auto });
+            let max_w = definite(s.max_width, width).map(to_border).unwrap_or(f32::INFINITY);
+            let base = base.min(max_w);
+            sized.push(Item { base: base.max(min), min, max: max_w.max(min), grow: s.grow, shrink: s.shrink, margins, auto });
         }
         // Lines.
         let mut lines: Vec<std::ops::Range<usize>> = Vec::new();
@@ -1828,13 +1827,45 @@ impl<'a> Context<'a> {
             let mut sizes: Vec<f32> = line_items.iter().map(|i| i.base).collect();
             let mut free = if measure || width >= INFINITE { 0.0 } else { width - outer_sum - gaps };
             if free > 0.0 {
-                let total: f32 = line_items.iter().map(|i| i.grow).sum();
-                if total > 0.0 {
-                    for (size, item) in sizes.iter_mut().zip(line_items) {
-                        *size += free * item.grow / total.max(1.0);
+                // Grow; an item that reaches its max-width is frozen there and
+                // the rest share what it could not take.
+                let mut frozen: Vec<bool> = line_items.iter().map(|i| i.grow <= 0.0).collect();
+                for _ in 0..line_items.len() {
+                    let total: f32 = line_items.iter().zip(&frozen).filter(|(_, f)| !**f).map(|(i, _)| i.grow).sum();
+                    if total <= 0.0 || free <= 0.0 {
+                        break;
                     }
-                    free -= free * total.min(1.0);
+                    let share = free * total.min(1.0);
+                    let mut clamped = false;
+                    for ((size, item), f) in sizes.iter_mut().zip(line_items).zip(frozen.iter_mut()) {
+                        if *f {
+                            continue;
+                        }
+                        let wanted = *size + share * item.grow / total;
+                        if wanted > item.max {
+                            *size = item.max;
+                            *f = true;
+                            clamped = true;
+                        } else {
+                            *size = wanted;
+                        }
+                    }
+                    let outer: f32 = sizes.iter().zip(line_items).map(|(s, i)| s + i.margins[1] + i.margins[3]).sum();
+                    free = width - outer - gaps;
+                    if !clamped {
+                        // Grow factors under 1 leave part of the space free.
+                        break;
+                    }
+                    // Undo the unclamped items' growth; redistribute next round.
+                    for ((size, item), f) in sizes.iter_mut().zip(line_items).zip(&frozen) {
+                        if !*f {
+                            *size = item.base;
+                        }
+                    }
+                    let outer: f32 = sizes.iter().zip(line_items).map(|(s, i)| s + i.margins[1] + i.margins[3]).sum();
+                    free = width - outer - gaps;
                 }
+                free = free.max(0.0);
             } else if free < 0.0 {
                 let total: f32 = line_items.iter().map(|i| i.shrink * i.base).sum();
                 if total > 0.0 {
@@ -1862,7 +1893,13 @@ impl<'a> Context<'a> {
                 (0.0, 0.0)
             } else {
                 let n = laid.len() as f32;
-                match style.justify {
+                // `row-reverse` starts at the right.
+                let justify = match style.justify {
+                    Justify::Start if style.reverse => Justify::End,
+                    Justify::End if style.reverse => Justify::Start,
+                    other => other,
+                };
+                match justify {
                     Justify::Start => (0.0, 0.0),
                     Justify::End => (free, 0.0),
                     Justify::Center => (free / 2.0, 0.0),
@@ -2492,6 +2529,16 @@ mod tests {
         let items = render("<html><body><p>a <img src='x.png' width='30' height='10' style='display:inline'> b</p></body></html>", "body{margin:0} p{margin:0}", 400.0);
         assert!(items.iter().any(|i| matches!(i, DisplayItem::Image { width, height, .. } if *width == 30.0 && *height == 10.0)), "{items:?}");
         assert!(text_at(&items, "b").0 > text_at(&items, "a").0 + 30.0);
+    }
+
+    #[test]
+    fn flex_growth_stops_at_max_width_and_leaves_space_to_justify() {
+        let html = "<html><body><ul class='f'><li>A</li></ul><ul class='f r'><li>B</li><li>C</li></ul></body></html>";
+        let css = "body{margin:0} ul{margin:0;padding:0;list-style:none;display:flex;justify-content:center} li{flex:1 0 100px;max-width:200px} .r{flex-direction:row-reverse;justify-content:flex-start}";
+        let items = render(html, css, 600.0);
+        assert_eq!(text_at(&items, "A").0, 200.0);
+        // Reversed, packed from the right: C then B.
+        assert_eq!((text_at(&items, "C").0, text_at(&items, "B").0), (200.0, 400.0));
     }
 
     #[test]
