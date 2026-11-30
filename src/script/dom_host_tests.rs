@@ -32,6 +32,13 @@ fn lookup_preserves_identity_across_scripts_and_attribute_changes() {
 }
 
 #[test]
+fn document_owner_document_is_null() {
+    let (mut engine, _root, rx) = fixture();
+    engine.run_script("console.log(document.ownerDocument === null, (document.ownerDocument || document) === document);", "owner.js").unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "true true");
+}
+
+#[test]
 fn invalid_receivers_and_arguments_throw_without_mutating() {
     let (mut engine, root, rx) = fixture();
     engine
