@@ -1316,7 +1316,9 @@ impl<'a> Context<'a> {
                 }
                 let own_href = if tag == "a" { node.get_attribute("href") } else { None };
                 let href = own_href.or(href);
-                if style.display != Display::Inline || style.float {
+                // Replaced elements are atomic even when `display: inline`.
+                let replaced = matches!(tag.as_str(), "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" | "input" | "select" | "textarea" | "button" | "meter" | "progress");
+                if style.display != Display::Inline || style.float || replaced {
                     let laid = self.layout_box(node, &style, width, width, if measure { Sizing::measure() } else { Sizing::fill() }, true);
                     out.push(Atom::Box { laid, href: href.map(str::to_string), owners: owners.to_vec(), middle: style.vertical_middle });
                     return;
@@ -2483,6 +2485,13 @@ mod tests {
         assert!(red("b") && red("d") && !red("a"));
         // The element itself has no box: no margin or padding.
         assert_eq!(text_at(&items, "d").0, 0.0);
+    }
+
+    #[test]
+    fn inline_replaced_elements_stay_atomic() {
+        let items = render("<html><body><p>a <img src='x.png' width='30' height='10' style='display:inline'> b</p></body></html>", "body{margin:0} p{margin:0}", 400.0);
+        assert!(items.iter().any(|i| matches!(i, DisplayItem::Image { width, height, .. } if *width == 30.0 && *height == 10.0)), "{items:?}");
+        assert!(text_at(&items, "b").0 > text_at(&items, "a").0 + 30.0);
     }
 
     #[test]
