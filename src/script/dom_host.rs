@@ -72,6 +72,7 @@ const DATA_GET: u32 = 123;
 const DATA_SET: u32 = 124;
 const OWNER_DOCUMENT: u32 = 125;
 const IS_CONNECTED: u32 = 126;
+const ATTRIBUTE_NAMES: u32 = 127;
 const BODY: u32 = 200;
 const HEAD: u32 = 201;
 const DOCUMENT_ELEMENT: u32 = 202;
@@ -356,6 +357,7 @@ impl DocumentHost {
         child_members(heap, element_proto);
         methods(heap, element_proto, &[
             (GET_ATTRIBUTE, "getAttribute", 1),
+            (ATTRIBUTE_NAMES, "getAttributeNames", 0),
             (HAS_ATTRIBUTE, "hasAttribute", 1),
             (SET_ATTRIBUTE, "setAttribute", 2),
             (REMOVE_ATTRIBUTE, "removeAttribute", 1),
@@ -810,6 +812,7 @@ impl DocumentHost {
     fn node_call(&self, id: usize, binding: u32, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
         match binding {
             GET_ATTRIBUTE | HAS_ATTRIBUTE | SET_ATTRIBUTE | REMOVE_ATTRIBUTE => self.attribute_call(id, binding, args, heap),
+            ATTRIBUTE_NAMES => self.attribute_names(id, heap),
             INSERT_TEXT => self.insert_adjacent(id, args, heap, false),
             INSERT_HTML => self.insert_adjacent(id, args, heap, true),
             APPEND_CHILD => {
@@ -1135,6 +1138,22 @@ impl DocumentHost {
                 Ok(Value::Undefined)
             }
         }
+    }
+
+    /// `getAttributeNames()`: the element's attribute names, in source order.
+    fn attribute_names(&self, id: usize, heap: &mut Heap) -> Result<Value, Value> {
+        let names = self.with_forest(|forest| match forest.get_ref(id) {
+            Some(node) => match node.node_type() {
+                NodeType::Element { attributes, .. } => Ok(attributes.iter().map(|a| a.name.clone()).collect::<Vec<String>>()),
+                _ => Err(type_error("Illegal invocation")),
+            },
+            None => Err(type_error("Element no longer belongs to this document")),
+        })?;
+        let array = heap.alloc_array();
+        for name in names {
+            heap.array_push(array, Value::String(name));
+        }
+        Ok(Value::Array(array))
     }
 
     fn insert_adjacent(&self, id: usize, args: &[Value], heap: &mut Heap, html: bool) -> Result<Value, Value> {

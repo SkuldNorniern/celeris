@@ -237,4 +237,24 @@
   };
 
   document.readyState = 'loading';
+
+  // `attributes` as a NamedNodeMap-like object: indexed and named access to Attr-like objects.
+  var elementProto = document.createElement('div');
+  while (elementProto && !Object.prototype.hasOwnProperty.call(elementProto, 'getAttribute')) {
+    elementProto = Object.getPrototypeOf(elementProto);
+  }
+  Object.defineProperty(elementProto, 'attributes', {
+    configurable: true,
+    get: function () {
+      var names = this.getAttributeNames();
+      var map = { length: names.length };
+      for (var i = 0; i < names.length; i++) {
+        var value = this.getAttribute(names[i]);
+        var attr = { name: names[i], localName: names[i], nodeName: names[i], nodeValue: value, value: value, specified: true, nodeType: 2 };
+        map[i] = attr;
+        map[names[i]] = attr;
+      }
+      return map;
+    }
+  });
 })();

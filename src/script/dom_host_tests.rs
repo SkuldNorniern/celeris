@@ -39,6 +39,13 @@ fn document_owner_document_is_null() {
 }
 
 #[test]
+fn attributes_expose_named_and_indexed_entries() {
+    let (mut engine, _root, rx) = fixture();
+    engine.run_script("var p = document.getElementById('target'); p.setAttribute('data-x', '1'); console.log(p.getAttributeNames().join(','), p.attributes.length, p.attributes['data-x'].value, p.attributes[0].name, p.attributes.missing === undefined);", "attrs.js").unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "id,data-x 2 1 id true");
+}
+
+#[test]
 fn invalid_receivers_and_arguments_throw_without_mutating() {
     let (mut engine, root, rx) = fixture();
     engine
