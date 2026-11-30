@@ -162,6 +162,8 @@ pub(super) struct DocumentHost {
     class_lists: RefCell<HashMap<usize, usize>>,
     style_of: RefCell<HashMap<usize, usize>>,
     class_list_of: RefCell<HashMap<usize, usize>>,
+    /// `<script>` elements made by `createElement`: they run once inserted.
+    created_scripts: RefCell<Vec<usize>>,
 }
 
 /// The DOM interface prototypes node wrappers are created with.
@@ -531,6 +533,7 @@ impl DocumentHost {
             class_lists: RefCell::new(HashMap::new()),
             style_of: RefCell::new(HashMap::new()),
             class_list_of: RefCell::new(HashMap::new()),
+            created_scripts: RefCell::new(Vec::new()),
         }
     }
 
@@ -590,6 +593,11 @@ impl DocumentHost {
             // Custom elements (names with a hyphen) are HTMLElements.
             if tag.contains('-') { protos.html_element } else { protos.unknown }
         })
+    }
+
+    /// The `<script>` elements scripts have created, oldest first.
+    pub(super) fn created_scripts(&self) -> Vec<usize> {
+        self.created_scripts.borrow().clone()
     }
 
     /// Points `document.currentScript` at element `node`, or at null.
@@ -681,7 +689,11 @@ impl DocumentHost {
                 if tag.is_empty() || !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':') {
                     return Err(dom_exception(heap, "InvalidCharacterError", "Invalid tag name", 5));
                 }
-                Ok(self.create(element_node(&tag), heap))
+                let node = element_node(&tag);
+                if tag == "script" {
+                    self.created_scripts.borrow_mut().push(node.id());
+                }
+                Ok(self.create(node, heap))
             }
             CREATE_TEXT => Ok(self.create(Node::new(NodeType::Text(string_argument(args, 0)?)), heap)),
             CREATE_COMMENT => Ok(self.create(Node::new(NodeType::Comment(string_argument(args, 0)?)), heap)),

@@ -435,6 +435,7 @@ impl Browser {
             if let Err(e) = self.script.dom_content_loaded() {
                 log::warn!(target: "javascript", "Error firing DOMContentLoaded: {}", e);
             }
+            self.run_inserted_scripts(&shared_dom_root, base_uri.as_ref(), &mut prefetch).await;
         }
 
         // Use the shared DOM root for rendering (may have been modified by JS)
@@ -678,6 +679,55 @@ impl Browser {
         }
     }
 
+    /// Runs the `<script>` elements page scripts created and inserted (loaders
+    /// such as analytics and reCAPTCHA add their real code this way), in
+    /// document order, firing `load` or `error` at each. Scripts those add
+    /// run too, up to a limit.
+    async fn run_inserted_scripts(
+        &mut self,
+        root: &std::rc::Rc<std::cell::RefCell<dom::Node>>,
+        base_uri: Option<&crate::networking::Uri>,
+        prefetch: &mut prefetch::Prefetch,
+    ) {
+        const MAX_INSERTED_SCRIPTS: usize = 64;
+        let mut done = std::collections::HashSet::new();
+        for _ in 0..MAX_INSERTED_SCRIPTS {
+            let created = self.script.created_scripts();
+            let next = page_scripts(&root.borrow()).into_iter().find(|script| {
+                let node = script.node();
+                created.contains(&node) && !done.contains(&node)
+            });
+            let Some(script) = next else { break };
+            let node = script.node();
+            done.insert(node);
+            let ran = match script {
+                PageScript::Inline { source, label, .. } => {
+                    self.script.set_current_script(Some(node));
+                    if let Err(e) = self.script.run_script(&source, &format!("inserted {label}")) {
+                        self.report_script_error(&e);
+                    }
+                    true
+                }
+                PageScript::External { src, .. } => match base_uri {
+                    Some(base_uri) => {
+                        self.script.set_current_script(Some(node));
+                        self.run_external_script(&src, base_uri, prefetch).await
+                    }
+                    None => false,
+                },
+                PageScript::Module { src, source, label, .. } => match base_uri {
+                    Some(base_uri) => {
+                        self.run_module_script(src.as_deref(), source, &label, base_uri, prefetch).await;
+                        true
+                    }
+                    None => false,
+                },
+            };
+            self.script.set_current_script(None);
+            self.script.fire_event(node, if ran { "load" } else { "error" });
+        }
+    }
+
     /// Fetches a module script's graph and runs it. An inline module is
     /// named after the page, so its relative imports resolve against it.
     async fn run_module_script(
@@ -768,7 +818,7 @@ impl Browser {
         src: &str,
         base_uri: &crate::networking::Uri,
         prefetch: &mut prefetch::Prefetch,
-    ) {
+    ) -> bool {
         let resolved = match base_uri.resolve_reference(src) {
             Ok(u) => u,
             Err(e) => {
@@ -779,7 +829,7 @@ impl Browser {
                     base_uri,
                     e
                 );
-                return;
+                return false;
             }
         };
         debug!(target: "browser", "Loading external JavaScript from {}", resolved);
@@ -787,13 +837,13 @@ impl Browser {
             Ok(response) => response,
             Err(e) => {
                 log::warn!(target: "browser", "Failed to load external script {}: {}", resolved, e);
-                return;
+                return false;
             }
         };
         if let Some(reason) = unusable(&response, "javascript") {
             log::warn!(target: "browser", "Not running script {}: {}", resolved, reason);
             self.report_script_error(&format!("{resolved}: {reason}"));
-            return;
+            return false;
         }
         if response.body.len() > MAX_EXTERNAL_SCRIPT_BYTES {
             log::warn!(
@@ -802,7 +852,7 @@ impl Browser {
                 response.body.len(),
                 resolved
             );
-            return;
+            return false;
         }
         let script = String::from_utf8_lossy(&response.body);
         log::info!(target: "browser", "Executing external script from {} ({} bytes)", resolved, script.len());
@@ -810,6 +860,7 @@ impl Browser {
             log::warn!(target: "javascript", "External script error: {}", e);
             self.report_script_error(&e);
         }
+        true
     }
 }
 
@@ -926,6 +977,13 @@ enum PageScript {
 }
 
 impl PageScript {
+    /// The `<script>` element's node ID.
+    fn node(&self) -> usize {
+        match self {
+            Self::External { node, .. } | Self::Inline { node, .. } | Self::Module { node, .. } => *node,
+        }
+    }
+
     fn deferred(&self) -> bool {
         matches!(self, Self::External { deferred: true, .. } | Self::Module { .. })
     }
@@ -1188,6 +1246,29 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scripts_inserted_by_scripts_run_and_fire_load() {
+        let base = serve_slow_scripts(std::time::Duration::ZERO);
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let html = "<html><head><script>
+            var s = document.createElement('script');
+            s.src = '/loader.js';
+            s.onload = function () { console.log('loaded'); };
+            document.head.appendChild(s);
+            var detached = document.createElement('script');
+            detached.src = '/never.js';
+            var inline = document.createElement('script');
+            inline.textContent = 'console.log(\"inline\")';
+            document.head.appendChild(inline);
+        </script></head><body><div id='x'></div></body></html>";
+        browser.load_html(html, &format!("{base}/page")).await.unwrap();
+        let logs: Vec<String> = rx.try_iter().map(|(_, message)| message).collect();
+        // Inserted inline scripts run after the parser's, not at insertion yet.
+        assert_eq!(logs, ["loader", "loaded", "inline"]);
+    }
+
+    #[tokio::test]
     async fn images_load_after_the_page_with_their_sizes_and_bytes() {
         use std::io::{Read, Write};
         // A PNG header claiming 40 x 20 is all layout needs.

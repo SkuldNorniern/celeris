@@ -96,6 +96,14 @@ pub trait ScriptEngine {
         Vec::new()
     }
 
+    /// Fires a non-bubbling event (`load`, `error`) at a node.
+    fn fire_event(&mut self, _node: usize, _event_type: &str) {}
+
+    /// Node IDs of the `<script>` elements page scripts created.
+    fn created_scripts(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
     /// Fires a bubbling, cancelable event of `event_type` at a node, as the
     /// user doing it would. False if a listener called `preventDefault()`.
     fn dispatch_event(&mut self, _node: usize, _event_type: &str) -> bool {
@@ -387,6 +395,22 @@ mod liora_engine {
 
         fn take_page_requests(&mut self) -> Vec<super::PageRequest> {
             self.web.take_requests()
+        }
+
+        fn fire_event(&mut self, node: usize, event_type: &str) {
+            let Some(document) = self.document.clone() else { return };
+            let target = document.node_object(node, self.realm.heap_mut());
+            self.realm.set_global("__celeris_event_target", target);
+            self.realm.set_global("__celeris_event_type", Value::String(event_type.into()));
+            let script = "__celeris_fire(__celeris_event_target, __celeris_event_type, false);";
+            if let Err(error) = self.run_script(script, "element event") {
+                log::warn!(target: "javascript", "{error}");
+            }
+            self.realm.set_global("__celeris_event_target", Value::Undefined);
+        }
+
+        fn created_scripts(&self) -> Vec<usize> {
+            self.document.as_ref().map(|document| document.created_scripts()).unwrap_or_default()
         }
     }
 }
