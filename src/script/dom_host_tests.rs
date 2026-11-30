@@ -314,3 +314,25 @@ fn current_script_names_the_running_element() {
     assert_eq!(rx.try_recv().unwrap().1, "s app.js https://site.test/dir/app.js");
     assert_eq!(rx.try_recv().unwrap().1, "null");
 }
+
+#[test]
+fn legacy_event_creation_and_namespaced_elements() {
+    let (mut engine, _root, rx) = page("<html><body><div id='d'></div></body></html>");
+    engine.run_script(r#"
+        var d = document.getElementById('d');
+        var seen = [];
+        d.addEventListener('foo', function (e) { seen.push(e.type + ':' + e.bubbles + ':' + (e.detail || '')); });
+        document.body.addEventListener('foo', function () { seen.push('body'); });
+        var e = document.createEvent('Event');
+        e.initEvent('foo', true, true);
+        d.dispatchEvent(e);
+        var c = document.createEvent('CustomEvent');
+        c.initCustomEvent('foo', false, false, 'x');
+        d.dispatchEvent(c);
+        console.log(seen.join(' '), e instanceof Event, c instanceof CustomEvent);
+        var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        d.appendChild(svg);
+        console.log(d.firstChild === svg, d.children.length);
+    "#, "events.js").unwrap();
+    assert_eq!(logs(&rx), ["foo:true: body foo:false:x true true", "true 1"]);
+}

@@ -32,8 +32,42 @@
     this.detail = init && init.detail !== undefined ? init.detail : null;
   }
   CustomEvent.prototype = Object.create(Event.prototype);
+  CustomEvent.prototype.constructor = CustomEvent;
+  // The pre-constructor way to make events: document.createEvent + init*.
+  Event.prototype.initEvent = function (type, bubbles, cancelable) {
+    this.type = String(type);
+    this.bubbles = !!bubbles;
+    this.cancelable = !!cancelable;
+  };
+  CustomEvent.prototype.initCustomEvent = function (type, bubbles, cancelable, detail) {
+    this.initEvent(type, bubbles, cancelable);
+    this.detail = detail === undefined ? null : detail;
+  };
+  Event.prototype.composedPath = function () {
+    var path = [];
+    for (var node = this.target; node; node = node.parentNode) path.push(node);
+    if (path.length && path[path.length - 1] === document) path.push(window);
+    return path;
+  };
+  Event.prototype.isTrusted = false;
+  Event.prototype.eventPhase = 0;
+  Event.NONE = 0; Event.CAPTURING_PHASE = 1; Event.AT_TARGET = 2; Event.BUBBLING_PHASE = 3;
   window.Event = Event;
   window.CustomEvent = CustomEvent;
+  document.createEvent = function (kind) {
+    var name = String(kind);
+    if (/^customevents?$/i.test(name)) return new CustomEvent('');
+    var Ctor = window[name.replace(/s$/, '')];
+    var event = typeof Ctor === 'function' && Ctor.prototype instanceof Event ? new Ctor('') : new Event('');
+    return event;
+  };
+  // Namespaced elements are created by their local name; SVG keeps its case.
+  document.createElementNS = function (namespace, qualifiedName) {
+    var name = String(qualifiedName);
+    var local = name.indexOf(':') >= 0 ? name.slice(name.indexOf(':') + 1) : name;
+    var element = document.createElement(local);
+    return element;
+  };
 
   function addEventListener(type, listener, options) {
     if (!listener) return;
