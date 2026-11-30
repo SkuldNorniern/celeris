@@ -13,6 +13,8 @@ pub enum SelectorComponent {
     Descendant,
     Child,
     Adjacent,
+    /// `~`: any earlier sibling.
+    Sibling,
     PseudoClass(String), // :hover, :active, :first-child, etc.
     PseudoElement(String), // ::before, ::after
     Attribute(String, Option<String>), // [attr], [attr=value], [attr~=value], etc.

@@ -47,7 +47,7 @@ fn pseudo_target(selector: &Selector) -> Option<(Pseudo, Vec<SelectorComponent>)
     let components = &selector.components;
     let start = components
         .iter()
-        .rposition(|c| matches!(c, SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent))
+        .rposition(|c| matches!(c, SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent | SelectorComponent::Sibling))
         .map_or(0, |i| i + 1);
     let position = components[start..].iter().position(|c| match c {
         SelectorComponent::PseudoElement(name) | SelectorComponent::PseudoClass(name) => {
@@ -99,7 +99,7 @@ impl<'a> RuleIndex<'a> {
         let components = &selector.components;
         let start = components
             .iter()
-            .rposition(|c| matches!(c, SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent))
+            .rposition(|c| matches!(c, SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent | SelectorComponent::Sibling))
             .map_or(0, |i| i + 1);
         let right = &components[start..];
         let candidate = Candidate { selector, declarations, order, layer };
@@ -727,12 +727,96 @@ thread_local! {
 
 /// Whether a pseudo-class holds for `node`. User-action states (`:hover`,
 /// `:focus`, ...) never do on a page nobody interacts with yet.
-fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    let (head, argument) = match lower.split_once('(') {
-        Some((head, rest)) => (head, Some(rest.strip_suffix(')').unwrap_or(rest).trim())),
-        None => (lower.as_str(), None),
+/// A selector list, parsed once per thread.
+fn inner_selectors(text: &str) -> std::rc::Rc<Vec<Selector>> {
+    // Cloned out so nested `:not(:is(..))` can use the cache too.
+    INNER_SELECTORS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache
+            .entry(text.to_string())
+            .or_insert_with(|| {
+                super::parser::CssParser::new(format!("{text} {{}}"))
+                    .parse()
+                    .style_rules()
+                    .into_iter()
+                    .find_map(|rule| match rule {
+                        Rule::StyleRule { selectors, .. } => Some(selectors.clone()),
+                        _ => None,
+                    })
+                    .map(std::rc::Rc::new)
+                    .unwrap_or_default()
+            })
+            .clone()
+    })
+}
+
+/// The pseudo-class `:has()` arguments are anchored with: matches only the
+/// element `:has()` is being tested on.
+const HAS_ANCHOR: &str = "-celeris-has-anchor";
+
+thread_local! {
+    static HAS_ANCHOR_ID: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// `:has(<relative selectors>)`: whether an element relative to `node`
+/// (a descendant, or a later sibling for `+`/`~`) matches one of them.
+fn has(node: &Node, ancestors: &[&Node], argument: &str) -> bool {
+    let mut relative = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, c) in argument.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                relative.push(&argument[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    relative.push(&argument[start..]);
+    let anchored: Vec<String> = relative.iter().map(|r| format!(":{HAS_ANCHOR} {}", r.trim())).collect();
+    let selectors = inner_selectors(&anchored.join(", "));
+    let siblings_too = relative.iter().any(|r| r.trim_start().starts_with(['+', '~']));
+    let saved = HAS_ANCHOR_ID.with(|anchor| anchor.replace(Some(node.id())));
+    let mut path: Vec<&Node> = ancestors.to_vec();
+    let found = if siblings_too && let Some(parent) = ancestors.last() {
+        let later = parent.children().iter().skip_while(|c| c.id() != node.id()).skip(1);
+        later.into_iter().any(|sibling| any_matches(sibling, &mut path, &selectors))
+    } else {
+        false
+    } || {
+        path.push(node);
+        let found = node.children().iter().any(|child| any_matches(child, &mut path, &selectors));
+        path.pop();
+        found
     };
+    HAS_ANCHOR_ID.with(|anchor| anchor.set(saved));
+    found
+}
+
+/// Whether `node` or an element below it matches one of `selectors`.
+fn any_matches<'a>(node: &'a Node, path: &mut Vec<&'a Node>, selectors: &[Selector]) -> bool {
+    if !matches!(node.node_type(), NodeType::Element { .. }) {
+        return false;
+    }
+    if selectors.iter().any(|s| matches_selector(node, path, s)) {
+        return true;
+    }
+    path.push(node);
+    let found = node.children().iter().any(|child| any_matches(child, path, selectors));
+    path.pop();
+    found
+}
+
+fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
+    // Only the name is case-insensitive; class names in an argument are not.
+    let (head, argument) = match name.split_once('(') {
+        Some((head, rest)) => (head.to_ascii_lowercase(), Some(rest.strip_suffix(')').unwrap_or(rest).trim())),
+        None => (name.to_ascii_lowercase(), None),
+    };
+    let head = head.as_str();
     let siblings = || -> Vec<&Node> {
         ancestors
             .last()
@@ -759,7 +843,7 @@ fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
         "last-of-type" => position(true, true).is_some_and(|(i, _)| i == 1),
         "only-of-type" => position(true, false).is_some_and(|(_, n)| n == 1),
         "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
-            let Some(formula) = argument.and_then(|a| nth(a.split(" of ").next().unwrap_or(a))) else { return false };
+            let Some(formula) = argument.map(str::to_ascii_lowercase).and_then(|a| nth(a.split(" of ").next().unwrap_or(&a))) else { return false };
             position(head.ends_with("of-type"), head.contains("last")).is_some_and(|(i, _)| formula(i as i64))
         }
         "empty" => node.children().iter().all(|c| match c.node_type() {
@@ -777,25 +861,12 @@ fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
         "defined" | "scope" => true,
         "not" | "is" | "where" | "matches" | "-webkit-any" => {
             let Some(argument) = argument else { return false };
-            // Cloned out so nested `:not(:is(..))` can use the cache too.
-            let list = INNER_SELECTORS.with(|cache| {
-                let mut cache = cache.borrow_mut();
-                cache.entry(argument.to_string()).or_insert_with(|| {
-                    super::parser::CssParser::new(format!("{argument} {{}}"))
-                        .parse()
-                        .style_rules()
-                        .into_iter()
-                        .find_map(|rule| match rule {
-                            Rule::StyleRule { selectors, .. } => Some(selectors.clone()),
-                            _ => None,
-                        })
-                        .map(std::rc::Rc::new)
-                        .unwrap_or_default()
-                }).clone()
-            });
+            let list = inner_selectors(argument);
             let any = list.iter().any(|selector| matches_selector(node, ancestors, selector));
             if head == "not" { !any } else { any }
         }
+        "has" => argument.is_some_and(|argument| has(node, ancestors, argument)),
+        HAS_ANCHOR => HAS_ANCHOR_ID.with(|anchor| anchor.get() == Some(node.id())),
         _ => false,
     }
 }
@@ -837,7 +908,7 @@ fn matches_components(node: &Node, ancestors: &[&Node], components: &[SelectorCo
     let split = components.iter().rposition(|c| {
         matches!(
             c,
-            SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent
+            SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent | SelectorComponent::Sibling
         )
     });
     let right = split.map_or(components, |i| &components[i + 1..]);
@@ -863,6 +934,19 @@ fn matches_components(node: &Node, ancestors: &[&Node], components: &[SelectorCo
         SelectorComponent::Descendant => (0..ancestors.len())
             .rev()
             .any(|i| matches_components(ancestors[i], &ancestors[..i], &components[..split])),
+        SelectorComponent::Adjacent | SelectorComponent::Sibling => {
+            let Some(parent) = ancestors.last() else { return false };
+            let mut earlier: Vec<&Node> = parent
+                .children()
+                .iter()
+                .take_while(|c| c.id() != node.id())
+                .filter(|c| matches!(c.node_type(), NodeType::Element { .. }))
+                .collect();
+            if components[split] == SelectorComponent::Adjacent {
+                earlier = earlier.pop().into_iter().collect();
+            }
+            earlier.into_iter().any(|sibling| matches_components(sibling, ancestors, &components[..split]))
+        }
         _ => false,
     }
 }
@@ -1046,5 +1130,17 @@ mod pseudo_tests {
         assert_eq!(matched("li:is(.x, #c) { color: red }", html), ["b", "c"]);
         assert_eq!(matched("p:empty { color: red }", html), ["d"]);
         assert!(matched("li:hover { color: red }", html).is_empty());
+    }
+
+    #[test]
+    fn has_matches_relative_selectors_and_keeps_class_case() {
+        let html = "<html><body><section id='s1'><h1 id='h1'>A</h1><p>x</p></section><section id='s2'><h1 id='h2'>B</h1></section><div id='d' class='Big'><span class='Inner'></span></div><em id='e'></em></body></html>";
+        assert_eq!(matched("section:has(> h1 + *) { color: red }", html), ["s1"]);
+        assert_eq!(matched("section:not(:has(>h1+*)) > h1 { color: red }", html), ["h2"]);
+        assert_eq!(matched("div:has(.Inner) { color: red }", html), ["d"]);
+        assert_eq!(matched("div:has(+ em) { color: red }", html), ["d"]);
+        assert_eq!(matched("div:not(.Big) { color: red }", html), Vec::<String>::new());
+        assert!(matched("div:has(.inner) { color: red }", html).is_empty());
+        assert_eq!(matched("h1 + p { color: red } #d ~ em { color: red }", html), ["?", "e"]);
     }
 }

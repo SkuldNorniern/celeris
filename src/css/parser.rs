@@ -525,8 +525,8 @@ impl CssParser {
             let before_whitespace = self.position;
             self.consume_whitespace();
             if self.position != before_whitespace && !components.is_empty()
-                && !matches!(components.last(), Some(SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent))
-                && !matches!(self.peek_char(), '{' | ',' | '>' | '+' | '}') && !self.eof()
+                && !matches!(components.last(), Some(SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent | SelectorComponent::Sibling))
+                && !matches!(self.peek_char(), '{' | ',' | '>' | '+' | '~' | '}') && !self.eof()
             { components.push(SelectorComponent::Descendant); }
             if self.eof() || self.peek_char() == '{' || self.peek_char() == ',' {
                 break;
@@ -552,6 +552,10 @@ impl CssParser {
                 '+' => {
                     self.next_char();
                     components.push(SelectorComponent::Adjacent);
+                }
+                '~' => {
+                    self.next_char();
+                    components.push(SelectorComponent::Sibling);
                 }
                 ':' => {
                     self.next_char();
