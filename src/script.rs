@@ -293,6 +293,10 @@ mod liora_engine {
     /// Timers run after load, one task each; a page that keeps scheduling
     /// is cut off here.
     const TIMER_TASKS: usize = 1000;
+    /// Time one pump may spend running tasks; the rest waits for the next tick.
+    const TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+    /// A task that runs longer than this is reported (the watchdog).
+    const LONG_TASK: std::time::Duration = std::time::Duration::from_millis(200);
 
     /// A realm whose global object is also `window`, `self` and friends.
     fn page_realm() -> Realm {
@@ -344,18 +348,35 @@ mod liora_engine {
 
         /// Runs timers with `next` (one task each) until none is due or the
         /// task budget is spent; a throwing timer is logged and skipped.
-        fn drain_tasks(&mut self, next: &str) -> bool {
+        /// Runs `next` until it reports nothing more is due, or `budget` is spent (live pumps only).
+        fn drain_tasks(&mut self, next: &str, budget: Option<std::time::Duration>) -> bool {
+            let started = std::time::Instant::now();
             let mut ran = false;
             for _ in 0..TIMER_TASKS {
-                if let Err(error) = self.run_script(next, "timer") {
-                    log::warn!(target: "javascript", "{error}");
+                if budget.is_some_and(|budget| started.elapsed() > budget) {
+                    log::debug!(target: "javascript", "tick budget spent; the remaining tasks wait for the next tick");
+                    break;
                 }
+                self.run_timed(next, "timer");
                 if self.realm.get_global("__celeris_timer_ran") != Value::Bool(true) {
                     break;
                 }
                 ran = true;
             }
             ran
+        }
+
+        /// Runs `source` as one task, warning when it takes longer than `LONG_TASK`.
+        fn run_timed(&mut self, source: &str, origin: &str) -> std::time::Duration {
+            let started = std::time::Instant::now();
+            if let Err(error) = self.run_script(source, origin) {
+                log::warn!(target: "javascript", "{error}");
+            }
+            let took = started.elapsed();
+            if took > LONG_TASK {
+                log::warn!(target: "javascript", "a {origin} task ran for {} ms", took.as_millis());
+            }
+            took
         }
     }
 
@@ -507,7 +528,7 @@ mod liora_engine {
             }
             // Zero-delay tasks queued while the scripts ran (a message posted by
             // React, say) are delivered before DOMContentLoaded, as in a browser.
-            self.drain_tasks(IMMEDIATE_TIMER);
+            self.drain_tasks(IMMEDIATE_TIMER, None);
             for task in LOADED {
                 self.run_script(task, "page load events")?;
             }
@@ -516,14 +537,14 @@ mod liora_engine {
         }
 
         fn run_tasks(&mut self) -> bool {
-            self.drain_tasks(NEXT_TIMER)
+            self.drain_tasks(NEXT_TIMER, None)
         }
 
         fn pump_due(&mut self) -> bool {
             if self.document.is_none() {
                 return false;
             }
-            let timers = self.drain_tasks(DUE_TIMER);
+            let timers = self.drain_tasks(DUE_TIMER, Some(TICK_BUDGET));
             let sockets = self.run_script("__celeris_ws_ran = __celeris_ws_dispatch();", "websocket").is_ok() && self.realm.get_global("__celeris_ws_ran") == Value::Bool(true);
             let workers = self.web.workers_pending() && self.run_script("__celeris_worker_dispatch_events();", "worker").is_ok();
             let fetched = self.web.fetches_pending() && self.run_script("__celeris_fetch_dispatch();", "fetch").is_ok();

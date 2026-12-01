@@ -1679,6 +1679,32 @@ mod tests {
         assert!(browser.take_page_requests().is_empty());
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_pump_spends_a_tick_budget_and_the_rest_waits() {
+        let html = "<html><body><script>var ran = 0; for (var i = 0; i < 30; i++) { setTimeout(function () { var t = Date.now(); while (Date.now() - t < 10) {} ran++; }, 6000); }</script></body></html>";
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(html, "https://example.test/page").await.unwrap();
+        // Due after the load's drain: the first pump runs only part of them.
+        browser.evaluate_script("console.log('ran ' + ran);", "probe").unwrap();
+        let first = rx.try_iter().last().map(|(_, m)| m).unwrap_or_default();
+        let ran_first: usize = first.strip_prefix("ran ").and_then(|n| n.parse().ok()).unwrap_or(0);
+        assert_eq!(ran_first, 0);
+        let mut pumps = 0;
+        for _ in 0..400 {
+            browser.pump();
+            pumps += 1;
+            browser.evaluate_script("console.log('ran ' + ran);", "probe").unwrap();
+            let done = rx.try_iter().last().map(|(_, m)| m).unwrap_or_default() == "ran 30";
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(pumps > 1, "the tasks should not all fit in one pump: {pumps} pump(s)");
+    }
+
     #[tokio::test]
     async fn scripts_inserted_by_scripts_run_and_fire_load() {
         let base = serve_slow_scripts(std::time::Duration::ZERO);
