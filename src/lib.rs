@@ -1669,7 +1669,6 @@ mod tests {
         browser.load_html(html, &format!("{base}/page")).await.unwrap();
         for _ in 0..5 { browser.pump(); }
         let first: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
-        eprintln!("FRAMEDBG {first:?}"); let dbg = browser.reflow().unwrap(); eprintln!("FRAMEDBG texts {:?}", dbg.items().iter().filter_map(|i| match i { crate::rendering::DisplayItem::Text { content, .. } => Some(content.clone()), _ => None }).collect::<Vec<_>>());
         assert!(first.contains(&format!("frame at {base}/dir/inner")), "{first:?}");
         let list = browser.reflow().unwrap();
         let frame = list.hits().iter().find(|h| h.width == 200.0 && h.height == 50.0).copied().expect("frame region");
