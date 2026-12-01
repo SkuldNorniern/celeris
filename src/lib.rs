@@ -1387,6 +1387,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn custom_elements_upgrade_and_run_their_callbacks() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let html = "<html><body><x-old id='a' data-x='1'></x-old><script>
+            class XOld extends HTMLElement {
+              static get observedAttributes() { return ['data-x']; }
+              constructor() { super(); console.log('ctor ' + this.id); }
+              connectedCallback() { console.log('connected ' + this.id); }
+              attributeChangedCallback(name, before, after) { console.log('attr ' + name + ' ' + before + ' ' + after); }
+            }
+            customElements.define('x-old', XOld);
+            console.log(customElements.get('x-old') === XOld);
+            var made = document.createElement('x-old');
+            made.id = 'b';
+            made.setAttribute('data-x', '2');
+            document.body.appendChild(made);
+        </script></body></html>";
+        browser.load_html(html, "https://example.test/page").await.unwrap();
+        let logs: Vec<String> = rx.try_iter().map(|(_, message)| message).collect();
+        assert_eq!(
+            logs,
+            ["ctor a", "attr data-x null 1", "connected a", "true", "ctor ", "attr data-x null 2", "connected b"]
+        );
+    }
+
+    #[tokio::test]
     async fn images_load_after_the_page_with_their_sizes_and_bytes() {
         use std::io::{Read, Write};
         // A PNG header claiming 40 x 20 is all layout needs.

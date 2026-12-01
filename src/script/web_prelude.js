@@ -751,12 +751,161 @@
     },
     escape: function (text) { return String(text).replace(/([^\w-])/g, '\\$1'); }
   });
-  define(window, 'customElements', {
-    __defined: {},
-    define: function (name, ctor) { this.__defined[name] = ctor; },
-    get: function (name) { return this.__defined[name]; },
-    whenDefined: function () { return Promise.resolve(); },
-    upgrade: function () {}
+  // ---- Custom elements ---------------------------------------------------
+  // A definition is upgraded onto the elements already in the page and onto
+  // every element created or inserted later. `HTMLElement` becomes a
+  // callable constructor that returns the element being upgraded, so
+  // `class X extends HTMLElement { constructor() { super(); } }` works.
+  var customRegistry = {};
+  var customWaiting = {};
+  var pendingUpgrade = null;
+  var htmlElementProto = window.HTMLElement.prototype;
+  function HTMLElement() {
+    if (!pendingUpgrade) throw new TypeError('Illegal constructor');
+    var element = pendingUpgrade;
+    pendingUpgrade = null;
+    return element;
+  }
+  HTMLElement.prototype = htmlElementProto;
+  htmlElementProto.constructor = HTMLElement;
+  window.HTMLElement = HTMLElement;
+
+  function isCustomName(name) {
+    return /^[a-z][a-z0-9._]*-[a-z0-9._-]*$/.test(name);
+  }
+  function customMark(element) {
+    return element.__celerisCustom === true;
+  }
+  function reportCustom(error) {
+    console.error('Uncaught ' + (error && error.message ? error.name + ': ' + error.message : String(error)));
+  }
+  function callCustom(element, name, args) {
+    if (typeof element[name] !== 'function') return;
+    try { element[name].apply(element, args); } catch (error) { reportCustom(error); }
+  }
+
+  // Runs the constructor against `element`, then its attribute callbacks for
+  // the observed attributes it already has, then its connected callback.
+  function upgradeElement(element, entry) {
+    if (customMark(element)) return;
+    Object.defineProperty(element, '__celerisCustom', { value: true, configurable: true });
+    Object.defineProperty(element, '__celerisEntry', { value: entry, configurable: true });
+    Object.setPrototypeOf(element, entry.ctor.prototype);
+    pendingUpgrade = element;
+    try {
+      new entry.ctor();
+    } catch (error) {
+      reportCustom(error);
+    } finally {
+      pendingUpgrade = null;
+    }
+    for (var i = 0; i < entry.observed.length; i++) {
+      var value = element.getAttribute(entry.observed[i]);
+      if (value !== null) callCustom(element, 'attributeChangedCallback', [entry.observed[i], null, value]);
+    }
+    if (element.isConnected) callCustom(element, 'connectedCallback', []);
+  }
+  function entryFor(element) {
+    return element && element.nodeType === 1 ? customRegistry[String(element.tagName).toLowerCase()] : undefined;
+  }
+  // Upgrades every defined element in `root`'s subtree, root included.
+  function upgradeTree(root) {
+    if (!root || root.nodeType !== 1) return;
+    var entry = entryFor(root);
+    if (entry) upgradeElement(root, entry);
+    var all = root.querySelectorAll('*');
+    for (var i = 0; i < all.length; i++) {
+      var inner = entryFor(all[i]);
+      if (inner) upgradeElement(all[i], inner);
+    }
+  }
+  // Connected and disconnected callbacks for the upgraded elements of a subtree.
+  function connectionTree(root, connected) {
+    if (!root || root.nodeType !== 1) return;
+    var nodes = [root].concat(Array.prototype.slice.call(root.querySelectorAll('*')));
+    for (var i = 0; i < nodes.length; i++) {
+      if (customMark(nodes[i])) callCustom(nodes[i], connected ? 'connectedCallback' : 'disconnectedCallback', []);
+    }
+  }
+
+  var customElements = {
+    define: function (name, ctor) {
+      name = String(name);
+      if (typeof ctor !== 'function') throw new TypeError('The constructor must be a function');
+      if (!isCustomName(name)) throw new SyntaxError("'" + name + "' is not a valid custom element name");
+      if (customRegistry[name]) throw new Error("'" + name + "' has already been defined as a custom element");
+      var observed = ctor.observedAttributes ? Array.prototype.slice.call(ctor.observedAttributes).map(String) : [];
+      var entry = { name: name, ctor: ctor, observed: observed };
+      customRegistry[name] = entry;
+      var waiting = customWaiting[name] || [];
+      delete customWaiting[name];
+      var existing = document.querySelectorAll(name);
+      for (var i = 0; i < existing.length; i++) upgradeElement(existing[i], entry);
+      for (var j = 0; j < waiting.length; j++) waiting[j](ctor);
+    },
+    get: function (name) {
+      var entry = customRegistry[String(name)];
+      return entry ? entry.ctor : undefined;
+    },
+    whenDefined: function (name) {
+      name = String(name);
+      if (customRegistry[name]) return Promise.resolve(customRegistry[name].ctor);
+      return new Promise(function (resolve) {
+        (customWaiting[name] = customWaiting[name] || []).push(resolve);
+      });
+    },
+    upgrade: function (root) { upgradeTree(root); }
+  };
+  define(window, 'customElements', customElements);
+
+  // Creation: a defined name is upgraded as soon as the element exists.
+  var nativeCreateElement = document.createElement;
+  document.createElement = function (name) {
+    var element = nativeCreateElement.apply(this, arguments);
+    var entry = customRegistry[String(name).toLowerCase()];
+    if (entry) upgradeElement(element, entry);
+    return element;
+  };
+
+  // Insertion and removal drive the connected and disconnected callbacks.
+  var nodeProto = window.Node.prototype;
+  ['appendChild', 'insertBefore', 'replaceChild'].forEach(function (method) {
+    var native = nodeProto[method];
+    if (typeof native !== 'function') return;
+    nodeProto[method] = function (child) {
+      var fragmentChildren = child && child.nodeType === 11 ? Array.prototype.slice.call(child.childNodes) : null;
+      var result = native.apply(this, arguments);
+      if (Object.keys(customRegistry).length) {
+        if (fragmentChildren) fragmentChildren.forEach(upgradeTree);
+        else upgradeTree(child);
+        connectionTree(child, true);
+      }
+      return result;
+    };
+  });
+  var nativeRemoveChild = nodeProto.removeChild;
+  if (typeof nativeRemoveChild === 'function') {
+    nodeProto.removeChild = function (child) {
+      if (Object.keys(customRegistry).length) connectionTree(child, false);
+      return nativeRemoveChild.apply(this, arguments);
+    };
+  }
+
+  // Attribute changes reach attributeChangedCallback for observed names.
+  var elementProto = window.Element.prototype;
+  ['setAttribute', 'removeAttribute'].forEach(function (method) {
+    var native = elementProto[method];
+    if (typeof native !== 'function') return;
+    elementProto[method] = function (name) {
+      var key = String(name).toLowerCase();
+      var before = customMark(this) ? this.getAttribute(key) : null;
+      var result = native.apply(this, arguments);
+      if (customMark(this) && this.__celerisEntry.observed.indexOf(key) >= 0) {
+        var after = method === 'setAttribute' ? this.getAttribute(key) : null;
+        if (before !== after) callCustom(this, 'attributeChangedCallback', [key, before, after]);
+      }
+      return result;
+    };
   });
   // ---- Shadow DOM and template contents ----------------------------------
   // A shadow root is a `celeris-shadow-root` element child of its host. The
