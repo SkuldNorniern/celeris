@@ -1903,8 +1903,16 @@ impl<'a> Context<'a> {
                 laid.push(self.flex_item(node, s, style, width, sizing));
             }
             let mut cross = laid.iter().map(|l| l.frag.h + l.margin[0] + l.margin[2]).fold(0.0f32, f32::max);
-            if line_count == 1 && let Some(h) = height {
-                cross = cross.max(h);
+            if line_count == 1 {
+                // A single line fills the container's definite height, or its min-height.
+                let pad = resolve_edges(&style.padding, width);
+                let frame_v = pad[0] + pad[2] + style.border[0] + style.border[2];
+                let min_h = definite(style.min_height, 0.0)
+                    .map(|h| if style.border_box { (h - frame_v).max(0.0) } else { h })
+                    .filter(|h| *h > 0.0);
+                if let Some(h) = height.or(min_h) {
+                    cross = cross.max(h);
+                }
             }
             // Main axis: auto margins take free space first.
             let autos: usize = line_items.iter().map(|i| usize::from(i.auto[1]) + usize::from(i.auto[3])).sum();
@@ -2576,6 +2584,20 @@ mod tests {
         let min = render(html, "body{margin:0} p{margin:0} .c{display:flex;flex-direction:column;justify-content:center;min-height:60px}", 300.0);
         assert!(text_y(&fixed) > 15.0, "{}", text_y(&fixed));
         assert_eq!(text_y(&min), text_y(&fixed));
+    }
+
+    #[test]
+    fn single_flex_line_centers_items_within_min_height() {
+        let items = render("<html><body><button class='b'><span>Search</span></button></body></html>",
+            "body{margin:0} .b{display:inline-flex;align-items:center;min-height:32px;box-sizing:border-box;border:1px solid #888;padding:0 11px;font-size:14px;font-weight:700;line-height:normal}", 400.0);
+        let (_, y) = texts(&items).into_iter().find(|(c, _, _)| c == "Search").map(|(_, _, y)| ("Search".to_string(), y)).expect("label");
+        let top = items.iter().find_map(|i| match i {
+            DisplayItem::RoundedBox { y, height, border, .. } if *height == 32.0 => Some((*y, *border)),
+            _ => None,
+        }).expect("button box");
+        let line = 16.8;
+        let centered = top.0 + top.1 + (32.0 - 2.0 * top.1 - line) / 2.0;
+        assert!((y - centered).abs() < 2.0, "label y {y}, expected about {centered}");
     }
 
     #[test]
