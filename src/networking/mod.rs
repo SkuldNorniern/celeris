@@ -59,8 +59,8 @@ impl NetworkManager {
         let mut last_error = None;
         
         for attempt in 0..MAX_RETRIES {
-            match self.fetch_with_pool(url).await {
-                Ok((response, redirected)) => {
+            match self.fetch_hops(&OutgoingRequest::get(url)).await {
+                Ok((response, _, redirected)) => {
                     if !redirected {
                         self.cache.lock().await.insert(url, &response);
                     }
@@ -83,36 +83,44 @@ impl NetworkManager {
         Err(last_error.unwrap())
     }
 
-    /// Follows redirects. Each hop sends the cookies for its own URL and
-    /// keeps the cookies its response sets, as login redirects need.
-    /// Also says whether any redirect was followed.
-    async fn fetch_with_pool(&self, url: &str) -> Result<(http::Response, bool), NetworkError> {
+    /// Sends `spec`, following redirects when it asks to. Each hop sends the
+    /// cookies for its own URL (when credentials are on) and keeps the cookies
+    /// its response sets. Returns the response, the URL it came from and
+    /// whether any redirect was followed.
+    async fn fetch_hops(&self, spec: &OutgoingRequest) -> Result<(http::Response, String, bool), NetworkError> {
         const MAX_REDIRECTS: usize = 10;
-        let mut current = url.to_string();
+        let mut method = spec.method.clone();
+        let mut body = spec.body.clone();
+        let mut current = spec.url.clone();
 
         for hop in 0..MAX_REDIRECTS {
             let uri = Uri::parse(&current)?;
-            let cookie_header = self.jar().get_cookie_header(&current);
+            let cookie_header = if spec.credentials { self.jar().get_cookie_header(&current) } else { None };
             let (mut connection, reused) = self.pool.get(&uri).await?;
 
             let mut builder = http::Request::new()
-                .method(http::Method::GET)
+                .method(http::Method::from_name(&method))
                 .uri(uri.request_target())
                 .header("Host", &host_header(&uri))
                 .header("Connection", "keep-alive")
                 .header("User-Agent", user_agent::user_agent())
-                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("Accept", "*/*")
                 .header("Accept-Encoding", "gzip, deflate, identity")
                 .header("Accept-Language", user_agent::accept_language());
-
+            for (name, value) in &spec.headers {
+                builder = builder.header(name.as_str(), value.as_str());
+            }
             if let Some(cookies) = cookie_header.as_deref() {
                 if !cookies.is_empty() {
                     builder = builder.header("Cookie", cookies);
                 }
             }
+            if !body.is_empty() || matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
+                builder = builder.header("Content-Length", body.len().to_string());
+            }
 
-            let request = builder.build()?;
-            
+            let request = builder.body(body.clone()).build()?;
+
             let response = match send(&mut connection, &request).await {
                 Ok(response) => response,
                 // An idle pooled connection the server already closed:
@@ -127,19 +135,75 @@ impl NetworkManager {
             if connection.is_keep_alive() {
                 self.pool.put(&uri, connection).await;
             }
-            self.jar().extract_cookies(&current, &response.headers);
+            if spec.credentials {
+                self.jar().extract_cookies(&current, &response.headers);
+            }
 
-            if is_redirect_status(response.status.code) {
-                if let Some(location) = response.headers.get("location") {
-                    current = uri.resolve_reference(location)?;
+            let code = response.status.code;
+            if is_redirect_status(code) {
+                if let Some(location) = response.headers.get("location").cloned() {
+                    if !spec.follow_redirects {
+                        return Ok((response, current, false));
+                    }
+                    let next = uri.resolve_reference(&location)?;
+                    // 303 always becomes GET; 301 and 302 turn a POST into GET.
+                    let becomes_get = code == 303 || (matches!(code, 301 | 302) && method == "POST");
+                    if becomes_get {
+                        method = "GET".to_string();
+                        body.clear();
+                    }
+                    current = next;
                     continue;
                 }
             }
-            return Ok((response, hop > 0));
+            return Ok((response, current, hop > 0));
         }
 
         Err(NetworkError::TooManyRedirects)
     }
+
+    /// Sends a request a page made: any method, headers and body. Responses
+    /// are not cached.
+    pub async fn send_request(&self, spec: &OutgoingRequest) -> Result<Fetched, NetworkError> {
+        let (response, url, redirected) = self.fetch_hops(spec).await?;
+        Ok(Fetched { response, url, redirected })
+    }
+}
+
+/// A request a page makes: method, headers and body, with the page's choices
+/// for redirects and credentials.
+#[derive(Debug, Clone)]
+pub struct OutgoingRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// Follow redirects; otherwise the 3xx response itself is returned.
+    pub follow_redirects: bool,
+    /// Send and keep cookies.
+    pub credentials: bool,
+}
+
+impl OutgoingRequest {
+    /// A page-navigation style GET, as `fetch` of a plain URL sends.
+    pub fn get(url: &str) -> Self {
+        Self {
+            method: "GET".to_string(),
+            url: url.to_string(),
+            headers: vec![("Accept".to_string(), "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".to_string())],
+            body: Vec::new(),
+            follow_redirects: true,
+            credentials: true,
+        }
+    }
+}
+
+/// What a request got back.
+pub struct Fetched {
+    pub response: http::Response,
+    /// The URL the response came from, after redirects.
+    pub url: String,
+    pub redirected: bool,
 }
 
 #[cfg(test)]

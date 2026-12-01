@@ -23,12 +23,33 @@ pub struct Request {
 #[derive(Debug, Clone)]
 pub struct Headers(HashMap<String, Vec<String>>);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Method {
     GET,
     POST,
     HEAD,
-    // Add more as needed
+    /// Any other method, by its name (PUT, PATCH, DELETE, OPTIONS, ...).
+    Other(String),
+}
+
+impl Method {
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "GET" => Method::GET,
+            "POST" => Method::POST,
+            "HEAD" => Method::HEAD,
+            other => Method::Other(other.to_string()),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Method::GET => "GET",
+            Method::POST => "POST",
+            Method::HEAD => "HEAD",
+            Method::Other(name) => name,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -52,11 +73,7 @@ impl Request {
         let mut request = Vec::new();
 
         // Request line
-        let method = match self.method {
-            Method::GET => "GET",
-            Method::POST => "POST",
-            Method::HEAD => "HEAD",
-        };
+        let method = self.method.name();
 
         let version = match self.version {
             Version::Http10 => "HTTP/1.0",
@@ -109,6 +126,11 @@ impl RequestBuilder {
 
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.insert(name.into(), value.into());
+        self
+    }
+
+    pub fn body(mut self, body: Vec<u8>) -> Self {
+        self.body = body;
         self
     }
 

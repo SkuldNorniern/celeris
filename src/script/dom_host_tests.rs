@@ -935,3 +935,29 @@ fn fetch_answers_with_a_response_whose_body_is_a_stream() {
     assert_eq!(next_log_while_pumping(&mut engine, &rx), "chunk hello fetch");
     assert_eq!(next_log_while_pumping(&mut engine, &rx), "done");
 }
+
+#[test]
+fn blobs_files_and_form_data_hold_their_bytes() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var blob = new Blob(['ab', new Uint8Array([99])], { type: 'Text/Plain' });
+var file = new File(['xyz'], 'note.txt', { type: 'text/plain' });
+var form = new FormData();
+form.append('name', 'value');
+form.append('upload', file);
+console.log('blob ' + blob.size + ' ' + blob.type + ' ' + file.name + ' ' + (form.get('upload') instanceof File) + ' ' + form.getAll('name').length);
+blob.text().then(function (t) { console.log('text ' + t + ' ' + blob.slice(1, 3).size); });
+var reader = new FileReader();
+reader.onload = function () { console.log('read ' + reader.result); };
+reader.readAsText(file);
+console.log('url ' + URL.createObjectURL(file).indexOf('blob:') + ' ' + [].concat(Array.from(form.keys())).join('|'));"##,
+            "blobs.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "blob 3 text/plain note.txt true 1");
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "url 0 name|upload");
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "text abc 2");
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "read xyz");
+}

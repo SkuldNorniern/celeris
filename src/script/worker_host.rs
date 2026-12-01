@@ -4,7 +4,7 @@
 //! encodes; the worker fetches its own scripts, with `data:` URLs read in place.
 
 use crate::indexed_db::json_string;
-use crate::networking::NetworkManager;
+use crate::networking::{NetworkManager, OutgoingRequest};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -226,6 +226,20 @@ fn resolve_import(base: &str, import: &str) -> String {
     }
 }
 
+/// The runtime every request runs on. Pooled connections belong to the runtime
+/// that opened them, so requests share one that lives as long as the process.
+fn request_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("celeris-requests")
+            .enable_all()
+            .build()
+            .expect("the request runtime starts")
+    })
+}
+
 /// The text at `url` for a script: the body of a successful response.
 pub fn fetch_text(url: &str, network: Option<&NetworkManager>) -> Result<String, String> {
     let (status, body) = fetch_bytes(url, network)?;
@@ -241,30 +255,39 @@ pub fn fetch_bytes(url: &str, network: Option<&NetworkManager>) -> Result<(u16, 
         return data_url_text(data).map(|text| (200, text.into_bytes()));
     }
     let manager = network.ok_or_else(|| "NetworkError: scripts cannot be fetched here".to_string())?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("NetworkError: {error}"))?;
-    let response = runtime
+    let response = request_runtime()
         .block_on(manager.fetch(url))
         .map_err(|error| format!("NetworkError: {error:?}"))?;
     Ok((response.status.code, response.body))
 }
 
-/// Fetches started by a page: each runs on its own thread, and its result is
-/// reported on the next pump.
+/// A finished request: what the page sees of the response.
+pub struct FetchOutcome {
+    pub status: u16,
+    pub status_text: String,
+    pub url: String,
+    pub redirected: bool,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+type Reported = (u32, Result<FetchOutcome, String>);
+
+/// Requests a page makes. A request is built up by id (URL, method, headers,
+/// body), then sent on its own thread; its outcome is reported on the next pump.
 pub struct Fetches {
     next: u32,
     network: Option<Arc<NetworkManager>>,
-    tx: Sender<(u32, Result<(u16, Vec<u8>), String>)>,
-    rx: Receiver<(u32, Result<(u16, Vec<u8>), String>)>,
-    results: RefCell<Vec<(u32, Result<(u16, Vec<u8>), String>)>>,
+    tx: Sender<Reported>,
+    rx: Receiver<Reported>,
+    results: RefCell<Vec<Reported>>,
+    building: BTreeMap<u32, OutgoingRequest>,
 }
 
 impl Default for Fetches {
     fn default() -> Self {
         let (tx, rx) = channel();
-        Self { next: 0, network: None, tx, rx, results: RefCell::new(Vec::new()) }
+        Self { next: 0, network: None, tx, rx, results: RefCell::new(Vec::new()), building: BTreeMap::new() }
     }
 }
 
@@ -273,22 +296,40 @@ impl Fetches {
         self.network = Some(network);
     }
 
-    /// Starts a GET of `url`; its id.
-    pub fn start(&mut self, url: String) -> u32 {
+    /// Starts a request to `url`; its id until it is sent.
+    pub fn begin(&mut self, url: String, method: String, follow_redirects: bool, credentials: bool) -> u32 {
         self.next += 1;
-        let id = self.next;
+        let spec = OutgoingRequest { method, url, headers: Vec::new(), body: Vec::new(), follow_redirects, credentials };
+        self.building.insert(self.next, spec);
+        self.next
+    }
+
+    pub fn header(&mut self, id: u32, name: String, value: String) {
+        if let Some(spec) = self.building.get_mut(&id) {
+            spec.headers.push((name, value));
+        }
+    }
+
+    pub fn body(&mut self, id: u32, body: Vec<u8>) {
+        if let Some(spec) = self.building.get_mut(&id) {
+            spec.body = body;
+        }
+    }
+
+    /// Sends the request built under `id` on its own thread.
+    pub fn send(&mut self, id: u32) {
+        let Some(spec) = self.building.remove(&id) else { return };
         let tx = self.tx.clone();
         let network = self.network.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("celeris-fetch-{id}"))
             .stack_size(WORKER_STACK)
             .spawn(move || {
-                let _ = tx.send((id, fetch_bytes(&url, network.as_deref())));
+                let _ = tx.send((id, run_request(&spec, network.as_deref())));
             });
         if spawned.is_err() {
             let _ = self.tx.send((id, Err("the request could not start".to_string())));
         }
-        id
     }
 
     fn gather(&self) {
@@ -298,13 +339,14 @@ impl Fetches {
         }
     }
 
-    /// Whether a fetch finished since the last poll.
+    /// Whether a request finished since the last poll.
     pub fn pending(&self) -> bool {
         self.gather();
         !self.results.borrow().is_empty()
     }
 
-    /// The finished fetches since the last poll, as JSON: `{"id", "status",
+    /// The finished requests since the last poll, as JSON: `{"id", "status",
+    /// "statusText", "url", "redirected", "headers": [[name, value]...],
     /// "body"}` with the body hex-encoded, or `{"id", "error"}`.
     pub fn poll_json(&self) -> String {
         self.gather();
@@ -312,15 +354,61 @@ impl Fetches {
         let items: Vec<String> = results
             .into_iter()
             .map(|(id, result)| match result {
-                Ok((status, body)) => {
-                    let hex: String = body.iter().map(|b| format!("{b:02x}")).collect();
-                    format!("{{\"id\":{id},\"status\":{status},\"body\":\"{hex}\"}}")
+                Ok(outcome) => {
+                    let hex: String = outcome.body.iter().map(|b| format!("{b:02x}")).collect();
+                    let headers: Vec<String> = outcome
+                        .headers
+                        .iter()
+                        .map(|(name, value)| format!("[{},{}]", json_string(name), json_string(value)))
+                        .collect();
+                    format!(
+                        "{{\"id\":{id},\"status\":{},\"statusText\":{},\"url\":{},\"redirected\":{},\"headers\":[{}],\"body\":\"{hex}\"}}",
+                        outcome.status,
+                        json_string(&outcome.status_text),
+                        json_string(&outcome.url),
+                        outcome.redirected,
+                        headers.join(",")
+                    )
                 }
                 Err(message) => format!("{{\"id\":{id},\"error\":{}}}", json_string(&message)),
             })
             .collect();
         format!("[{}]", items.join(","))
     }
+}
+
+/// One request on this thread: data: URLs are read in place, others go
+/// through the network with cookies and redirects as the page asked.
+fn run_request(spec: &OutgoingRequest, network: Option<&NetworkManager>) -> Result<FetchOutcome, String> {
+    if let Some(data) = spec.url.strip_prefix("data:") {
+        let text = data_url_text(data)?;
+        return Ok(FetchOutcome {
+            status: 200,
+            status_text: "OK".to_string(),
+            url: spec.url.clone(),
+            redirected: false,
+            headers: vec![("content-type".to_string(), "text/plain;charset=US-ASCII".to_string())],
+            body: text.into_bytes(),
+        });
+    }
+    let manager = network.ok_or_else(|| "NetworkError: requests cannot be sent here".to_string())?;
+    let fetched = request_runtime()
+        .block_on(manager.send_request(spec))
+        .map_err(|error| format!("NetworkError: {error:?}"))?;
+    let headers = fetched
+        .response
+        .headers
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    Ok(FetchOutcome {
+        status: fetched.response.status.code,
+        status_text: fetched.response.status.text.clone(),
+        url: fetched.url,
+        redirected: fetched.redirected,
+        headers,
+        body: fetched.response.body,
+    })
 }
 
 /// The body of `data:<meta>,<body>`, percent-decoded. Base64 bodies are not read.

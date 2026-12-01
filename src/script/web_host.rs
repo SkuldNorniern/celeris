@@ -55,6 +55,9 @@ const ZLIB_WRITE: u32 = FIRST + 29;
 const ZLIB_CLOSE: u32 = FIRST + 30;
 const FETCH_START: u32 = FIRST + 31;
 const FETCH_POLL: u32 = FIRST + 32;
+const FETCH_HEADER: u32 = FIRST + 33;
+const FETCH_BODY: u32 = FIRST + 34;
+const FETCH_SEND: u32 = FIRST + 35;
 
 /// What the page reaches through the host: its requests to the browser,
 /// waiting for the embedder, and the cookie jar.
@@ -120,6 +123,11 @@ impl WebHost {
 
 fn type_error(message: &str) -> Value {
     Value::String(format!("TypeError: {message}"))
+}
+
+/// Bytes from their hex text (what the page sends request bodies as).
+fn unhex(text: &str) -> Vec<u8> {
+    text.as_bytes().chunks(2).filter_map(|pair| std::str::from_utf8(pair).ok().and_then(|h| u8::from_str_radix(h, 16).ok())).collect()
 }
 
 /// The bytes behind a typed array, `DataView` or `ArrayBuffer`.
@@ -223,7 +231,10 @@ pub(super) fn install(realm: &mut Realm) {
         (ZLIB_CREATE, "__celeris_zlib_create", 2),
         (ZLIB_WRITE, "__celeris_zlib_write", 3),
         (ZLIB_CLOSE, "__celeris_zlib_close", 1),
-        (FETCH_START, "__celeris_fetch_start", 1),
+        (FETCH_START, "__celeris_fetch_start", 4),
+        (FETCH_HEADER, "__celeris_fetch_header", 3),
+        (FETCH_BODY, "__celeris_fetch_body", 2),
+        (FETCH_SEND, "__celeris_fetch_send", 1),
         (FETCH_POLL, "__celeris_fetch_poll", 0),
     ] {
         let function = realm.heap_mut().alloc_host_function(binding, name, length);
@@ -346,7 +357,27 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             let output = host.zlib.borrow_mut().write(int_arg(args, 0), &input, finish).map_err(Value::String)?;
             Ok(uint8_array(output, heap))
         }
-        FETCH_START => Ok(Value::Int(host.fetches.borrow_mut().start(text(0).unwrap_or_default()) as i32)),
+        FETCH_START => {
+            let id = host.fetches.borrow_mut().begin(
+                text(0).unwrap_or_default(),
+                text(1).unwrap_or_else(|| "GET".to_string()),
+                matches!(args.get(2), Some(Value::Bool(true))),
+                matches!(args.get(3), Some(Value::Bool(true))),
+            );
+            Ok(Value::Int(id as i32))
+        }
+        FETCH_HEADER => {
+            host.fetches.borrow_mut().header(int_arg(args, 0), text(1).unwrap_or_default(), text(2).unwrap_or_default());
+            Ok(Value::Undefined)
+        }
+        FETCH_BODY => {
+            host.fetches.borrow_mut().body(int_arg(args, 0), unhex(&text(1).unwrap_or_default()));
+            Ok(Value::Undefined)
+        }
+        FETCH_SEND => {
+            host.fetches.borrow_mut().send(int_arg(args, 0));
+            Ok(Value::Undefined)
+        }
         FETCH_POLL => Ok(Value::String(host.fetches.borrow().poll_json())),
         ZLIB_CLOSE => {
             host.zlib.borrow_mut().close(int_arg(args, 0));
