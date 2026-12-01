@@ -1513,6 +1513,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_accessors_are_reflected_on_prototypes() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html("<html><body><p id='p'>x</p></body></html>", "https://fixture.invalid/").await.unwrap();
+        browser.evaluate_script("var d = Object.getOwnPropertyDescriptor(Node.prototype, 'firstChild'); console.log('desc', typeof d, d && typeof d.get, 'firstChild' in Node.prototype, Object.getOwnPropertyNames(Node.prototype).indexOf('firstChild') >= 0);", "reflect.js").unwrap();
+        let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert_eq!(logs, ["desc object function true true"], "{logs:?}");
+    }
+
+    #[tokio::test]
     async fn module_script_errors_are_reported() {
         let mut browser = super::Browser::new(super::BrowserConfig {
             headless: true, debug: false, enable_javascript: true,
