@@ -55,6 +55,9 @@ pub trait ScriptEngine {
     /// The URL and viewport the next bound document reports to scripts.
     fn set_page(&mut self, _url: &str, _viewport: (u32, u32)) {}
 
+    /// The viewport changed: the page's media queries are re-evaluated.
+    fn set_viewport(&mut self, _width: u32, _height: u32) {}
+
     /// The profile's `localStorage`.
     fn set_local_storage(&mut self, _area: std::sync::Arc<crate::storage::StorageArea>) {}
 
@@ -389,6 +392,15 @@ mod liora_engine {
         fn set_page(&mut self, url: &str, viewport: (u32, u32)) {
             self.url = url.to_string();
             self.viewport = viewport;
+        }
+
+        fn set_viewport(&mut self, width: u32, height: u32) {
+            self.viewport = (width, height);
+            if self.document.is_some() {
+                if let Err(error) = self.run_script(&format!("__celeris_set_viewport({width}, {height});"), "viewport") {
+                    log::error!(target: "javascript", "viewport change failed: {}", error);
+                }
+            }
         }
 
         fn bind_document(&mut self, document: Rc<RefCell<dom::Node>>) {

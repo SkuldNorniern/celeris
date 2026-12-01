@@ -496,17 +496,50 @@
     }
     return false;
   }
+  // MediaQueryList objects are kept so a viewport change can re-evaluate them
+  // and send 'change' to those whose result changed (__celeris_set_viewport).
+  var mediaLists = [];
+  function MediaQueryList(query) {
+    this.media = String(query);
+    this.onchange = null;
+    this.__matches = queryMatches(query);
+    this.__listeners = [];
+  }
+  Object.defineProperty(MediaQueryList.prototype, 'matches', { get: function () { return this.__matches; } });
+  MediaQueryList.prototype.addListener = function (listener) { this.addEventListener('change', listener); };
+  MediaQueryList.prototype.removeListener = function (listener) { this.removeEventListener('change', listener); };
+  MediaQueryList.prototype.addEventListener = function (type, listener) {
+    if (type === 'change' && typeof listener === 'function' && this.__listeners.indexOf(listener) < 0) this.__listeners.push(listener);
+  };
+  MediaQueryList.prototype.removeEventListener = function (type, listener) {
+    if (type === 'change') this.__listeners = this.__listeners.filter(function (l) { return l !== listener; });
+  };
+  MediaQueryList.prototype.dispatchEvent = function (event) {
+    if (event && event.type === 'change') {
+      if (typeof this.onchange === 'function') this.onchange.call(this, event);
+      this.__listeners.slice().forEach(function (l) { l.call(this, event); }, this);
+    }
+    return true;
+  };
   window.matchMedia = function (query) {
-    return {
-      media: String(query),
-      matches: queryMatches(query),
-      onchange: null,
-      addListener: function () {},
-      removeListener: function () {},
-      addEventListener: function () {},
-      removeEventListener: function () {},
-      dispatchEvent: function () { return true; }
-    };
+    var list = new MediaQueryList(query);
+    mediaLists.push(list);
+    return list;
+  };
+  // The host sets the viewport (on resize); lists whose result changed get 'change'.
+  window.__celeris_set_viewport = function (width, height) {
+    viewportWidth = width;
+    viewportHeight = height;
+    window.innerWidth = width;
+    window.innerHeight = height;
+    window.outerWidth = width;
+    window.outerHeight = height;
+    mediaLists.forEach(function (list) {
+      var now = queryMatches(list.media);
+      if (now === list.__matches) return;
+      list.__matches = now;
+      list.dispatchEvent({ type: 'change', media: list.media, matches: now, target: list });
+    });
   };
 
   function camel(name) {

@@ -142,6 +142,7 @@ impl Browser {
     pub fn set_viewport_size(&mut self, width: u32, height: u32) {
         self.viewport = (width, height);
         self.renderer.set_viewport_size(width, height);
+        self.script.set_viewport(width, height);
     }
 
     /// Stops page bytecode at interpreter checkpoints when the host sets the

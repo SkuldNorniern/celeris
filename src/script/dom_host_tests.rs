@@ -961,3 +961,22 @@ console.log('url ' + URL.createObjectURL(file).indexOf('blob:') + ' ' + [].conca
     assert_eq!(next_log_while_pumping(&mut engine, &rx), "text abc 2");
     assert_eq!(next_log_while_pumping(&mut engine, &rx), "read xyz");
 }
+
+#[test]
+fn media_queries_send_change_when_the_viewport_changes() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var mq = matchMedia('(max-width: 600px)');
+console.log('before ' + mq.matches + ' ' + mq.media);
+mq.addEventListener('change', function (e) { console.log('change ' + e.matches + ' ' + mq.matches + ' ' + innerWidth); });"##,
+            "media.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "before false (max-width: 600px)");
+    engine.set_viewport(400, 600);
+    assert_eq!(rx.try_recv().unwrap().1, "change true true 400");
+    engine.set_viewport(400, 600);
+    assert!(rx.try_recv().is_err());
+}
