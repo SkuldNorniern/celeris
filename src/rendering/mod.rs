@@ -5,6 +5,7 @@ pub mod computed;
 pub mod flow;
 pub mod layout;
 pub mod painter;
+pub mod shadow;
 
 
 use std::sync::Arc;
@@ -239,6 +240,8 @@ impl Renderer {
         };
         let media = crate::css::style::Media { width: viewport.width, height: viewport.height };
         let started = std::time::Instant::now();
+        let composed = shadow::compose(root);
+        let root: &crate::dom::Node = &composed;
         let cascade = styles.cascade(root, &media);
         let styled = started.elapsed();
         let list = flow::layout(root, &cascade, self.layout_engine.measure(), viewport, images, frames);
