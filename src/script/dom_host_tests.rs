@@ -754,3 +754,29 @@ first.onsuccess = function () {
     engine.dom_content_loaded().unwrap();
     assert_eq!(rx.try_recv().unwrap().1, "stores 1 a");
 }
+
+#[test]
+fn dollar_keys_in_page_data_are_not_read_as_tags() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var req = indexedDB.open('dollar', 1);
+req.onupgradeneeded = function () { req.result.createObjectStore('s'); };
+req.onsuccess = function () {
+  var db = req.result;
+  var w = db.transaction('s', 'readwrite');
+  w.objectStore('s').put({ '$date': 5, nested: { '$bin': 'x', '$$both': true }, when: new Date(7) }, 'k');
+  w.oncomplete = function () {
+    var get = db.transaction('s').objectStore('s').get('k');
+    get.onsuccess = function () {
+      var v = get.result;
+      console.log('dollar ' + typeof v.$date + ' ' + v.$date + ' ' + v.nested.$bin + ' ' + v.nested.$$both + ' ' + v.when.getTime());
+    };
+  };
+};"##,
+            "idb-dollar.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "dollar number 5 x true 7");
+}

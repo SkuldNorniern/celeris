@@ -39,6 +39,13 @@
     if ('$set' in value) return new Set(value.$set);
     if ('$num' in value) return Number(value.$num);
     if ('$undef' in value) return undefined;
+    // Undo the key escaping of encode: '$$k' was the page's key '$k'.
+    var keys = Object.keys(value);
+    if (keys.some(function (k) { return k.charAt(0) === '$' && k.charAt(1) === '$'; })) {
+      var plain = {};
+      keys.forEach(function (k) { plain[k.charAt(0) === '$' && k.charAt(1) === '$' ? k.slice(1) : k] = value[k]; });
+      return plain;
+    }
     return value;
   }
 
@@ -53,31 +60,58 @@
     return reviveValue(key, node);
   }
 
-  // A value as the record stores it: JSON text with the same tags.
+  // A value as the record stores it: JSON text with the same tags. This walks
+  // the value itself: JSON.stringify would not take the replacer's object results.
   function encodeValue(value) {
-    var text;
-    try {
-      text = JSON.stringify(value, function (key, v) {
-        var raw = this[key];
-        if (raw instanceof Date) return { $date: raw.getTime() };
-        if (raw instanceof ArrayBuffer) return { $bin: toHex(new Uint8Array(raw)), $type: 'ArrayBuffer' };
-        if (ArrayBuffer.isView(raw)) {
-          var type = 'Uint8Array';
-          for (var name in VIEW_TYPES) if (raw instanceof VIEW_TYPES[name]) type = name;
-          return { $bin: toHex(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)), $type: type };
-        }
-        if (raw instanceof Map) return { $map: Array.from(raw.entries()) };
-        if (raw instanceof Set) return { $set: Array.from(raw.values()) };
-        if (typeof raw === 'function' || typeof raw === 'symbol') {
-          throw new DOMException('The object could not be cloned.', 'DataCloneError');
-        }
-        return v;
-      });
-    } catch (e) {
-      if (e instanceof DOMException) throw e;
-      throw new DOMException('The object could not be cloned.', 'DataCloneError');
+    var stack = [];
+    function cloneError() {
+      return new DOMException('The object could not be cloned.', 'DataCloneError');
     }
-    return text === undefined ? '{"$undef":true}' : text;
+    function tagged(fields) {
+      return '{' + Object.keys(fields).map(function (k) {
+        return JSON.stringify(k) + ':' + fields[k];
+      }).join(',') + '}';
+    }
+    function encodeKey(k) {
+      return k.charAt(0) === '$' ? '$' + k : k;
+    }
+    function encode(v) {
+      if (v === undefined) return '{"$undef":true}';
+      if (v === null) return 'null';
+      if (typeof v === 'boolean') return v ? 'true' : 'false';
+      if (typeof v === 'number') {
+        if (v !== v) return '{"$num":"NaN"}';
+        if (v === Infinity) return '{"$num":"Infinity"}';
+        if (v === -Infinity) return '{"$num":"-Infinity"}';
+        return v === 0 ? '0' : String(v);
+      }
+      if (typeof v === 'string') return JSON.stringify(v);
+      if (typeof v === 'function' || typeof v === 'symbol') throw cloneError();
+      if (v instanceof Date) return tagged({ $date: v.getTime() === v.getTime() ? String(v.getTime()) : '"NaN"' });
+      if (v instanceof ArrayBuffer) return tagged({ $bin: JSON.stringify(toHex(new Uint8Array(v))), $type: '"ArrayBuffer"' });
+      if (ArrayBuffer.isView(v)) {
+        var type = 'Uint8Array';
+        for (var name in VIEW_TYPES) if (v instanceof VIEW_TYPES[name]) type = name;
+        return tagged({ $bin: JSON.stringify(toHex(new Uint8Array(v.buffer, v.byteOffset, v.byteLength))), $type: JSON.stringify(type) });
+      }
+      if (stack.indexOf(v) >= 0) throw cloneError();
+      stack.push(v);
+      var out;
+      if (v instanceof Map) {
+        out = tagged({ $map: '[' + Array.from(v.entries()).map(function (pair) { return '[' + encode(pair[0]) + ',' + encode(pair[1]) + ']'; }).join(',') + ']' });
+      } else if (v instanceof Set) {
+        out = tagged({ $set: '[' + Array.from(v.values()).map(encode).join(',') + ']' });
+      } else if (Array.isArray(v)) {
+        out = '[' + Array.from(v, function (item) { return encode(item); }).join(',') + ']';
+      } else {
+        out = '{' + Object.keys(v).map(function (k) {
+          return JSON.stringify(encodeKey(k)) + ':' + encode(v[k]);
+        }).join(',') + '}';
+      }
+      stack.pop();
+      return out;
+    }
+    return encode(value);
   }
 
   define(window, '__celeris_clone', {
