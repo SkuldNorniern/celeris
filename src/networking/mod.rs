@@ -6,6 +6,7 @@ mod tcp;
 mod uri;
 mod user_agent;
 pub mod websocket;
+pub mod websocket_client;
 
 pub use user_agent::{client_hints, languages, navigator_platform, user_agent};
 
