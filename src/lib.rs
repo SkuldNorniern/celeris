@@ -171,13 +171,27 @@ impl Browser {
             return false;
         }
         let mut ran = self.script.pump_due();
-        // Frames run their own work; a frame whose layout changed repaints in this page.
         let mut repainted = Vec::new();
         if let Some(page) = self.page.as_mut() {
+            // Messages between this page and its frames, delivered synchronously.
+            let mut to_frames = std::collections::HashSet::new();
             for (node, child) in page.child_frames.iter_mut() {
-                if child.pump()
-                    && let Some(list) = child.reflow()
-                {
+                for (target, text) in child.script.take_frame_messages() {
+                    if target == 0 && self.script.deliver_frame_message(*node as u32, &text) {
+                        ran = true;
+                    }
+                }
+            }
+            for (target, text) in self.script.take_frame_messages() {
+                if let Some(child) = page.child_frames.get_mut(&(target as usize)) {
+                    child.script.deliver_frame_message(0, &text);
+                    to_frames.insert(target as usize);
+                }
+            }
+            // Frames run their own work; a frame whose layout changed repaints here.
+            for (node, child) in page.child_frames.iter_mut() {
+                let touched = child.pump() | to_frames.contains(node);
+                if touched && let Some(list) = child.reflow() {
                     repainted.push((*node, std::sync::Arc::new(list)));
                 }
             }
@@ -781,6 +795,7 @@ impl Browser {
             }
             let Ok(mut child) = Browser::with_network(self.config.clone(), self.networking.clone()) else { continue };
             child.frame_depth = self.frame_depth + 1;
+            child.script.set_in_frame(true);
             if let Some(measure) = &self.measure {
                 child.set_text_measure(std::sync::Arc::clone(measure));
             }
@@ -1451,6 +1466,40 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(repainted, "the frame's timer did not repaint the parent");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn frames_and_their_page_exchange_messages() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buffer = [0; 2048];
+                let _ = stream.read(&mut buffer);
+                let body = "<html><body><script>window.addEventListener('message', function (e) { console.log('child got ' + e.data + ' from parent ' + (e.source === window.parent)); }); window.parent.postMessage('ping', '*');</script></body></html>";
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let html = "<html><body><iframe id='f' src='/inner' width='200' height='50'></iframe><script>
+            window.addEventListener('message', function (e) { console.log('parent got ' + e.data + ' from frame ' + (e.source === document.getElementById('f').contentWindow)); });
+            document.getElementById('f').contentWindow.postMessage('pong', '*');
+        </script></body></html>";
+        browser.load_html(html, &format!("{base}/page")).await.unwrap();
+        let mut logs: Vec<String> = Vec::new();
+        for _ in 0..50 {
+            browser.pump();
+            logs.extend(rx.try_iter().map(|(_, message)| message));
+            if logs.len() >= 3 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(logs.contains(&"parent got ping from frame true".to_string()), "{logs:?}");
+        assert!(logs.contains(&"child got pong from parent true".to_string()), "{logs:?}");
     }
 
     #[tokio::test]

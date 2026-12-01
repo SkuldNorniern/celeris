@@ -94,6 +94,8 @@ const FLAG_GET: u32 = 3000;
 const FLAG_SET: u32 = 4000;
 const STYLE_GET: u32 = 5000;
 const STYLE_SET: u32 = 6000;
+/// The node ID of an element wrapper (`__celeris_node()`), for frame messaging.
+const NODE_ID: u32 = 7000;
 
 /// Properties that read and write an attribute of the same meaning.
 const REFLECTED: &[(&str, &str)] = &[
@@ -356,6 +358,7 @@ impl DocumentHost {
         parent_members(heap, element_proto);
         child_members(heap, element_proto);
         methods(heap, element_proto, &[
+            (NODE_ID, "__celeris_node", 0),
             (GET_ATTRIBUTE, "getAttribute", 1),
             (ATTRIBUTE_NAMES, "getAttributeNames", 0),
             (HAS_ATTRIBUTE, "hasAttribute", 1),
@@ -814,6 +817,7 @@ impl DocumentHost {
 
     fn node_call(&self, id: usize, binding: u32, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
         match binding {
+            NODE_ID => Ok(Value::Int(id as i32)),
             GET_ATTRIBUTE | HAS_ATTRIBUTE | SET_ATTRIBUTE | REMOVE_ATTRIBUTE => self.attribute_call(id, binding, args, heap),
             ATTRIBUTE_NAMES => self.attribute_names(id, heap),
             INSERT_TEXT => self.insert_adjacent(id, args, heap, false),

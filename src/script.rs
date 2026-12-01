@@ -64,6 +64,21 @@ pub trait ScriptEngine {
     /// The profile's IndexedDB databases.
     fn set_indexed_db(&mut self, _db: std::sync::Arc<crate::indexed_db::IndexedDb>) {}
 
+    /// Marks this engine as an iframe's: its page sees a parent window.
+    fn set_in_frame(&mut self, _in_frame: bool) {}
+
+    /// Messages the page posted to its parent (node 0) or to one of its frames
+    /// (that frame's node), since the last call.
+    fn take_frame_messages(&mut self) -> Vec<(u32, String)> {
+        Vec::new()
+    }
+
+    /// Delivers a message from the parent (node 0) or from the frame at `node`.
+    /// Reports whether the page ran it.
+    fn deliver_frame_message(&mut self, _node: u32, _text: &str) -> bool {
+        false
+    }
+
     /// The profile's network, which dedicated workers fetch their scripts with.
     fn set_network(&mut self, _network: std::sync::Arc<crate::networking::NetworkManager>) {}
 
@@ -196,12 +211,14 @@ mod liora_engine {
         url: String,
         viewport: (u32, u32),
         web: Rc<WebHost>,
+        in_frame: bool,
     }
 
     impl Default for LioraEngine {
         fn default() -> Self {
             Self {
                 console: None,
+                in_frame: false,
                 realm: page_realm(),
                 document: None,
                 interrupt: None,
@@ -234,6 +251,9 @@ mod liora_engine {
 
     /// `Worker`, over the dedicated workers in the host.
     const WORKER_PRELUDE: &str = include_str!("script/worker_prelude.js");
+
+    /// `window.parent`, `top`, and iframes' `contentWindow.postMessage`.
+    const FRAMES_PRELUDE: &str = include_str!("script/frames_prelude.js");
 
     /// The document finished parsing and its scripts ran: the load events
     /// fire as separate tasks, so microtasks queued by one run before the next.
@@ -377,6 +397,19 @@ mod liora_engine {
             self.web.set_indexed_db(db);
         }
 
+        fn set_in_frame(&mut self, in_frame: bool) {
+            self.in_frame = in_frame;
+        }
+
+        fn take_frame_messages(&mut self) -> Vec<(u32, String)> {
+            self.web.take_frame_messages()
+        }
+
+        fn deliver_frame_message(&mut self, node: u32, text: &str) -> bool {
+            let call = format!("__celeris_frame_receive({node}, {});", crate::indexed_db::json_string(text));
+            self.run_script(&call, "frame message").is_ok()
+        }
+
         fn set_network(&mut self, network: std::sync::Arc<crate::networking::NetworkManager>) {
             self.web.set_network(network);
         }
@@ -409,6 +442,7 @@ mod liora_engine {
             let hints = crate::networking::client_hints();
             let environment = [
                 ("__celeris_page_url", Value::String(self.url.as_str().into())),
+                ("__celeris_in_frame", Value::Bool(self.in_frame)),
                 ("__celeris_user_agent", Value::String(crate::networking::user_agent().into())),
                 ("__celeris_platform", Value::String(crate::networking::navigator_platform().into())),
                 ("__celeris_viewport_width", Value::Int(self.viewport.0 as i32)),
@@ -427,7 +461,7 @@ mod liora_engine {
             for (name, value) in environment {
                 self.realm.set_global(name, value);
             }
-            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude")] {
+            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude"), (FRAMES_PRELUDE, "frames prelude")] {
                 if let Err(e) = self.run_native_script(source, origin) {
                     log::error!(target: "javascript", "{} failed: {}", origin, e);
                     if let Some(console) = &self.console {

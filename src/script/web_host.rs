@@ -57,6 +57,7 @@ const FETCH_START: u32 = FIRST + 31;
 const FETCH_POLL: u32 = FIRST + 32;
 const FETCH_HEADER: u32 = FIRST + 33;
 const FETCH_BODY: u32 = FIRST + 34;
+const FRAME_SEND: u32 = FIRST + 36;
 const FETCH_SEND: u32 = FIRST + 35;
 
 /// What the page reaches through the host: its requests to the browser,
@@ -78,6 +79,8 @@ pub(super) struct WebHost {
     zlib: RefCell<zlib_host::Streams>,
     /// The page's fetches.
     fetches: RefCell<Fetches>,
+    /// Messages to the parent (node 0) or to a frame (its node), not yet delivered.
+    frame_outbox: RefCell<Vec<(u32, String)>>,
     /// This page's dedicated workers.
     workers: RefCell<Hub>,
     /// The link to the page, when this engine is a dedicated worker's.
@@ -91,6 +94,11 @@ impl WebHost {
 
     pub(super) fn set_local_storage(&self, area: Arc<StorageArea>) {
         *self.local_storage.borrow_mut() = Some(area);
+    }
+
+    /// The messages this page posted to its parent or frames, since the last call.
+    pub(super) fn take_frame_messages(&self) -> Vec<(u32, String)> {
+        std::mem::take(&mut *self.frame_outbox.borrow_mut())
     }
 
     pub(super) fn set_indexed_db(&self, db: Arc<IndexedDb>) {
@@ -235,6 +243,7 @@ pub(super) fn install(realm: &mut Realm) {
         (FETCH_HEADER, "__celeris_fetch_header", 3),
         (FETCH_BODY, "__celeris_fetch_body", 2),
         (FETCH_SEND, "__celeris_fetch_send", 1),
+        (FRAME_SEND, "__celeris_frame_send", 2),
         (FETCH_POLL, "__celeris_fetch_poll", 0),
     ] {
         let function = realm.heap_mut().alloc_host_function(binding, name, length);
@@ -372,6 +381,10 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
         }
         FETCH_BODY => {
             host.fetches.borrow_mut().body(int_arg(args, 0), unhex(&text(1).unwrap_or_default()));
+            Ok(Value::Undefined)
+        }
+        FRAME_SEND => {
+            host.frame_outbox.borrow_mut().push((int_arg(args, 0), text(1).unwrap_or_default()));
             Ok(Value::Undefined)
         }
         FETCH_SEND => {
