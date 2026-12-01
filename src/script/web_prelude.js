@@ -758,8 +758,38 @@
   Object.defineProperty(TextDecoder.prototype, 'encoding', { get: function () { return 'utf-8'; }, configurable: true });
   Object.defineProperty(TextDecoder.prototype, 'fatal', { get: function () { return this.__fatal; }, configurable: true });
   Object.defineProperty(TextDecoder.prototype, 'ignoreBOM', { get: function () { return this.__ignoreBOM; }, configurable: true });
-  TextDecoder.prototype.decode = function (input) {
-    return __celeris_utf8_decode(input, this.__fatal, this.__ignoreBOM);
+  // Bytes that start a UTF-8 sequence the chunk does not finish yet.
+  function incompleteTail(bytes) {
+    var n = bytes.length;
+    for (var back = 1; back <= Math.min(3, n); back++) {
+      var b = bytes[n - back];
+      if ((b & 0xc0) === 0x80) continue;
+      var need = b >= 0xf0 && b <= 0xf4 ? 4 : b >= 0xe0 ? 3 : b >= 0xc2 && b < 0xe0 ? 2 : 1;
+      return need > back ? back : 0;
+    }
+    return 0;
+  }
+  TextDecoder.prototype.decode = function (input, options) {
+    var stream = !!(options && options.stream);
+    var chunk = input === undefined ? new Uint8Array(0) : new Uint8Array(input.buffer !== undefined ? input.buffer : input, input.byteOffset || 0, input.byteLength !== undefined ? input.byteLength : input.length || 0);
+    var all = chunk;
+    if (this.__pending && this.__pending.length) {
+      all = new Uint8Array(this.__pending.length + chunk.length);
+      all.set(this.__pending, 0);
+      all.set(chunk, this.__pending.length);
+    }
+    var hold = stream ? incompleteTail(all) : 0;
+    var complete = all.subarray(0, all.length - hold);
+    this.__pending = all.subarray(all.length - hold);
+    var text = __celeris_utf8_decode(complete, this.__fatal, this.__ignoreBOM || !!this.__started);
+    if (stream) {
+      this.__started = true;
+    } else {
+      if (this.__pending.length) text += __celeris_utf8_decode(this.__pending, false, true);
+      this.__pending = null;
+      this.__started = false;
+    }
+    return text;
   };
   define(window, 'TextEncoder', TextEncoder);
   define(window, 'TextDecoder', TextDecoder);

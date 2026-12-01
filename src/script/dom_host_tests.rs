@@ -824,3 +824,46 @@ first.onsuccess = function () {
     assert_eq!(next_log_while_pumping(&mut engine, &rx), "blocked");
     assert_eq!(next_log_while_pumping(&mut engine, &rx), "upgraded 2");
 }
+
+#[test]
+fn text_decoder_streams_join_split_characters() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var source = new ReadableStream({ start: function (c) { c.enqueue(new Uint8Array([0xe2, 0x82])); c.enqueue(new Uint8Array([0xac, 0x41])); c.close(); } });
+var out = [];
+var reader = source.pipeThrough(new TextDecoderStream()).getReader();
+function pump() {
+  reader.read().then(function (r) {
+    if (r.done) { console.log('text ' + out.join('')); return; }
+    out.push(r.value);
+    pump();
+  });
+}
+pump();"##,
+            "streams-text.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "text \u{20ac}A");
+}
+
+#[test]
+fn transforms_pipe_into_writable_sinks() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var collected = [];
+var sink = new WritableStream({
+  write: function (chunk) { collected.push(chunk); },
+  close: function () { console.log('sink ' + collected.join(',')); }
+});
+new ReadableStream({ start: function (c) { c.enqueue('a'); c.enqueue('b'); c.close(); } })
+  .pipeThrough(new TransformStream({ transform: function (chunk, ctrl) { ctrl.enqueue(chunk.toUpperCase()); } }))
+  .pipeTo(sink);"##,
+            "streams-pipe.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "sink A,B");
+}
