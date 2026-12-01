@@ -867,3 +867,23 @@ new ReadableStream({ start: function (c) { c.enqueue('a'); c.enqueue('b'); c.clo
     engine.dom_content_loaded().unwrap();
     assert_eq!(next_log_while_pumping(&mut engine, &rx), "sink A,B");
 }
+
+#[test]
+fn structured_clone_and_digests_match_known_values() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var a = { x: [1, { y: new Date(0) }] };
+var b = structuredClone(a);
+console.log('clone ' + (b !== a) + ' ' + (b.x[1].y instanceof Date) + ' ' + (b.x[1].y.getTime()));
+crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc')).then(function (buffer) {
+  var hex = Array.prototype.map.call(new Uint8Array(buffer), function (x) { return (x < 16 ? '0' : '') + x.toString(16); }).join('');
+  console.log('sha256 ' + hex);
+});"##,
+            "clone-digest.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "clone true true 0");
+    assert_eq!(rx.try_recv().unwrap().1, "sha256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}

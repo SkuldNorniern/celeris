@@ -48,6 +48,7 @@ const WORKER_POLL: u32 = FIRST + 23;
 const WORKER_SELF_POST: u32 = FIRST + 24;
 const WORKER_FETCH: u32 = FIRST + 25;
 const WORKER_CLOSE: u32 = FIRST + 26;
+const DIGEST: u32 = FIRST + 27;
 
 /// What the page reaches through the host: its requests to the browser,
 /// waiting for the embedder, and the cookie jar.
@@ -202,6 +203,7 @@ pub(super) fn install(realm: &mut Realm) {
         (WORKER_SELF_POST, "__celeris_worker_self_post", 1),
         (WORKER_FETCH, "__celeris_worker_fetch", 1),
         (WORKER_CLOSE, "__celeris_worker_close", 0),
+        (DIGEST, "__celeris_digest", 2),
     ] {
         let function = realm.heap_mut().alloc_host_function(binding, name, length);
         realm.set_global(name, function);
@@ -303,6 +305,18 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
         WORKER_FETCH => {
             let network = host.worker_link.borrow().as_ref().and_then(|link| link.network.clone());
             fetch_text(&text(0).unwrap_or_default(), network.as_deref()).map(Value::String).map_err(Value::String)
+        }
+        DIGEST => {
+            let algorithm: &ring::digest::Algorithm = match text(0).unwrap_or_default().as_str() {
+                "SHA-1" => &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+                "SHA-256" => &ring::digest::SHA256,
+                "SHA-384" => &ring::digest::SHA384,
+                "SHA-512" => &ring::digest::SHA512,
+                _ => return Err(Value::String("NotSupportedError: unsupported digest algorithm".to_string())),
+            };
+            let data = bytes_of(args.get(1), heap).unwrap_or_default();
+            let digest = ring::digest::digest(algorithm, &data);
+            Ok(uint8_array(digest.as_ref().to_vec(), heap))
         }
         WORKER_CLOSE => {
             if let Some(link) = host.worker_link.borrow().as_ref() {

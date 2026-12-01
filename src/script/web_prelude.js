@@ -795,8 +795,7 @@
   define(window, 'TextDecoder', TextDecoder);
 
   // ---- crypto ---------------------------------------------------------------------
-  // Random values come from the operating system. `crypto.subtle` is not
-  // available yet.
+  // Random values come from the operating system. `crypto.subtle` has digests.
 
   function hex(byte) { return (byte < 16 ? '0' : '') + byte.toString(16); }
   define(window, 'crypto', {
@@ -807,6 +806,14 @@
       b[8] = (b[8] & 0x3f) | 0x80;
       var h = Array.prototype.map.call(b, hex).join('');
       return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
+    },
+    subtle: {
+      digest: function (algorithm, data) {
+        var name = String(typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name).toUpperCase();
+        return new Promise(function (resolve) {
+          resolve(__celeris_digest(name, data));
+        });
+      }
     }
   });
 

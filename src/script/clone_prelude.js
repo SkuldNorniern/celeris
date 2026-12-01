@@ -114,6 +114,11 @@
     return encode(value);
   }
 
+  // structuredClone: the value through the same encoding messages use.
+  define(window, 'structuredClone', function structuredClone(value) {
+    return reviveDeep(JSON.parse(encodeValue(value)));
+  });
+
   define(window, '__celeris_clone', {
     encode: encodeValue,
     decode: function (text) { return reviveDeep(JSON.parse(text)); },
