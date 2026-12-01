@@ -1500,6 +1500,16 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(browser.pump(), "the timer is due by the clock");
         assert_eq!(rx.try_recv().unwrap().1, "later");
+        browser.evaluate_script("var ticks = 0; var clock = setInterval(function () { ticks++; }, 50);", "clock.js").unwrap();
+        let mut ran = 0;
+        for _ in 0..46 {
+            if browser.pump() { ran += 1; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(ran >= 3, "an interval repeats while due: {ran}");
+        browser.evaluate_script("clearInterval(clock); ticks = 0;", "stop.js").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(!browser.pump(), "a cleared interval does not run again");
     }
 
     #[tokio::test]

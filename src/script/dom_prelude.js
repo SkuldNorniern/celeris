@@ -201,6 +201,8 @@
     }
     if (best < 0) return false;
     var next = timers.splice(best, 1)[0];
+    // An interval runs again after its delay, under the same id, until cleared.
+    if (next.repeat) timers.push({ id: next.id, callback: next.callback, delay: next.delay, due: now + next.delay, args: next.args, repeat: true, order: nextTimer++ });
     try { next.callback.apply(window, next.args); } catch (error) { report(error); }
     return true;
   };
