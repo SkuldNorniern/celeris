@@ -7,6 +7,7 @@
 
 use super::{CookieAccess, PageRequest};
 use super::worker_host::{Hub, Report, WorkerLink, fetch_text};
+use super::zlib_host;
 use crate::indexed_db::IndexedDb;
 use crate::storage::StorageArea;
 use crate::url::Url;
@@ -49,6 +50,9 @@ const WORKER_SELF_POST: u32 = FIRST + 24;
 const WORKER_FETCH: u32 = FIRST + 25;
 const WORKER_CLOSE: u32 = FIRST + 26;
 const DIGEST: u32 = FIRST + 27;
+const ZLIB_CREATE: u32 = FIRST + 28;
+const ZLIB_WRITE: u32 = FIRST + 29;
+const ZLIB_CLOSE: u32 = FIRST + 30;
 
 /// What the page reaches through the host: its requests to the browser,
 /// waiting for the embedder, and the cookie jar.
@@ -65,6 +69,8 @@ pub(super) struct WebHost {
     next_socket: std::cell::Cell<u32>,
     /// The profile's IndexedDB databases (shared by the profile's browsers).
     indexed_db: RefCell<Arc<IndexedDb>>,
+    /// The page's compression streams.
+    zlib: RefCell<zlib_host::Streams>,
     /// This page's dedicated workers.
     workers: RefCell<Hub>,
     /// The link to the page, when this engine is a dedicated worker's.
@@ -204,6 +210,9 @@ pub(super) fn install(realm: &mut Realm) {
         (WORKER_FETCH, "__celeris_worker_fetch", 1),
         (WORKER_CLOSE, "__celeris_worker_close", 0),
         (DIGEST, "__celeris_digest", 2),
+        (ZLIB_CREATE, "__celeris_zlib_create", 2),
+        (ZLIB_WRITE, "__celeris_zlib_write", 3),
+        (ZLIB_CLOSE, "__celeris_zlib_close", 1),
     ] {
         let function = realm.heap_mut().alloc_host_function(binding, name, length);
         realm.set_global(name, function);
@@ -317,6 +326,17 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             let data = bytes_of(args.get(1), heap).unwrap_or_default();
             let digest = ring::digest::digest(algorithm, &data);
             Ok(uint8_array(digest.as_ref().to_vec(), heap))
+        }
+        ZLIB_CREATE => Ok(Value::Int(host.zlib.borrow_mut().create(&text(0).unwrap_or_default(), &text(1).unwrap_or_default()).map_err(Value::String)? as i32)),
+        ZLIB_WRITE => {
+            let input = bytes_of(args.get(1), heap).unwrap_or_default();
+            let finish = matches!(args.get(2), Some(Value::Bool(true)));
+            let output = host.zlib.borrow_mut().write(int_arg(args, 0), &input, finish).map_err(Value::String)?;
+            Ok(uint8_array(output, heap))
+        }
+        ZLIB_CLOSE => {
+            host.zlib.borrow_mut().close(int_arg(args, 0));
+            Ok(Value::Undefined)
         }
         WORKER_CLOSE => {
             if let Some(link) = host.worker_link.borrow().as_ref() {

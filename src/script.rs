@@ -19,6 +19,7 @@ mod dom_host;
 mod web_host;
 mod indexed_db_host;
 mod worker_host;
+mod zlib_host;
 pub(crate) mod dom_tree;
 
 /// `(level, message)` pairs from `console.*`.

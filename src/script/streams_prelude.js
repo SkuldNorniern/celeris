@@ -488,6 +488,40 @@
     get: function () { return this.__transform.writable; }
   });
 
+  // ---- compression -------------------------------------------------------
+  // The stream's bytes go through zlib state kept by the host (zlib_host.rs), so
+  // chunks come out as they go in.
+
+  function compressionTransform(direction, format) {
+    var formats = ['deflate', 'deflate-raw', 'gzip'];
+    if (formats.indexOf(String(format)) < 0) throw typeError("Unsupported compression format: '" + format + "'");
+    var id = __celeris_zlib_create(direction, String(format));
+    return new TransformStream({
+      transform: function (chunk, controller) {
+        var out = __celeris_zlib_write(id, chunk, false);
+        if (out.length) controller.enqueue(out);
+      },
+      flush: function (controller) {
+        var out = __celeris_zlib_write(id, new Uint8Array(0), true);
+        __celeris_zlib_close(id);
+        if (out.length) controller.enqueue(out);
+      }
+    });
+  }
+
+  function CompressionStream(format) {
+    this.__transform = compressionTransform('compress', format);
+  }
+  function DecompressionStream(format) {
+    this.__transform = compressionTransform('decompress', format);
+  }
+  [CompressionStream, DecompressionStream].forEach(function (Stream) {
+    Object.defineProperty(Stream.prototype, 'readable', { get: function () { return this.__transform.readable; } });
+    Object.defineProperty(Stream.prototype, 'writable', { get: function () { return this.__transform.writable; } });
+  });
+
+  define(window, 'CompressionStream', CompressionStream);
+  define(window, 'DecompressionStream', DecompressionStream);
   define(window, 'ReadableStream', ReadableStream);
   define(window, 'WritableStream', WritableStream);
   define(window, 'TransformStream', TransformStream);

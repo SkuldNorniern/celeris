@@ -887,3 +887,31 @@ crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc')).then(function (
     assert_eq!(rx.try_recv().unwrap().1, "clone true true 0");
     assert_eq!(rx.try_recv().unwrap().1, "sha256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }
+
+#[test]
+fn compression_streams_round_trip_through_pipes() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var text = 'zlib over a stream. '.repeat(200);
+var bytes = new TextEncoder().encode(text);
+var parts = [];
+for (var i = 0; i < bytes.length; i += 333) parts.push(bytes.slice(i, i + 333));
+var source = new ReadableStream({ start: function (c) { parts.forEach(function (p) { c.enqueue(p); }); c.close(); } });
+var packed = source.pipeThrough(new CompressionStream('gzip')).pipeThrough(new DecompressionStream('gzip')).pipeThrough(new TextDecoderStream());
+var reader = packed.getReader();
+var out = '';
+function pump() {
+  reader.read().then(function (r) {
+    if (r.done) { console.log('same ' + (out === text) + ' ' + out.length); return; }
+    out += r.value;
+    pump();
+  });
+}
+pump();"##,
+            "compression.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "same true 4000");
+}
