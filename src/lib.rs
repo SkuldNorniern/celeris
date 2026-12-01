@@ -1675,6 +1675,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resize_observer_validates_and_delivers_its_initial_entry() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html("<html><body><p id='p'>x</p></body></html>", "https://fixture.invalid/").await.unwrap();
+        browser.evaluate_script(r#"
+            try { new ResizeObserver(); } catch (e) { console.log('ctor', e.name); }
+            var p = document.getElementById('p');
+            try { new ResizeObserver(function () {}).observe({}); } catch (e) { console.log('observe', e.name); }
+            var ro = new ResizeObserver(function (entries, obs) {
+                var e = entries[0];
+                console.log('entry', entries.length, e.target === p, typeof e.contentRect.width, e.borderBoxSize[0].inlineSize, obs === ro);
+            });
+            console.log('observe-returns', ro.observe(p));
+            
+        "#, "ro.js").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        browser.pump();
+        let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert_eq!(logs, ["ctor TypeError", "observe TypeError", "observe-returns undefined", "entry 1 true number 0 true"], "{logs:?}");
+    }
+
+    #[tokio::test]
     async fn module_scripts_run_before_domcontentloaded_listeners() {
         let mut browser = super::Browser::new(super::BrowserConfig {
             headless: true, debug: false, enable_javascript: true,

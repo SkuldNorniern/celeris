@@ -551,9 +551,32 @@
   window.MutationObserver = MutationObserver;
   window.WebKitMutationObserver = MutationObserver;
 
-  function ResizeObserver(callback) { Observer.call(this, callback); }
+  // Sizes are not laid out for scripts yet: every element reports zero, and
+  // each observed element gets its initial entry once, as a browser does.
+  function ResizeObserver(callback) {
+    if (typeof callback !== 'function') {
+      throw new TypeError("Failed to construct 'ResizeObserver': The callback provided as parameter 1 is not a function.");
+    }
+    Observer.call(this, callback);
+  }
   ResizeObserver.prototype = Object.create(Observer.prototype);
   ResizeObserver.prototype.constructor = ResizeObserver;
+  ResizeObserver.prototype.observe = function (target) {
+    if (!target || typeof target !== 'object' || target.nodeType !== 1) {
+      throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
+    }
+    var self = this;
+    if (this.__targets.indexOf(target) < 0) this.__targets.push(target);
+    setTimeout(function () {
+      if (self.__targets.indexOf(target) < 0) return;
+      var box = function () { return [{ inlineSize: 0, blockSize: 0 }]; };
+      var rect = { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 };
+      self.__callback([{ target: target, contentRect: rect, borderBoxSize: box(), contentBoxSize: box(), devicePixelContentBoxSize: box() }], self);
+    }, 0);
+  };
+  ResizeObserver.prototype.unobserve = function (target) {
+    this.__targets = this.__targets.filter(function (t) { return t !== target; });
+  };
   window.ResizeObserver = ResizeObserver;
 
   // Everything is treated as on screen, so lazy content loads.
