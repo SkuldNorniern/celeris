@@ -1540,9 +1540,17 @@ impl<'a> Context<'a> {
         };
         let (mut cursor_row, mut cursor_col) = (0usize, 0usize);
         for (_, s) in &items {
-            let (col_start, col_span) = column_range(&s.grid_column);
-            let row_start = s.grid_row.start.filter(|l| *l > 0).map(|l| (l - 1) as usize);
-            let row_span = match (s.grid_row.start, s.grid_row.end, s.grid_row.span) {
+            // A named area places the item across its cells.
+            let (grid_column, grid_row) = match s.grid_area.as_deref().and_then(|name| style.named_area(name)) {
+                Some((r0, r1, c0, c1)) => (
+                    GridPlacement { start: Some(c0 as i32 + 1), end: Some(c1 as i32 + 2), span: None },
+                    GridPlacement { start: Some(r0 as i32 + 1), end: Some(r1 as i32 + 2), span: None },
+                ),
+                None => (s.grid_column, s.grid_row),
+            };
+            let (col_start, col_span) = column_range(&grid_column);
+            let row_start = grid_row.start.filter(|l| *l > 0).map(|l| (l - 1) as usize);
+            let row_span = match (grid_row.start, grid_row.end, grid_row.span) {
                 (Some(a), Some(b), _) if b > a => (b - a) as usize,
                 (_, _, Some(n)) => n as usize,
                 _ => 1,
@@ -2584,6 +2592,19 @@ mod tests {
         let min = render(html, "body{margin:0} p{margin:0} .c{display:flex;flex-direction:column;justify-content:center;min-height:60px}", 300.0);
         assert!(text_y(&fixed) > 15.0, "{}", text_y(&fixed));
         assert_eq!(text_y(&min), text_y(&fixed));
+    }
+
+    #[test]
+    fn named_grid_areas_place_items_across_their_cells() {
+        let items = render("<html><body><div class='g'><div class='h'>H</div><div class='a'>A</div><div class='b'>B</div></div></body></html>",
+            "body{margin:0} .g{display:grid;grid-template:\"h h\" 20px \"a b\" 30px / 100px 1fr;width:400px} .h{grid-area:h} .a{grid-area:a} .b{grid-area:b}", 400.0);
+        let at = |label: &str| texts(&items).into_iter().find(|(c, _, _)| c == label).map(|(_, x, y)| (x, y)).expect("label");
+        let (h, a, b) = (at("H"), at("A"), at("B"));
+        assert_eq!(h.0, 0.0);
+        assert_eq!(a.0, 0.0);
+        assert_eq!(b.0, 100.0);
+        assert_eq!(a.1, b.1);
+        assert!(a.1 > h.1 + 10.0, "row two starts below the header: {h:?} {a:?}");
     }
 
     #[test]

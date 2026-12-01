@@ -224,6 +224,10 @@ pub struct Style {
     pub grid_rows: Rc<Tracks>,
     pub grid_column: GridPlacement,
     pub grid_row: GridPlacement,
+    /// `grid-template-areas`: one list of cell names per row (`.` is empty).
+    pub grid_areas: Rc<Vec<Vec<String>>>,
+    /// `grid-area: name` on an item, resolved against the container's areas.
+    pub grid_area: Option<String>,
     pub vertical_middle: bool,
     /// `<center>` and `align="center"`: block children are centred too.
     pub center_blocks: bool,
@@ -299,6 +303,8 @@ impl Style {
             grid_rows: Rc::new(Tracks::default()),
             grid_column: GridPlacement::default(),
             grid_row: GridPlacement::default(),
+            grid_areas: Rc::new(Vec::new()),
+            grid_area: None,
             vertical_middle: false,
             center_blocks: false,
             cell_spacing: None,
@@ -495,6 +501,51 @@ fn split_slash(value: &Value) -> (Vec<String>, Vec<String>) {
 }
 
 /// Applies one side of a grid placement (`3`, `-1`, `span 2`, `auto`).
+/// Rows of cell names from quoted strings (`"a b" "c d"`), in source order.
+fn grid_area_rows(value: Value) -> Vec<Vec<String>> {
+    parts(&value).into_iter().filter_map(|part| match part {
+        Value::String(text) => Some(text.split_whitespace().map(str::to_string).collect()),
+        _ => None,
+    }).collect()
+}
+
+/// `grid-template: "areas" track-size ... / columns`: rows and columns with their areas.
+fn grid_template(value: &Value, len: &dyn Fn(&Value) -> Option<Len>) -> (Tracks, Tracks, Vec<Vec<String>>) {
+    let mut row_values: Vec<Value> = Vec::new();
+    let mut column_values: Vec<Value> = Vec::new();
+    let mut areas = Vec::new();
+    let mut on_columns = false;
+    for part in parts(value) {
+        match part {
+            Value::String(text) => areas.push(text.split_whitespace().map(str::to_string).collect()),
+            Value::Keyword(k) if k == "/" => on_columns = true,
+            other if on_columns => column_values.push(other.clone()),
+            other => row_values.push(other.clone()),
+        }
+    }
+    let rows = track_list(&Value::Multiple(row_values), len);
+    let columns = track_list(&Value::Multiple(column_values), len);
+    (rows, columns, areas)
+}
+
+impl Style {
+    /// Inclusive (first row, last row, first column, last column) of a named area.
+    pub fn named_area(&self, name: &str) -> Option<(usize, usize, usize, usize)> {
+        let mut bounds: Option<(usize, usize, usize, usize)> = None;
+        for (r, row) in self.grid_areas.iter().enumerate() {
+            for (c, cell) in row.iter().enumerate() {
+                if cell == name {
+                    bounds = Some(match bounds {
+                        None => (r, r, c, c),
+                        Some((r0, r1, c0, c1)) => (r0.min(r), r1.max(r), c0.min(c), c1.max(c)),
+                    });
+                }
+            }
+        }
+        bounds
+    }
+}
+
 fn placement_side(tokens: &[String], mut placement: GridPlacement, start: bool) -> GridPlacement {
     let span = tokens.iter().any(|t| t.eq_ignore_ascii_case("span"));
     let number = tokens.iter().find_map(|t| t.parse::<i32>().ok());
@@ -1805,6 +1856,15 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                 style.basis = Len::Auto;
             }
         }
+        "grid-template-areas" => {
+            style.grid_areas = Rc::new(grid_area_rows(value.clone()));
+        }
+        "grid-template" => {
+            let (rows, columns, areas) = grid_template(value, &len);
+            style.grid_rows = Rc::new(rows);
+            style.grid_columns = Rc::new(columns);
+            style.grid_areas = Rc::new(areas);
+        }
         "grid-template-columns" | "grid-template-rows" => {
             let tracks = Rc::new(track_list(value, &len));
             if property == "grid-template-columns" {
@@ -1831,6 +1891,10 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
         }
         "grid-area" => {
             let tokens: Vec<String> = parts(value).iter().filter_map(|v| keyword(v)).collect();
+            if let [name] = tokens.as_slice() && !name.eq_ignore_ascii_case("auto") && name.parse::<i32>().is_err() && !name.eq_ignore_ascii_case("span") {
+                style.grid_area = Some(name.clone());
+                return;
+            }
             let sides: Vec<Vec<String>> = tokens.split(|t| t == "/").map(|s| s.to_vec()).collect();
             if let Some(row_start) = sides.first() {
                 style.grid_row = placement_side(row_start, GridPlacement::default(), true);
