@@ -145,6 +145,17 @@ impl Browser {
         Some(self.renderer.layout_document(&root, &page.styles, &page.images, &page.frames))
     }
 
+    /// Runs the page's due work: timers (including zero-delay ones), posted
+    /// messages and the microtasks they queue, up to a fixed budget. Returns
+    /// whether any task ran, meaning the page may have changed; call
+    /// [`Browser::reflow`] and repaint then. Cheap when nothing is due.
+    pub fn pump(&mut self) -> bool {
+        if self.page.is_none() {
+            return false;
+        }
+        self.script.run_tasks()
+    }
+
     /// The current document as HTML markup, after scripts changed it.
     pub fn document_html(&self) -> Option<String> {
         let page = self.page.as_ref()?;
@@ -1468,6 +1479,24 @@ mod tests {
     }
 
     #[cfg(feature = "liora")]
+    #[tokio::test]
+    async fn pump_runs_scheduled_work_and_reports_whether_anything_ran() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        assert!(!browser.pump(), "no page, nothing to run");
+        browser.load_html("<html><body><p id='p'>x</p></body></html>", "https://fixture.invalid/").await.unwrap();
+        assert!(!browser.pump(), "nothing scheduled after load");
+        browser.evaluate_script("setTimeout(function () { console.log('timer'); }, 0); new MessageChannel().port2.postMessage(1); var ch = new MessageChannel(); ch.port1.onmessage = function () { console.log('message'); }; ch.port2.postMessage(2);", "schedule.js").unwrap();
+        assert!(browser.pump());
+        let mut logs = Vec::new();
+        while let Ok((_, message)) = rx.try_recv() { logs.push(message); }
+        assert_eq!(logs, ["timer", "message"], "tasks run in the order they were queued");
+        assert!(!browser.pump(), "the queue is empty again");
+    }
+
     #[tokio::test]
     async fn live_script_mutations_reach_initial_and_subsequent_frames() {
         use crate::rendering::DisplayItem;

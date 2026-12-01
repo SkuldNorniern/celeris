@@ -87,8 +87,11 @@ pub trait ScriptEngine {
     }
 
     /// Runs the timers and messages that are due, up to a budget, so work
-    /// scheduled by scripts that ran since the last call happens.
-    fn run_tasks(&mut self) {}
+    /// scheduled by scripts that ran since the last call happens. Reports
+    /// whether any task ran (the page may have changed).
+    fn run_tasks(&mut self) -> bool {
+        false
+    }
 
     fn set_console_sender(&mut self, sender: ConsoleSender);
 
@@ -264,7 +267,8 @@ mod liora_engine {
 
         /// Runs timers with `next` (one task each) until none is due or the
         /// task budget is spent; a throwing timer is logged and skipped.
-        fn drain_tasks(&mut self, next: &str) {
+        fn drain_tasks(&mut self, next: &str) -> bool {
+            let mut ran = false;
             for _ in 0..TIMER_TASKS {
                 if let Err(error) = self.run_script(next, "timer") {
                     log::warn!(target: "javascript", "{error}");
@@ -272,7 +276,9 @@ mod liora_engine {
                 if self.realm.get_global("__celeris_timer_ran") != Value::Bool(true) {
                     break;
                 }
+                ran = true;
             }
+            ran
         }
     }
 
@@ -385,8 +391,8 @@ mod liora_engine {
             Ok(())
         }
 
-        fn run_tasks(&mut self) {
-            self.drain_tasks(NEXT_TIMER);
+        fn run_tasks(&mut self) -> bool {
+            self.drain_tasks(NEXT_TIMER)
         }
 
         fn set_console_sender(&mut self, sender: ConsoleSender) {
