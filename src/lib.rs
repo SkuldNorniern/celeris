@@ -1630,6 +1630,24 @@ mod tests {
         assert!(logs.contains(&"changed true".to_string()), "{logs:?}");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_click_between_the_words_of_a_link_is_on_the_link() {
+        let html = "<html><body style='margin:0'><p style='margin:0'>see <a id='a' href='/a'>main page</a> here</p>            <script>console.log('node ' + document.getElementById('a').__celeris_node());</script></body></html>";
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let (list, _) = browser.load_html(html, "https://example.test/page").await.unwrap();
+        let _ = list;
+        let node: usize = rx.try_iter().find_map(|(_, m)| m.strip_prefix("node ")?.parse().ok()).expect("link node");
+        let list = browser.reflow().unwrap();
+        // The gap between "main" and "page" lies inside the link.
+        let link = list.items().iter().find_map(|i| match i {
+            crate::rendering::DisplayItem::Link { x, y, width, height, .. } => Some((x + width / 2.0, y + height / 2.0)),
+            _ => None,
+        }).expect("link item");
+        assert_eq!(list.node_at(link), Some(node));
+    }
+
     #[tokio::test]
     async fn scripts_inserted_by_scripts_run_and_fire_load() {
         let base = serve_slow_scripts(std::time::Duration::ZERO);
@@ -2421,4 +2439,26 @@ fn form_encode(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod live_click_probe {
+    /// Loads RUNE_PROBE_URL, clicks the first link whose href contains RUNE_PROBE_LINK, and prints where it leads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs RUNE_PROBE_URL and RUNE_PROBE_LINK"]
+    async fn live_click_probe() {
+        let Ok(url) = std::env::var("RUNE_PROBE_URL") else { return };
+        let needle = std::env::var("RUNE_PROBE_LINK").unwrap_or_default();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (list, _) = browser.load_url(&url).await.unwrap();
+        let link = list.items().iter().find_map(|i| match i {
+            crate::rendering::DisplayItem::Link { href, x, y, width, height } if href.contains(&needle) => Some((href.clone(), x + width / 2.0, y + height / 2.0)),
+            _ => None,
+        });
+        let Some((href, x, y)) = link else { panic!("no link containing {needle:?}") };
+        let outcome = browser.click(x, y).await;
+        let requests = browser.take_page_requests();
+        eprintln!("PROBE link {href} at {x:.0},{y:.0} -> {outcome:?} requests {requests:?}");
+    }
 }

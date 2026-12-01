@@ -785,13 +785,14 @@ impl<'a> Context<'a> {
         let mut item_number = node.get_attribute("start").and_then(|s| s.parse::<i32>().ok()).unwrap_or(1);
         let reversed = node.get_attribute("reversed").is_some();
 
+        let owner_id = node.id();
         let flush_run = |run: &mut Vec<&Node>, cursor: &mut f32, extent: &mut f32, baseline: &mut Option<f32>, previous_margin: &mut f32, frag: &mut Frag| {
             if run.is_empty() {
                 return;
             }
             let origin = self.origin.get();
             let band = (!measure).then_some((origin.0 + x, origin.1 + y + *cursor + *previous_margin));
-            let (lines, height, used, first) = self.layout_inline(run, style, width, measure, band);
+            let (lines, height, used, first) = self.layout_inline(run, style, width, measure, band, owner_id);
             run.clear();
             if height <= 0.0 {
                 return;
@@ -1149,11 +1150,12 @@ impl<'a> Context<'a> {
     /// Inline content of `nodes` in line boxes of `width`. Returns the line
     /// fragments (relative to the content box), height, widest line and the
     /// first baseline.
-    fn layout_inline(&self, nodes: &[&Node], parent: &Style, width: f32, measure: bool, band: Option<(f32, f32)>) -> (Vec<Frag>, f32, f32, Option<f32>) {
+    /// `owner` is the element the nodes are the inline content of (`usize::MAX`: none), for clicks.
+    fn layout_inline(&self, nodes: &[&Node], parent: &Style, width: f32, measure: bool, band: Option<(f32, f32)>, owner: usize) -> (Vec<Frag>, f32, f32, Option<f32>) {
         let mut atoms = Vec::new();
         let mut boxes = Vec::new();
         for node in nodes {
-            self.atoms(node, parent, None, &[], &mut atoms, &mut boxes, width, measure, node.id());
+            self.atoms(node, parent, None, &[], &mut atoms, &mut boxes, width, measure, owner);
         }
         if !atoms.iter().any(|a| matches!(a, Atom::Word { .. } | Atom::Box { .. } | Atom::Break { .. } | Atom::Edge { .. })) {
             return (Vec::new(), 0.0, 0.0, None);
@@ -1302,7 +1304,9 @@ impl<'a> Context<'a> {
         for &(i, x) in &line.placed {
             match &atoms[i] {
                 Atom::Word { text, style, href, width, owner, .. } => {
-                    frag.regions.push((*owner, [x, baseline - style.font_size, *width, style.font_size * 1.25]));
+                    if *owner != usize::MAX {
+                        frag.regions.push((*owner, [x, baseline - style.font_size, *width, style.font_size * 1.25]));
+                    }
                     let joinable = run.as_ref().is_some_and(|(_, rx, rw, rs, rh)| Rc::ptr_eq(rs, style) && rh == href && (rx + rw - x).abs() < 0.5);
                     if joinable {
                         if let Some((t, _, w, _, _)) = run.as_mut() {
@@ -1314,7 +1318,10 @@ impl<'a> Context<'a> {
                         run = Some((text.clone(), x, *width, Rc::clone(style), href.clone()));
                     }
                 }
-                Atom::Space { style, width, href, .. } => {
+                Atom::Space { style, width, href, owner, .. } => {
+                    if *owner != usize::MAX {
+                        frag.regions.push((*owner, [x, baseline - style.font_size, *width, style.font_size * 1.25]));
+                    }
                     let joinable = run.as_ref().is_some_and(|(_, rx, rw, rs, rh)| Rc::ptr_eq(rs, style) && rh == href && (rx + rw - x).abs() < 0.5);
                     if joinable {
                         if let Some((t, _, w, _, _)) = run.as_mut() {
@@ -1436,17 +1443,17 @@ impl<'a> Context<'a> {
         }
         let mut first = true;
         if text.starts_with(char::is_whitespace) {
-            out.push(Atom::Space { width: space_width, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec() });
+            out.push(Atom::Space { width: space_width, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), owner });
         }
         for word in text.split_whitespace() {
             if !first {
-                out.push(Atom::Space { width: space_width, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec() });
+                out.push(Atom::Space { width: space_width, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), owner });
             }
             first = false;
             out.push(Atom::Word { width: self.text_width(word, &text_style), text: word.to_string(), style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), glue: style.nowrap, owner });
         }
         if !first && text.ends_with(char::is_whitespace) {
-            out.push(Atom::Space { width: space_width, style: Rc::clone(style), href, owners: owners.to_vec() });
+            out.push(Atom::Space { width: space_width, style: Rc::clone(style), href, owners: owners.to_vec(), owner });
         }
     }
 
@@ -1803,7 +1810,7 @@ impl<'a> Context<'a> {
     /// Lays out a flex item (an element, or text as an anonymous block).
     fn flex_item(&self, node: &Node, style: &Style, parent: &Style, cb: f32, sizing: Sizing) -> Laid {
         if let NodeType::Text(_) = node.node_type() {
-            let (lines, h, used, baseline) = self.layout_inline(&[node], parent, sizing.width.unwrap_or(cb), sizing.measure, None);
+            let (lines, h, used, baseline) = self.layout_inline(&[node], parent, sizing.width.unwrap_or(cb), sizing.measure, None, usize::MAX);
             let mut frag = Frag { w: sizing.width.unwrap_or(used), h, children: lines, ..Frag::default() };
             if sizing.measure {
                 frag.w = used;
@@ -2332,7 +2339,7 @@ impl InlineBox {
 
 enum Atom {
     Word { text: String, width: f32, style: Rc<Style>, href: Option<String>, owners: Vec<usize>, glue: bool, owner: usize },
-    Space { width: f32, style: Rc<Style>, href: Option<String>, owners: Vec<usize> },
+    Space { width: f32, style: Rc<Style>, href: Option<String>, owners: Vec<usize>, owner: usize },
     Break { style: Rc<Style> },
     Box { laid: Laid, href: Option<String>, owners: Vec<usize>, middle: bool },
     /// The start or end of an inline element's padding, border and margin.
