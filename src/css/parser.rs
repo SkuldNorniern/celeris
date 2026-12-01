@@ -6,6 +6,52 @@ pub struct CssParser {
     position: usize,
     function_depth: usize,
     media_depth: usize,
+    /// Style rules nested in the rule just parsed, flattened, waiting to be
+    /// added after it (see `take_nested`).
+    nested: Vec<Rule>,
+}
+
+/// Splits a selector list at its top-level commas (not those inside `()`).
+fn split_top_commas(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut current = String::new();
+    for c in text.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(current.trim().to_string());
+                current.clear();
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    if !current.trim().is_empty() {
+        parts.push(current.trim().to_string());
+    }
+    parts
+}
+
+/// The selector list a nested rule means under `parent`: `&` stands for the
+/// parent; without `&` the child is a compound of it (`:hover`, `[x]`), a
+/// combinator child, or a descendant.
+fn compose_selectors(parent: &str, child: &str) -> String {
+    let mut out = Vec::new();
+    for p in split_top_commas(parent) {
+        for c in split_top_commas(child) {
+            if c.contains('&') {
+                out.push(c.replace('&', &p));
+            } else if c.starts_with(':') || c.starts_with('[') {
+                out.push(format!("{p}{c}"));
+            } else {
+                out.push(format!("{p} {c}"));
+            }
+        }
+    }
+    out.join(", ")
 }
 
 #[cfg(test)]
@@ -63,6 +109,20 @@ mod regression_tests {
     }
 
     #[test]
+    fn nested_style_rules_flatten_against_their_parent() {
+        let sheet = CssParser::new(".card { color: red; &:hover { color: blue } .title { font-weight: bold } & .x { margin: 0 } }".into()).parse();
+        assert_eq!(sheet.rules().len(), 4);
+        for rule in sheet.rules() {
+            let Rule::StyleRule { declarations, .. } = rule else { panic!("style rule") };
+            assert_eq!(declarations.len(), 1);
+        }
+        let sheet = CssParser::new(".a { .b { .c { color: red } } }".into()).parse();
+        assert_eq!(sheet.rules().len(), 3);
+        let Rule::StyleRule { selectors, .. } = &sheet.rules()[2] else { panic!("style rule") };
+        assert_eq!(selectors.len(), 1);
+    }
+
+    #[test]
     fn keyframes_with_percentage_and_list_selectors_parse() {
         let sheet = CssParser::new("@keyframes spin { 0%, 50% { opacity: 0 } to { opacity: 1 } }".into()).parse();
         assert_eq!(sheet.rules().len(), 1);
@@ -86,7 +146,7 @@ mod regression_tests {
 
 impl CssParser {
     pub fn new(input: String) -> Self {
-        Self { input, position: 0, function_depth: 0, media_depth: 0 }
+        Self { input, position: 0, function_depth: 0, media_depth: 0, nested: Vec::new() }
     }
 
     pub fn parse(&mut self) -> StyleSheet {
@@ -99,6 +159,9 @@ impl CssParser {
             let start = self.position;
             if let Some(rule) = self.parse_rule() {
                 stylesheet.add_rule(rule);
+                for nested in self.take_nested() {
+                    stylesheet.add_rule(nested);
+                }
             } else {
                 skipped += 1;
                 if log::log_enabled!(log::Level::Debug) {
@@ -165,6 +228,7 @@ impl CssParser {
         }
 
         // Regular style rule
+        let prelude_start = self.position;
         let selectors = match self.parse_selectors() {
             Some(s) if !s.is_empty() => s,
             _ => {
@@ -172,6 +236,7 @@ impl CssParser {
                 return None;
             }
         };
+        let prelude = self.input.get(prelude_start..self.position).unwrap_or("").trim().to_string();
         self.consume_whitespace();
 
         if !self.expect_char('{') {
@@ -179,7 +244,7 @@ impl CssParser {
             return None;
         }
 
-        let declarations = self.parse_declarations();
+        let declarations = self.parse_block_with_nesting(Some(&prelude));
 
         if !self.expect_char('}') {
             log::trace!(target: "css", "parse_rule: expected '}}', found '{}'", self.peek_char());
@@ -200,6 +265,82 @@ impl CssParser {
             selectors,
             declarations,
         })
+    }
+
+    /// The style rules nested in the last rule parsed, in order.
+    fn take_nested(&mut self) -> Vec<Rule> {
+        std::mem::take(&mut self.nested)
+    }
+
+    /// A style block: declarations, and nested style rules, which are flattened
+    /// against `parent` into `self.nested`. Same stopping rules as
+    /// `parse_declarations`.
+    fn parse_block_with_nesting(&mut self, parent: Option<&str>) -> Vec<Declaration> {
+        let mut declarations = Vec::new();
+        let mut iterations = 0;
+        const MAX_DECLARATIONS: usize = 10000;
+        loop {
+            iterations += 1;
+            if iterations > MAX_DECLARATIONS {
+                break;
+            }
+            self.consume_whitespace();
+            if self.peek_char() == '}' || self.eof() {
+                break;
+            }
+            let start = self.position;
+            if self.nested_rule_ahead() {
+                self.parse_nested_rule(parent);
+            } else if let Some(declaration) = self.parse_declaration() {
+                declarations.push(declaration);
+            } else if self.position == start && !self.eof() {
+                self.next_char();
+            }
+            self.consume_whitespace();
+            if self.peek_char() == ';' {
+                self.next_char();
+            }
+        }
+        declarations
+    }
+
+    /// Whether a `{` comes before any `;` or `}` from here: a nested rule.
+    fn nested_rule_ahead(&self) -> bool {
+        for c in self.input.get(self.position..).unwrap_or("").chars() {
+            match c {
+                '{' => return true,
+                ';' | '}' => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// A nested style rule: its selectors composed with `parent`, its block
+    /// parsed, and the rule (then its own nested rules) queued in `self.nested`.
+    fn parse_nested_rule(&mut self, parent: Option<&str>) {
+        let start = self.position;
+        while !self.eof() && self.peek_char() != '{' && self.peek_char() != '}' {
+            self.next_char();
+        }
+        let text = self.input.get(start..self.position).unwrap_or("").trim().to_string();
+        let composed = match parent {
+            Some(p) => compose_selectors(p, &text),
+            None => text,
+        };
+        if !self.expect_char('{') {
+            return;
+        }
+        let saved = std::mem::take(&mut self.nested);
+        let declarations = self.parse_block_with_nesting(Some(&composed));
+        self.expect_char('}');
+        let grandchildren = std::mem::replace(&mut self.nested, saved);
+        let selectors = CssParser::new(composed.clone()).parse_selectors().unwrap_or_default();
+        if selectors.is_empty() {
+            return;
+        }
+        self.nested.push(Rule::StyleRule { selectors, declarations });
+        self.nested.extend(grandchildren);
     }
 
     fn parse_at_rule(&mut self) -> Option<Rule> {
@@ -314,6 +455,7 @@ impl CssParser {
             let start = self.position;
             if let Some(rule) = self.parse_rule() {
                 rules.push(Box::new(rule));
+                rules.extend(self.take_nested().into_iter().map(Box::new));
             } else if self.position == start || self.peek_char() != '}' {
                 self.position = start;
                 self.skip_rule();
@@ -358,6 +500,7 @@ impl CssParser {
             let start = self.position;
             if let Some(rule) = self.parse_rule() {
                 rules.push(Box::new(rule));
+                rules.extend(self.take_nested().into_iter().map(Box::new));
             } else {
                 self.position = start;
                 self.skip_rule();
