@@ -226,10 +226,19 @@ fn resolve_import(base: &str, import: &str) -> String {
     }
 }
 
-/// The text at `url`: a `data:` URL's body, or the response to a GET.
+/// The text at `url` for a script: the body of a successful response.
 pub fn fetch_text(url: &str, network: Option<&NetworkManager>) -> Result<String, String> {
+    let (status, body) = fetch_bytes(url, network)?;
+    if !(200..300).contains(&status) {
+        return Err(format!("NetworkError: the script at {url} could not be loaded"));
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// The status and body of a GET for `url` (a `data:` URL's body included).
+pub fn fetch_bytes(url: &str, network: Option<&NetworkManager>) -> Result<(u16, Vec<u8>), String> {
     if let Some(data) = url.strip_prefix("data:") {
-        return data_url_text(data);
+        return data_url_text(data).map(|text| (200, text.into_bytes()));
     }
     let manager = network.ok_or_else(|| "NetworkError: scripts cannot be fetched here".to_string())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -239,10 +248,79 @@ pub fn fetch_text(url: &str, network: Option<&NetworkManager>) -> Result<String,
     let response = runtime
         .block_on(manager.fetch(url))
         .map_err(|error| format!("NetworkError: {error:?}"))?;
-    if !(200..300).contains(&response.status.code) {
-        return Err(format!("NetworkError: the script at {url} could not be loaded"));
+    Ok((response.status.code, response.body))
+}
+
+/// Fetches started by a page: each runs on its own thread, and its result is
+/// reported on the next pump.
+pub struct Fetches {
+    next: u32,
+    network: Option<Arc<NetworkManager>>,
+    tx: Sender<(u32, Result<(u16, Vec<u8>), String>)>,
+    rx: Receiver<(u32, Result<(u16, Vec<u8>), String>)>,
+    results: RefCell<Vec<(u32, Result<(u16, Vec<u8>), String>)>>,
+}
+
+impl Default for Fetches {
+    fn default() -> Self {
+        let (tx, rx) = channel();
+        Self { next: 0, network: None, tx, rx, results: RefCell::new(Vec::new()) }
     }
-    Ok(String::from_utf8_lossy(&response.body).into_owned())
+}
+
+impl Fetches {
+    pub fn set_network(&mut self, network: Arc<NetworkManager>) {
+        self.network = Some(network);
+    }
+
+    /// Starts a GET of `url`; its id.
+    pub fn start(&mut self, url: String) -> u32 {
+        self.next += 1;
+        let id = self.next;
+        let tx = self.tx.clone();
+        let network = self.network.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("celeris-fetch-{id}"))
+            .stack_size(WORKER_STACK)
+            .spawn(move || {
+                let _ = tx.send((id, fetch_bytes(&url, network.as_deref())));
+            });
+        if spawned.is_err() {
+            let _ = self.tx.send((id, Err("the request could not start".to_string())));
+        }
+        id
+    }
+
+    fn gather(&self) {
+        let mut results = self.results.borrow_mut();
+        while let Ok(result) = self.rx.try_recv() {
+            results.push(result);
+        }
+    }
+
+    /// Whether a fetch finished since the last poll.
+    pub fn pending(&self) -> bool {
+        self.gather();
+        !self.results.borrow().is_empty()
+    }
+
+    /// The finished fetches since the last poll, as JSON: `{"id", "status",
+    /// "body"}` with the body hex-encoded, or `{"id", "error"}`.
+    pub fn poll_json(&self) -> String {
+        self.gather();
+        let results = std::mem::take(&mut *self.results.borrow_mut());
+        let items: Vec<String> = results
+            .into_iter()
+            .map(|(id, result)| match result {
+                Ok((status, body)) => {
+                    let hex: String = body.iter().map(|b| format!("{b:02x}")).collect();
+                    format!("{{\"id\":{id},\"status\":{status},\"body\":\"{hex}\"}}")
+                }
+                Err(message) => format!("{{\"id\":{id},\"error\":{}}}", json_string(&message)),
+            })
+            .collect();
+        format!("[{}]", items.join(","))
+    }
 }
 
 /// The body of `data:<meta>,<body>`, percent-decoded. Base64 bodies are not read.

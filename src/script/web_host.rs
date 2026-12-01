@@ -6,7 +6,7 @@
 //! the DOM's.
 
 use super::{CookieAccess, PageRequest};
-use super::worker_host::{Hub, Report, WorkerLink, fetch_text};
+use super::worker_host::{Fetches, Hub, Report, WorkerLink, fetch_text};
 use super::zlib_host;
 use crate::indexed_db::IndexedDb;
 use crate::storage::StorageArea;
@@ -53,6 +53,8 @@ const DIGEST: u32 = FIRST + 27;
 const ZLIB_CREATE: u32 = FIRST + 28;
 const ZLIB_WRITE: u32 = FIRST + 29;
 const ZLIB_CLOSE: u32 = FIRST + 30;
+const FETCH_START: u32 = FIRST + 31;
+const FETCH_POLL: u32 = FIRST + 32;
 
 /// What the page reaches through the host: its requests to the browser,
 /// waiting for the embedder, and the cookie jar.
@@ -71,6 +73,8 @@ pub(super) struct WebHost {
     indexed_db: RefCell<Arc<IndexedDb>>,
     /// The page's compression streams.
     zlib: RefCell<zlib_host::Streams>,
+    /// The page's fetches.
+    fetches: RefCell<Fetches>,
     /// This page's dedicated workers.
     workers: RefCell<Hub>,
     /// The link to the page, when this engine is a dedicated worker's.
@@ -91,11 +95,17 @@ impl WebHost {
     }
 
     pub(super) fn set_network(&self, network: Arc<crate::networking::NetworkManager>) {
+        self.fetches.borrow_mut().set_network(network.clone());
         self.workers.borrow_mut().set_network(network);
     }
 
     pub(super) fn set_worker_link(&self, link: WorkerLink) {
         *self.worker_link.borrow_mut() = Some(link);
+    }
+
+    /// Whether a fetch finished that the page has not handled yet.
+    pub(super) fn fetches_pending(&self) -> bool {
+        self.fetches.borrow().pending()
     }
 
     /// Whether a worker reported something the page has not handled yet.
@@ -213,6 +223,8 @@ pub(super) fn install(realm: &mut Realm) {
         (ZLIB_CREATE, "__celeris_zlib_create", 2),
         (ZLIB_WRITE, "__celeris_zlib_write", 3),
         (ZLIB_CLOSE, "__celeris_zlib_close", 1),
+        (FETCH_START, "__celeris_fetch_start", 1),
+        (FETCH_POLL, "__celeris_fetch_poll", 0),
     ] {
         let function = realm.heap_mut().alloc_host_function(binding, name, length);
         realm.set_global(name, function);
@@ -334,6 +346,8 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             let output = host.zlib.borrow_mut().write(int_arg(args, 0), &input, finish).map_err(Value::String)?;
             Ok(uint8_array(output, heap))
         }
+        FETCH_START => Ok(Value::Int(host.fetches.borrow_mut().start(text(0).unwrap_or_default()) as i32)),
+        FETCH_POLL => Ok(Value::String(host.fetches.borrow().poll_json())),
         ZLIB_CLOSE => {
             host.zlib.borrow_mut().close(int_arg(args, 0));
             Ok(Value::Undefined)

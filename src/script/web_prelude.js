@@ -819,9 +819,101 @@
 
   // ---- networking stubs: requests fail as if offline --------------------------------
 
-  define(window, 'fetch', function (input) {
-    return Promise.reject(new TypeError('Failed to fetch'));
+  // ---- fetch: GET requests run on their own threads (worker_host.rs) and their
+  // results arrive on the pump. Other methods are not sent yet.
+  var fetchWaiting = {};
+  function bytesFromHex(hex) {
+    var out = new Uint8Array(hex.length / 2);
+    for (var i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+    return out;
+  }
+  function bodyBytes(body) {
+    if (body === undefined || body === null) return new Uint8Array(0);
+    if (typeof body === 'string') return new TextEncoder().encode(body);
+    if (body instanceof ArrayBuffer) return new Uint8Array(body);
+    if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+    return new TextEncoder().encode(String(body));
+  }
+  function Response(body, init) {
+    init = init || {};
+    this.__bytes = bodyBytes(body);
+    this.__body = null;
+    this.status = init.status === undefined ? 200 : Number(init.status);
+    this.statusText = init.statusText === undefined ? '' : String(init.statusText);
+    this.ok = this.status >= 200 && this.status < 300;
+    this.headers = new Headers(init.headers);
+    this.url = init.url === undefined ? '' : String(init.url);
+    this.type = 'basic';
+    this.redirected = false;
+    this.bodyUsed = false;
+  }
+  Object.defineProperty(Response.prototype, 'body', {
+    get: function () {
+      if (this.__body === null) {
+        var bytes = this.__bytes;
+        this.__body = new ReadableStream({
+          start: function (controller) {
+            if (bytes.length) controller.enqueue(bytes);
+            controller.close();
+          }
+        });
+      }
+      return this.__body;
+    }
   });
+  function consumeBody(response) {
+    if (response.bodyUsed) return Promise.reject(new TypeError('Body is unusable: Body has already been read'));
+    response.bodyUsed = true;
+    return Promise.resolve(response.__bytes);
+  }
+  Response.prototype.arrayBuffer = function () {
+    return consumeBody(this).then(function (b) { return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); });
+  };
+  Response.prototype.text = function () {
+    return consumeBody(this).then(function (b) { return new TextDecoder().decode(b); });
+  };
+  Response.prototype.json = function () {
+    return this.text().then(function (t) { return JSON.parse(t); });
+  };
+  Response.prototype.clone = function () {
+    return new Response(this.__bytes, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url });
+  };
+  define(window, 'Response', Response);
+
+  function Request(input, init) {
+    init = init || {};
+    var source = typeof input === 'object' && input !== null ? input : null;
+    this.url = source ? source.url : new URL(String(input), location.href).href;
+    this.method = String(init.method || (source && source.method) || 'GET').toUpperCase();
+    this.headers = new Headers(init.headers);
+  }
+  define(window, 'Request', Request);
+
+  window.__celeris_fetch_dispatch = function () {
+    var results = JSON.parse(__celeris_fetch_poll());
+    for (var i = 0; i < results.length; i++) {
+      var waiting = fetchWaiting[results[i].id];
+      delete fetchWaiting[results[i].id];
+      if (!waiting) continue;
+      if (results[i].error !== undefined) {
+        waiting.reject(new TypeError('Failed to fetch'));
+      } else {
+        waiting.resolve(new Response(bytesFromHex(results[i].body), { status: results[i].status, url: waiting.url }));
+      }
+    }
+  };
+
+  window.fetch = function fetch(input, init) {
+    return new Promise(function (resolve, reject) {
+      var request = new Request(input, init);
+      if (request.method !== 'GET') {
+        reject(new TypeError('Failed to fetch: only GET requests are sent'));
+        return;
+      }
+      var id = __celeris_fetch_start(request.url);
+      fetchWaiting[id] = { resolve: resolve, reject: reject, url: request.url };
+    });
+  };
   function XMLHttpRequest() {
     this.readyState = 0;
     this.status = 0;

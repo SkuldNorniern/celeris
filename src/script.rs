@@ -447,7 +447,8 @@ mod liora_engine {
             let timers = self.drain_tasks(DUE_TIMER);
             let sockets = self.run_script("__celeris_ws_ran = __celeris_ws_dispatch();", "websocket").is_ok() && self.realm.get_global("__celeris_ws_ran") == Value::Bool(true);
             let workers = self.web.workers_pending() && self.run_script("__celeris_worker_dispatch_events();", "worker").is_ok();
-            timers || sockets || workers
+            let fetched = self.web.fetches_pending() && self.run_script("__celeris_fetch_dispatch();", "fetch").is_ok();
+            timers || sockets || workers || fetched
         }
 
         fn set_console_sender(&mut self, sender: ConsoleSender) {

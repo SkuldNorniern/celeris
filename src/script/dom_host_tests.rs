@@ -915,3 +915,23 @@ pump();"##,
     engine.dom_content_loaded().unwrap();
     assert_eq!(rx.try_recv().unwrap().1, "same true 4000");
 }
+
+#[test]
+fn fetch_answers_with_a_response_whose_body_is_a_stream() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"fetch('data:text/plain,hello%20fetch').then(function (response) {
+  console.log('status ' + response.status + ' ' + response.ok);
+  return response.body.getReader().read().then(function (chunk) {
+    console.log('chunk ' + new TextDecoder().decode(chunk.value));
+  });
+}).then(function () { console.log('done'); }, function (e) { console.log('fetch failed ' + e); });"##,
+            "fetch.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "status 200 true");
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "chunk hello fetch");
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "done");
+}
