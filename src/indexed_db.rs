@@ -280,6 +280,7 @@ pub struct IndexedDb {
 enum Undo {
     Record { origin: String, name: String, store: String, key: Key, previous: Option<Record> },
     Database { origin: String, name: String, previous: Option<Database> },
+    Generator { origin: String, name: String, store: String, previous: u64 },
 }
 
 fn store_mut<'a>(db: &'a mut Database, name: &str) -> Result<&'a mut Store, Failure> {
@@ -481,9 +482,11 @@ impl IndexedDb {
         self.with_store(origin, name, store, |s| s.indexes.remove(index).map(drop).ok_or_else(|| fail("NotFoundError", "The specified index was not found.")))
     }
 
-    /// The store's next generated key, advancing the generator.
-    pub fn next_generated_key(&self, origin: &str, name: &str, store: &str) -> Result<Key, Failure> {
+    /// The store's next generated key, advancing the generator (taken back
+    /// if the transaction aborts).
+    pub fn next_generated_key(&self, origin: &str, name: &str, store: &str, journal: u32) -> Result<Key, Failure> {
         self.with_store(origin, name, store, |s| {
+            self.push_undo(journal, Undo::Generator { origin: origin.to_string(), name: name.to_string(), store: store.to_string(), previous: s.next_key });
             s.next_key += 1;
             Ok(Key::Number((s.next_key - 1) as f64))
         })
@@ -524,6 +527,7 @@ impl IndexedDb {
             s.remove_record(&key);
             if let (Key::Number(n), true) = (&key, s.auto_increment) {
                 if *n >= 1.0 && n.floor() + 1.0 > s.next_key as f64 {
+                    self.push_undo(journal, Undo::Generator { origin: origin.to_string(), name: name.to_string(), store: store.to_string(), previous: s.next_key });
                     s.next_key = n.floor() as u64 + 1;
                 }
             }
@@ -632,6 +636,11 @@ impl IndexedDb {
                         databases.remove(&(origin, name));
                     }
                 },
+                Undo::Generator { origin, name, store, previous } => {
+                    if let Some(s) = databases.get_mut(&(origin, name)).and_then(|db| db.stores.get_mut(&store)) {
+                        s.next_key = previous;
+                    }
+                }
                 Undo::Record { origin, name, store, key, previous } => {
                     let Some(s) = databases.get_mut(&(origin, name)).and_then(|db| db.stores.get_mut(&store)) else { continue };
                     s.remove_record(&key);
@@ -973,10 +982,10 @@ mod tests {
         let db = IndexedDb::default();
         db.open("o", "db", None).unwrap();
         db.create_store("o", "db", "st", None, true, 0).unwrap();
-        assert_eq!(db.next_generated_key("o", "db", "st").unwrap(), n(1.0));
-        assert_eq!(db.next_generated_key("o", "db", "st").unwrap(), n(2.0));
+        assert_eq!(db.next_generated_key("o", "db", "st", 0).unwrap(), n(1.0));
+        assert_eq!(db.next_generated_key("o", "db", "st", 0).unwrap(), n(2.0));
         db.put("o", "db", "st", Some(n(10.0)), "x".into(), Vec::new(), false, 0).unwrap();
-        assert_eq!(db.next_generated_key("o", "db", "st").unwrap(), n(11.0));
+        assert_eq!(db.next_generated_key("o", "db", "st", 0).unwrap(), n(11.0));
     }
 
     #[test]
@@ -1007,6 +1016,18 @@ mod tests {
         let db = fixture();
         assert_eq!(db.version("other", "db"), None);
         assert_eq!(db.get("other", "db", "st", &n(1.0)).unwrap_err().name, "NotFoundError");
+    }
+
+    #[test]
+    fn an_aborted_transaction_gives_back_its_generated_keys() {
+        let db = IndexedDb::default();
+        db.open("o", "db", None).unwrap();
+        db.create_store("o", "db", "st", None, true, 0).unwrap();
+        let journal = db.begin();
+        assert_eq!(db.next_generated_key("o", "db", "st", journal).unwrap(), n(1.0));
+        assert_eq!(db.next_generated_key("o", "db", "st", journal).unwrap(), n(2.0));
+        db.rollback(journal);
+        assert_eq!(db.next_generated_key("o", "db", "st", 0).unwrap(), n(1.0));
     }
 
     #[test]

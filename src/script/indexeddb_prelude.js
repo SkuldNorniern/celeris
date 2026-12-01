@@ -481,12 +481,12 @@
         if (primary !== undefined) throw dataError('The object store uses in-line keys and the key parameter was provided.');
         primary = keyAt(stored, meta.keyPath);
         if (primary === undefined && meta.autoIncrement) {
-          primary = host('nextKey', txn.db.__origin, txn.db.name, store.name);
+          primary = host('nextKey', txn.db.__origin, txn.db.name, store.name, txn.__journal);
           if (typeof stored !== 'object' || stored === null) throw dataError('The object store uses in-line keys, but the value is not an object.');
           setKeyAt(stored, meta.keyPath, primary);
         }
       } else if (primary === undefined && meta.autoIncrement) {
-        primary = host('nextKey', txn.db.__origin, txn.db.name, store.name);
+        primary = host('nextKey', txn.db.__origin, txn.db.name, store.name, txn.__journal);
       }
       if (primary === undefined) throw dataError('Evaluating the object store\'s key path did not yield a value.');
       keyWire(primary);
@@ -866,7 +866,7 @@
   // them to close (versionchange) and can see when they have not (blocked).
   var connections = {};
   function connectionsOf(origin, name) {
-    var key = origin + ' ' + name;
+    var key = origin + '\u0000' + name;
     return connections[key] || (connections[key] = []);
   }
   function openConnections(origin, name) {

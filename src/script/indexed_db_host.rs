@@ -155,7 +155,7 @@ fn dispatch(db: &IndexedDb, args: &[Value]) -> Result<String, Failure> {
             db.delete_index(&origin, &name, &store()?, &required(args, 4)?, journal_arg(args, 5))?;
             "null".to_string()
         }
-        "nextKey" => key_json(&db.next_generated_key(&origin, &name, &store()?)?),
+        "nextKey" => key_json(&db.next_generated_key(&origin, &name, &store()?, journal_arg(args, 4))?),
         "put" => {
             let key = key_arg(args, 4)?;
             let entries = entries_of(wire_array(args, 6));
