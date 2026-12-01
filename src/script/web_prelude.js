@@ -831,27 +831,57 @@
     this['delete'] = function (k) { delete map[String(k).toLowerCase()]; };
     this.forEach = function (cb, thisArg) { Object.keys(map).forEach(function (k) { cb.call(thisArg, map[k], k); }); };
   });
+  // AbortSignal: an event target that is aborted by its controller, or
+  // already aborted by the static helpers. Its `reason` is never undefined
+  // once aborted (a browser gives an AbortError when no reason is passed).
+  function AbortSignal() {
+    this.aborted = false;
+    this.reason = undefined;
+    this.onabort = null;
+    this.__listeners = [];
+  }
+  AbortSignal.prototype.addEventListener = function (type, listener) {
+    if (type === 'abort' && this.__listeners.indexOf(listener) < 0) this.__listeners.push(listener);
+  };
+  AbortSignal.prototype.removeEventListener = function (type, listener) {
+    if (type === 'abort') this.__listeners = this.__listeners.filter(function (l) { return l !== listener; });
+  };
+  AbortSignal.prototype.throwIfAborted = function () { if (this.aborted) throw this.reason; };
+  AbortSignal.prototype.dispatchEvent = function (event) {
+    var listeners = this.__listeners.slice();
+    if (typeof this.onabort === 'function') this.onabort.call(this, event);
+    for (var i = 0; i < listeners.length; i++) listeners[i].call(this, event);
+    return true;
+  };
+  function abortSignal(signal, reason) {
+    if (signal.aborted) return;
+    signal.aborted = true;
+    signal.reason = reason === undefined ? new DOMException('signal is aborted without reason', 'AbortError') : reason;
+    signal.dispatchEvent({ type: 'abort', target: signal });
+  }
+  AbortSignal.abort = function (reason) {
+    var signal = new AbortSignal();
+    abortSignal(signal, reason);
+    return signal;
+  };
+  AbortSignal.timeout = function (ms) {
+    var signal = new AbortSignal();
+    setTimeout(function () { abortSignal(signal, new DOMException('signal timed out', 'TimeoutError')); }, ms);
+    return signal;
+  };
+  AbortSignal.any = function (signals) {
+    var signal = new AbortSignal();
+    Array.prototype.forEach.call(signals, function (source) {
+      if (source.aborted) abortSignal(signal, source.reason);
+      else source.addEventListener('abort', function () { abortSignal(signal, source.reason); });
+    });
+    return signal;
+  };
+  window.AbortSignal = AbortSignal;
   define(window, 'AbortController', function AbortController() {
-    var listeners = [];
-    var signal = {
-      aborted: false,
-      reason: undefined,
-      onabort: null,
-      addEventListener: function (type, listener) { if (type === 'abort') listeners.push(listener); },
-      removeEventListener: function (type, listener) { listeners = listeners.filter(function (l) { return l !== listener; }); },
-      throwIfAborted: function () { if (signal.aborted) throw signal.reason; }
-    };
-    this.signal = signal;
-    // Without a reason the signal's reason is an AbortError, never undefined.
-    this.abort = function (reason) {
-      if (signal.aborted) return;
-      signal.aborted = true;
-      signal.reason = reason === undefined ? new DOMException('signal is aborted without reason', 'AbortError') : reason;
-      var event = { type: 'abort', target: signal };
-      if (typeof signal.onabort === 'function') signal.onabort(event);
-      listeners.slice().forEach(function (listener) { listener.call(signal, event); });
-    };
+    this.signal = new AbortSignal();
   });
+  window.AbortController.prototype.abort = function (reason) { abortSignal(this.signal, reason); };
   define(window, 'BroadcastChannel', function BroadcastChannel(name) {
     this.name = name;
     this.postMessage = function () {};

@@ -445,3 +445,18 @@ fn posted_messages_and_zero_timers_run_before_dom_content_loaded() {
     engine.dom_content_loaded().unwrap();
     assert_eq!(logs(&rx), ["message flush", "dcl true", "timer true"]);
 }
+
+#[test]
+fn abort_signal_is_a_class_with_static_helpers() {
+    let (mut engine, _root, rx) = fixture();
+    engine
+        .run_script(
+            "var c = new AbortController(); console.log(c.signal instanceof AbortSignal, typeof AbortSignal.abort, typeof AbortSignal.timeout, typeof AbortSignal.any); var seen = []; c.signal.onabort = function () { seen.push('on'); }; c.abort(new Error('stop')); console.log(c.signal.aborted, c.signal.reason.message, seen.join(',')); var s = AbortSignal.abort(); console.log(s.aborted, s.reason.name); var any = AbortSignal.any([new AbortController().signal, c.signal]); console.log(any.aborted, any.reason.message);",
+            "signal.js",
+        )
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "true function function function");
+    assert_eq!(rx.try_recv().unwrap().1, "true stop on");
+    assert_eq!(rx.try_recv().unwrap().1, "true AbortError");
+    assert_eq!(rx.try_recv().unwrap().1, "true stop");
+}
