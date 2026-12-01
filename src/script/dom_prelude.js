@@ -93,8 +93,10 @@
   }
 
   function report(error) {
-    var where = error && typeof error.stack === 'string' ? ' [' + error.stack.split('\n')[1] + ']' : '';
-    console.error('Uncaught ' + (error && error.message ? error.name + ': ' + error.message : String(error)) + where);
+    var isError = error !== null && typeof error === 'object' && 'message' in error;
+    var text = isError ? (error.name || 'Error') + ': ' + error.message : typeof error + ' ' + String(error);
+    var frames = error && typeof error.stack === 'string' ? error.stack.split('\n').slice(1, 4).join(' | ') : '';
+    console.error('Uncaught ' + text + (frames ? ' [' + frames + ']' : ' [no stack]'));
   }
 
   function invoke(target, event) {

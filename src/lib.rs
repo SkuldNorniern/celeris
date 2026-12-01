@@ -1700,6 +1700,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn uncaught_reports_name_message_and_a_frame() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html("<html><body></body></html>", "https://fixture.invalid/").await.unwrap();
+        browser.evaluate_script("setTimeout(function () { throw new TypeError('boom'); }, 0); setTimeout(function () { throw 'plain'; }, 0);", "throw.js").unwrap();
+        browser.pump();
+        browser.pump();
+        let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(logs.iter().any(|m| m.starts_with("Uncaught TypeError: boom [") && m.contains("at 3:")), "{logs:?}");
+        assert!(logs.iter().any(|m| m == "Uncaught string plain [no stack]"), "{logs:?}");
+    }
+
+    #[tokio::test]
     async fn page_websocket_echoes_through_pump() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
