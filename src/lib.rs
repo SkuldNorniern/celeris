@@ -1513,6 +1513,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn module_scripts_run_before_domcontentloaded_listeners() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(r#"<html><body>
+            <script>console.log('classic-start', typeof window.modRan);</script>
+            <script type="module">window.modRan = true; console.log('module');</script>
+            <script>
+                document.addEventListener('DOMContentLoaded', function () { console.log('dcl', window.modRan); });
+                window.addEventListener('load', function () { console.log('load'); });
+            </script>
+        </body></html>"#, "https://fixture.invalid/").await.unwrap();
+        let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert_eq!(logs, ["classic-start undefined", "module", "dcl true", "load"], "{logs:?}");
+    }
+
+    #[tokio::test]
     async fn host_accessors_are_reflected_on_prototypes() {
         let mut browser = super::Browser::new(super::BrowserConfig {
             headless: true, debug: false, enable_javascript: true,
