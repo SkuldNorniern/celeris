@@ -1795,8 +1795,9 @@ impl<'a> Context<'a> {
             let frame_w = resolve_edges(&s.padding, width)[1] + resolve_edges(&s.padding, width)[3] + s.border[1] + s.border[3];
             let to_border = |w: f32| if s.border_box { w } else { w + frame_w };
             let max = self.item_max_content(node, s, style) - margins[1] - margins[3];
-            // Intrinsic sizing has no definite main size, so items contribute their max-content.
-            let base = if measure {
+            // A zero basis (flex: 1) would otherwise measure as its min-content in intrinsic sizing.
+            let zero_basis = matches!(s.basis, Len::Fixed { px, pct } if px == 0.0 && pct == 0.0);
+            let base = if measure && zero_basis {
                 max
             } else {
                 definite(s.basis, width)
