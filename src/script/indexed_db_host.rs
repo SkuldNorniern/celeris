@@ -115,7 +115,11 @@ fn dispatch(db: &IndexedDb, args: &[Value]) -> Result<String, Failure> {
             "null".to_string()
         }
         "delete" => {
-            db.delete_database(&origin, &name);
+            db.delete_database(&origin, &name)?;
+            "null".to_string()
+        }
+        "flush" => {
+            db.flush(&origin, &name)?;
             "null".to_string()
         }
         "describe" => db.describe(&origin, &name).unwrap_or_else(|| "null".to_string()),

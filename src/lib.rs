@@ -37,6 +37,14 @@ impl Network {
             indexed_db: std::sync::Arc::new(indexed_db::IndexedDb::default()),
         }
     }
+
+    /// A network whose IndexedDB databases are kept in `dir`, the profile's
+    /// own folder; the rest is as in [`Network::new`].
+    pub fn with_indexed_db_dir(dir: std::path::PathBuf) -> Self {
+        let mut network = Self::new();
+        network.indexed_db = std::sync::Arc::new(indexed_db::IndexedDb::in_directory(dir));
+        network
+    }
 }
 
 impl script::CookieAccess for Network {

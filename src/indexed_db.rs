@@ -6,6 +6,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// A spec key: numbers, dates, strings (UTF-16 code units), binary, arrays.
@@ -262,9 +263,12 @@ pub struct Opened {
     pub upgrade: bool,
 }
 
+/// The profile's databases. With a directory they are kept there: one file
+/// per origin and database, written by [`IndexedDb::flush`].
 #[derive(Default)]
 pub struct IndexedDb {
     databases: Mutex<BTreeMap<(String, String), Database>>,
+    dir: Option<PathBuf>,
 }
 
 fn store_mut<'a>(db: &'a mut Database, name: &str) -> Result<&'a mut Store, Failure> {
@@ -364,11 +368,16 @@ impl IndexedDb {
         self.with_db(origin, name, |db| {
             db.version = version;
             Ok(())
-        })
+        })?;
+        self.flush(origin, name)
     }
 
-    pub fn delete_database(&self, origin: &str, name: &str) {
+    pub fn delete_database(&self, origin: &str, name: &str) -> Result<(), Failure> {
         self.lock().remove(&(origin.to_string(), name.to_string()));
+        match self.file_of(origin, name) {
+            Some(path) if path.exists() => std::fs::remove_file(path).map_err(io_failure),
+            _ => Ok(()),
+        }
     }
 
     /// The database's schema as JSON, for the page's `objectStoreNames` and
@@ -571,6 +580,163 @@ impl IndexedDb {
     }
 }
 
+impl IndexedDb {
+    /// Databases kept in `dir`, loaded now. Writes reach it on
+    /// [`IndexedDb::flush`] and on version changes.
+    pub fn in_directory(dir: PathBuf) -> Self {
+        let mut databases = BTreeMap::new();
+        for origin_dir in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let Some(origin) = origin_dir.file_name().to_str().and_then(unhex) else { continue };
+            for file in std::fs::read_dir(origin_dir.path()).into_iter().flatten().flatten() {
+                let path = file.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("idb") {
+                    continue;
+                }
+                let Some(name) = path.file_stem().and_then(|s| s.to_str()).and_then(unhex) else { continue };
+                if let Some(db) = std::fs::read_to_string(&path).ok().and_then(|text| deserialize(&text)) {
+                    databases.insert((origin.clone(), name), db);
+                }
+            }
+        }
+        Self { databases: Mutex::new(databases), dir: Some(dir) }
+    }
+
+    fn file_of(&self, origin: &str, name: &str) -> Option<PathBuf> {
+        let dir = self.dir.as_ref()?;
+        Some(dir.join(hex_encode(origin.as_bytes())).join(format!("{}.idb", hex_encode(name.as_bytes()))))
+    }
+
+    /// Writes the database to its file, when the profile keeps one.
+    pub fn flush(&self, origin: &str, name: &str) -> Result<(), Failure> {
+        let Some(path) = self.file_of(origin, name) else { return Ok(()) };
+        let text = match self.lock().get(&(origin.to_string(), name.to_string())) {
+            Some(db) => serialize(db),
+            None => return Ok(()),
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(io_failure)?;
+        }
+        let temporary = path.with_extension("tmp");
+        std::fs::write(&temporary, text).map_err(io_failure)?;
+        std::fs::rename(&temporary, &path).map_err(io_failure)
+    }
+}
+
+fn io_failure(error: std::io::Error) -> Failure {
+    Failure { name: "UnknownError", message: format!("The database could not be written: {error}") }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The UTF-8 text behind a hex field.
+fn unhex(text: &str) -> Option<String> {
+    String::from_utf8(hex_bytes(text.as_bytes())?).ok()
+}
+
+/// A key in the wire format [`parse_key`] reads back.
+pub fn key_wire(key: &Key) -> String {
+    match key {
+        Key::Number(n) => format!("n{n};"),
+        Key::Date(ms) => format!("d{ms};"),
+        Key::String(units) => format!("s{};", units.iter().map(|u| format!("{u:04x}")).collect::<String>()),
+        Key::Binary(bytes) => format!("b{};", hex_encode(bytes)),
+        Key::Array(items) => format!("a{};{}", items.len(), items.iter().map(key_wire).collect::<String>()),
+    }
+}
+
+/// The index entries of a record as one key: `[[name, [keys...]], ...]`.
+fn entries_key(entries: &[(String, Vec<Key>)]) -> Key {
+    Key::Array(
+        entries
+            .iter()
+            .map(|(name, keys)| Key::Array(vec![Key::String(name.encode_utf16().collect()), Key::Array(keys.clone())]))
+            .collect(),
+    )
+}
+
+fn entries_from(key: Key) -> Vec<(String, Vec<Key>)> {
+    let Key::Array(items) = key else { return Vec::new() };
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            Key::Array(pair) => match pair.as_slice() {
+                [Key::String(name), Key::Array(keys)] => Some((String::from_utf16_lossy(name), keys.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The database as lines: `v`, then per store an `s` line, its `i` index
+/// lines and its `r` record lines. Text fields are hex; `-` marks an absent
+/// key path.
+fn serialize(db: &Database) -> String {
+    let mut out = format!("v {}\n", db.version);
+    for (name, store) in &db.stores {
+        let store_hex = hex_encode(name.as_bytes());
+        let key_path = store.key_path.as_deref().map_or("-".to_string(), |p| hex_encode(p.as_bytes()));
+        out.push_str(&format!("s {store_hex} {key_path} {} {}\n", u8::from(store.auto_increment), store.next_key));
+        for (index_name, index) in &store.indexes {
+            out.push_str(&format!(
+                "i {store_hex} {} {} {} {}\n",
+                hex_encode(index_name.as_bytes()),
+                hex_encode(index.key_path.as_bytes()),
+                u8::from(index.unique),
+                u8::from(index.multi_entry)
+            ));
+        }
+        for (key, record) in &store.records {
+            out.push_str(&format!(
+                "r {store_hex} {} {} {}\n",
+                hex_encode(key_wire(key).as_bytes()),
+                hex_encode(record.value.as_bytes()),
+                hex_encode(key_wire(&entries_key(&record.index_entries)).as_bytes())
+            ));
+        }
+    }
+    out
+}
+
+fn deserialize(text: &str) -> Option<Database> {
+    let mut db = Database::default();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        match fields.as_slice() {
+            ["v", version] => db.version = version.parse().ok()?,
+            ["s", name, key_path, auto, next] => {
+                let store = Store {
+                    key_path: if *key_path == "-" { None } else { Some(unhex(key_path)?) },
+                    auto_increment: *auto == "1",
+                    next_key: next.parse().ok()?,
+                    ..Store::default()
+                };
+                db.stores.insert(unhex(name)?, store);
+            }
+            ["i", store, name, key_path, unique, multi] => {
+                let index = Index {
+                    key_path: unhex(key_path)?,
+                    unique: *unique == "1",
+                    multi_entry: *multi == "1",
+                    entries: BTreeMap::new(),
+                };
+                db.stores.get_mut(&unhex(store)?)?.indexes.insert(unhex(name)?, index);
+            }
+            ["r", store, key, value, entries] => {
+                let key = parse_key(&unhex(key)?)?;
+                let entries = entries_from(parse_key(&unhex(entries)?)?);
+                let store = db.stores.get_mut(&unhex(store)?)?;
+                store.file_under(&key, &entries);
+                store.records.insert(key, Record { value: unhex(value)?, index_entries: entries });
+            }
+            _ => return None,
+        }
+    }
+    Some(db)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,7 +908,7 @@ mod tests {
         assert_eq!(db.get("o", "db", "st", &n(1.0)).unwrap(), None);
         db.delete_store("o", "db", "st").unwrap();
         assert_eq!(db.describe("o", "db").unwrap(), "{\"version\":0,\"stores\":[]}");
-        db.delete_database("o", "db");
+        db.delete_database("o", "db").unwrap();
         assert_eq!(db.version("o", "db"), None);
     }
 
@@ -762,5 +928,41 @@ mod tests {
         let db = fixture();
         assert_eq!(db.version("other", "db"), None);
         assert_eq!(db.get("other", "db", "st", &n(1.0)).unwrap_err().name, "NotFoundError");
+    }
+
+    #[test]
+    fn a_profile_directory_keeps_databases_across_instances() {
+        let dir = std::env::temp_dir().join(format!("celeris-idb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        const ORIGIN: &str = "https://a.test";
+        let before = {
+            let db = IndexedDb::in_directory(dir.clone());
+            db.open(ORIGIN, "app", None).unwrap();
+            db.create_store(ORIGIN, "app", "notes", Some("id".into()), true).unwrap();
+            db.create_index(ORIGIN, "app", "notes", "by_tag", "tag", false, true, Vec::new()).unwrap();
+            db.set_version(ORIGIN, "app", 1).unwrap();
+            let entries = vec![("by_tag".to_string(), vec![s("x"), s("y")])];
+            db.put(ORIGIN, "app", "notes", Some(n(1.0)), "{\"text\":\"a\"}".into(), entries, false).unwrap();
+            db.put(ORIGIN, "app", "notes", Some(Key::Date(9.0)), "{}".into(), Vec::new(), false).unwrap();
+            db.flush(ORIGIN, "app").unwrap();
+            db.describe(ORIGIN, "app").unwrap()
+        };
+        let reopened = IndexedDb::in_directory(dir.clone());
+        assert_eq!(reopened.version(ORIGIN, "app"), Some(1));
+        assert_eq!(reopened.describe(ORIGIN, "app").unwrap(), before);
+        assert_eq!(reopened.get(ORIGIN, "app", "notes", &n(1.0)).unwrap().as_deref(), Some("{\"text\":\"a\"}"));
+        let tagged = reopened.query(ORIGIN, "app", "notes", Some("by_tag"), &KeyRange::only(s("y")), false, None, 0).unwrap();
+        assert_eq!(tagged.iter().map(|h| h.primary.clone()).collect::<Vec<_>>(), vec![n(1.0)]);
+        assert_eq!(reopened.query(ORIGIN, "app", "notes", None, &KeyRange::all(), false, None, 0).unwrap().len(), 2);
+        reopened.delete_database(ORIGIN, "app").unwrap();
+        assert_eq!(IndexedDb::in_directory(dir.clone()).version(ORIGIN, "app"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_only_databases_do_not_touch_the_disk() {
+        let db = fixture();
+        db.flush("o", "db").unwrap();
+        assert_eq!(db.file_of("o", "db"), None);
     }
 }

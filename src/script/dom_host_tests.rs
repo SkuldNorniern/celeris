@@ -619,3 +619,40 @@ req.onsuccess = function () {
     assert_eq!(rx.try_recv().unwrap().1, "range 2");
     assert_eq!(rx.try_recv().unwrap().1, "back A1,B");
 }
+
+#[test]
+fn indexed_db_records_survive_a_new_engine_on_the_same_profile() {
+    let dir = std::env::temp_dir().join(format!("celeris-idb-js-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    {
+        let (mut engine, _root, rx) = secure_fixture();
+        engine.set_indexed_db(std::sync::Arc::new(crate::indexed_db::IndexedDb::in_directory(dir.clone())));
+        engine
+            .run_script(
+                r##"var req = indexedDB.open('keep', 1);
+req.onupgradeneeded = function () { req.result.createObjectStore('k').add({ n: 7 }, 'a'); };
+req.onsuccess = function () { req.result.close(); console.log('wrote'); };"##,
+                "idb-write.js",
+            )
+            .unwrap();
+        engine.dom_content_loaded().unwrap();
+        assert_eq!(rx.try_recv().unwrap().1, "wrote");
+    }
+    {
+        let (mut engine, _root, rx) = secure_fixture();
+        engine.set_indexed_db(std::sync::Arc::new(crate::indexed_db::IndexedDb::in_directory(dir.clone())));
+        engine
+            .run_script(
+                r##"var req = indexedDB.open('keep');
+req.onsuccess = function () {
+  var get = req.result.transaction('k').objectStore('k').get('a');
+  get.onsuccess = function () { console.log('read ' + get.result.n); };
+};"##,
+                "idb-read.js",
+            )
+            .unwrap();
+        engine.dom_content_loaded().unwrap();
+        assert_eq!(rx.try_recv().unwrap().1, "read 7");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

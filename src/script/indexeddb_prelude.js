@@ -313,10 +313,11 @@
 
   function finish(txn) {
     txn.__done = true;
+    if (txn.__writes) host('flush', txn.db.__origin, txn.db.name);
     if (txn.__aborted) {
       fire(txn, 'abort', newEvent({ bubbles: true }), true);
     } else {
-        fire(txn, 'complete', newEvent({}), false);
+      fire(txn, 'complete', newEvent({}), false);
     }
     if (txn.__onFinish) txn.__onFinish(txn.__aborted);
   }
