@@ -279,6 +279,8 @@ struct Frag {
     /// `overflow` other than visible: content shows only in this rectangle
     /// (the padding box), relative to this box.
     clip: Option<[f32; 4]>,
+    /// The `href` of an `<a>` this box is, so the whole box is a link.
+    href: Option<String>,
 }
 
 struct Laid {
@@ -381,6 +383,9 @@ fn flatten(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
         shift(&mut item, x, y);
         list.add_item(item);
     }
+    if let Some(href) = &frag.href {
+        list.add_item(DisplayItem::Link { href: href.clone(), x, y, width: frag.w, height: frag.h });
+    }
     for child in &frag.children {
         flatten(child, x, y, list);
     }
@@ -478,6 +483,16 @@ impl<'a> Context<'a> {
     /// Lays out an element box. `cb` is the containing block width (for
     /// percentages), `avail` the room for the margin box.
     fn layout_box(&self, node: &Node, style: &Style, cb: f32, avail: f32, sizing: Sizing, in_line: bool) -> Laid {
+        let mut laid = self.layout_box_contents(node, style, cb, avail, sizing, in_line);
+        // Any box that is an `<a href>` is a link over its whole border box, however
+        // it is laid out (block, inline-block, flex item, cell).
+        if tag(node) == "a" {
+            laid.frag.href = node.get_attribute("href").map(str::to_string);
+        }
+        laid
+    }
+
+    fn layout_box_contents(&self, node: &Node, style: &Style, cb: f32, avail: f32, sizing: Sizing, in_line: bool) -> Laid {
         let margin = resolve_edges(&style.margin, cb);
         let auto_margin = [style.margin[0].is_auto(), style.margin[1].is_auto(), style.margin[2].is_auto(), style.margin[3].is_auto()];
         let padding = resolve_edges(&style.padding, cb);
@@ -1310,7 +1325,9 @@ impl<'a> Context<'a> {
                     } else {
                         baseline - laid.baseline.unwrap_or(h) + laid.margin[0]
                     };
-                    if let Some(href) = href {
+                    // An `<a>` box carries its own link (see `layout_box`); other boxes
+                    // inside a link get one here.
+                    if let Some(href) = href.as_ref().filter(|_| child.href.is_none()) {
                         frag.items.push(DisplayItem::Link { href: href.clone(), x: child.x, y: child.y, width: child.w, height: child.h });
                     }
                     frag.children.push(child);
@@ -2765,6 +2782,16 @@ mod tests {
             _ => None,
         }).expect("button");
         assert_eq!(h, 40.0);
+    }
+
+    #[test]
+    fn block_level_anchors_are_links_over_their_box() {
+        let items = render("<html><body><a href='/next' style='display:block;width:200px;height:40px'>go</a></body></html>", "body{margin:0}", 600.0);
+        let link = items.iter().find_map(|i| match i {
+            DisplayItem::Link { href, x, y, width, height } => Some((href.clone(), *x, *y, *width, *height)),
+            _ => None,
+        });
+        assert_eq!(link, Some(("/next".to_string(), 0.0, 0.0, 200.0, 40.0)));
     }
 
     #[test]
