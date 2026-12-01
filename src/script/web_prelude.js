@@ -758,6 +758,53 @@
     whenDefined: function () { return Promise.resolve(); },
     upgrade: function () {}
   });
+  // ---- Shadow DOM and template contents ----------------------------------
+  // A shadow root is a `celeris-shadow-root` element child of its host. The
+  // layout composes it in place of the light children (rendering/shadow.rs),
+  // and its own style and script elements belong to the page.
+  var SHADOW_ROOT_TAG = 'CELERIS-SHADOW-ROOT';
+  function shadowRootOf(host) {
+    var child = host.firstChild;
+    while (child) {
+      if (child.tagName === SHADOW_ROOT_TAG) return child;
+      child = child.nextSibling;
+    }
+    return null;
+  }
+  window.Element.prototype.attachShadow = function (init) {
+    if (!init || (init.mode !== 'open' && init.mode !== 'closed')) {
+      throw new TypeError("Failed to execute 'attachShadow': mode must be 'open' or 'closed'");
+    }
+    if (shadowRootOf(this)) {
+      throw new Error("NotSupportedError: Failed to execute 'attachShadow': the element already has a shadow root");
+    }
+    var root = document.createElement('celeris-shadow-root');
+    Object.defineProperty(root, 'host', { value: this, configurable: true });
+    Object.defineProperty(root, 'mode', { value: init.mode, configurable: true });
+    this.insertBefore(root, this.firstChild);
+    return root;
+  };
+  Object.defineProperty(window.Element.prototype, 'shadowRoot', {
+    configurable: true,
+    get: function () {
+      var root = shadowRootOf(this);
+      return root && root.mode === 'open' ? root : null;
+    }
+  });
+  // A template's contents are its children, moved into a fragment on first use.
+  Object.defineProperty(window.HTMLTemplateElement.prototype, 'content', {
+    configurable: true,
+    get: function () {
+      if (!this.__celerisContent) {
+        var fragment = document.createDocumentFragment();
+        var children = Array.prototype.slice.call(this.childNodes);
+        for (var i = 0; i < children.length; i++) fragment.appendChild(children[i]);
+        Object.defineProperty(this, '__celerisContent', { value: fragment, configurable: true });
+      }
+      return this.__celerisContent;
+    }
+  });
+
   define(window, 'DOMException', function DOMException(message, name) {
     this.message = message === undefined ? '' : String(message);
     this.name = name === undefined ? 'Error' : String(name);

@@ -392,3 +392,28 @@ fn window_is_a_global_window_interface() {
     engine.run_script("console.log(typeof Window, window instanceof Window, window instanceof EventTarget, typeof Window.prototype.addEventListener);", "window.js").unwrap();
     assert_eq!(rx.try_recv().unwrap().1, "function true true function");
 }
+
+#[test]
+fn template_content_moves_its_children_into_a_fragment() {
+    let (mut engine, _root, rx) = fixture();
+    engine
+        .run_script(
+            "var t = document.createElement('template'); t.innerHTML = '<b>x</b>'; var c = t.content; console.log(c.childNodes.length, c.firstChild.tagName, t.childNodes.length, t.content === c);",
+            "template.js",
+        )
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "1 B 0 true");
+}
+
+#[test]
+fn attach_shadow_exposes_open_roots_and_hosts() {
+    let (mut engine, _root, rx) = fixture();
+    engine
+        .run_script(
+            "var h = document.createElement('div'); var s = h.attachShadow({ mode: 'open' }); console.log(h.shadowRoot === s, s.host === h, s.mode); var c = document.createElement('div'); c.attachShadow({ mode: 'closed' }); console.log(c.shadowRoot);",
+            "shadow.js",
+        )
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "true true open");
+    assert_eq!(rx.try_recv().unwrap().1, "null");
+}
