@@ -93,7 +93,8 @@
   }
 
   function report(error) {
-    console.error('Uncaught ' + (error && error.message ? error.name + ': ' + error.message : String(error)));
+    var where = error && typeof error.stack === 'string' ? ' [' + error.stack.split('\n')[1] + ']' : '';
+    console.error('Uncaught ' + (error && error.message ? error.name + ': ' + error.message : String(error)) + where);
   }
 
   function invoke(target, event) {
