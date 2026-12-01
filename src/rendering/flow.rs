@@ -1996,7 +1996,10 @@ impl<'a> Context<'a> {
             laid.push(l);
         }
         let total: f32 = laid.iter().map(|l| l.frag.h + l.margin[0] + l.margin[2]).sum::<f32>() + gap * laid.len().saturating_sub(1) as f32;
-        let mut free = height.map(|h| h - total).unwrap_or(0.0).max(0.0);
+        // Free space is measured against the container's used height: its
+        // definite height, or else its px min-height.
+        let main = height.or_else(|| definite(style.min_height, 0.0).filter(|m| *m > 0.0));
+        let mut free = main.map(|h| h - total).unwrap_or(0.0).max(0.0);
         let grow: f32 = items.iter().map(|(_, s)| s.grow).sum();
         let mut grown = vec![0.0f32; laid.len()];
         if free > 0.0 && grow > 0.0 && !measure {
@@ -2552,6 +2555,21 @@ mod tests {
         assert_eq!(text_at(&items, "A").0, 200.0);
         // Reversed, packed from the right: C then B.
         assert_eq!((text_at(&items, "C").0, text_at(&items, "B").0), (200.0, 400.0));
+    }
+
+    #[test]
+    fn column_flex_centers_items_within_a_min_height() {
+        fn text_y(items: &[DisplayItem]) -> f32 {
+            items.iter().find_map(|i| match i {
+                DisplayItem::Text { content, y, .. } if content == "x" => Some(*y),
+                _ => None,
+            }).expect("text")
+        }
+        let html = "<div class='c'><p>x</p></div>";
+        let fixed = render(html, "body{margin:0} p{margin:0} .c{display:flex;flex-direction:column;justify-content:center;height:60px}", 300.0);
+        let min = render(html, "body{margin:0} p{margin:0} .c{display:flex;flex-direction:column;justify-content:center;min-height:60px}", 300.0);
+        assert!(text_y(&fixed) > 15.0, "{}", text_y(&fixed));
+        assert_eq!(text_y(&min), text_y(&fixed));
     }
 
     #[test]
