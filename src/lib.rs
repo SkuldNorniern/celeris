@@ -79,6 +79,17 @@ pub struct Browser {
 }
 
 /// The loaded document stays owned by the browser after its first frame.
+/// What a click on the page did.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ClickOutcome {
+    /// The DOM node the click landed on.
+    pub node: Option<usize>,
+    /// Whether a script prevented the default action.
+    pub default_prevented: bool,
+    /// Where a followed link leads (also queued as a page request).
+    pub navigate: Option<String>,
+}
+
 struct Page {
     root: std::rc::Rc<std::cell::RefCell<dom::Node>>,
     /// Navigations started by the user's form submissions.
@@ -160,6 +171,44 @@ impl Browser {
         let page = self.page.as_ref()?;
         let root = page.root.borrow();
         Some(self.renderer.layout_document(&root, &page.styles, &page.images, &page.frames))
+    }
+
+    /// A click at `(x, y)` in page content coordinates (the page's scroll offset
+    /// included). The element under the point gets mousedown, mouseup and click,
+    /// and a link it is on, or a link's enclosing frame, navigates unless a
+    /// script prevented the click. A click inside an iframe goes to that frame's
+    /// document. Navigations come back through `take_page_requests`.
+    pub async fn click(&mut self, x: f32, y: f32) -> ClickOutcome {
+        let Some(list) = self.reflow() else { return ClickOutcome::default() };
+        let Some(node) = list.node_at((x, y)) else { return ClickOutcome::default() };
+        // A click in an iframe belongs to the frame's own document.
+        let frame = self.page.as_mut().and_then(|page| page.child_frames.remove(&node));
+        if let Some(mut child) = frame {
+            let region = list.hits().iter().find(|h| h.node == node).copied();
+            let outcome = match region {
+                Some(region) => Box::pin(child.click(x - region.x, y - region.y)).await,
+                None => ClickOutcome::default(),
+            };
+            // The frame follows its own link; its queued navigation is taken here.
+            child.take_page_requests();
+            if let Some(url) = outcome.navigate.clone() {
+                let _ = Box::pin(child.load_url(&url)).await;
+            }
+            let reflowed = child.reflow();
+            if let Some(page) = self.page.as_mut() {
+                if let Some(list) = reflowed {
+                    page.frames.insert(node, std::sync::Arc::new(list));
+                }
+                page.child_frames.insert(node, child);
+            }
+            return ClickOutcome { node: Some(node), default_prevented: outcome.default_prevented, navigate: None };
+        }
+        let result = self.script.dispatch_click(node as u32);
+        let navigate = if result.prevented { None } else { result.navigate };
+        if let (Some(url), Some(page)) = (navigate.clone(), self.page.as_mut()) {
+            page.requests.push(PageRequest::Navigate { url, replace: false });
+        }
+        ClickOutcome { node: Some(node), default_prevented: result.prevented, navigate }
     }
 
     /// Runs the page's due work: timers (including zero-delay ones), posted
@@ -1500,6 +1549,69 @@ mod tests {
         }
         assert!(logs.contains(&"parent got ping from frame true".to_string()), "{logs:?}");
         assert!(logs.contains(&"child got pong from parent true".to_string()), "{logs:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clicks_fire_pointer_events_and_follow_links() {
+        let html = "<html><body style='margin:0'>\
+            <p style='margin:0'><a id='a' href='/a'>inline</a></p>\
+            <a id='b' href='/b' style='display:block;height:30px'>block</a>\
+            <a id='logo' href='/logo' style='display:block;width:50px;height:30px'><img id='i' width='40' height='20' alt=''></a>\
+            <div id='d' style='height:30px'>div</div>\
+            <a id='p' href='/p' style='display:block;height:30px'>prevented</a>\
+            <script>\
+              ['mousedown', 'mouseup', 'click'].forEach(function (t) { document.addEventListener(t, function (e) { console.log('doc ' + t + ' ' + e.target.id); }); });\
+              document.getElementById('d').addEventListener('click', function (e) { console.log('div click ' + e.target.id); });\
+              document.getElementById('p').addEventListener('click', function (e) { e.preventDefault(); console.log('p prevented'); });\
+              ['a', 'b', 'logo', 'i', 'd', 'p'].forEach(function (id) { console.log('node ' + id + ' ' + document.getElementById(id).__celeris_node()); });\
+            </script></body></html>";
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let (list, _) = browser.load_html(html, "https://example.test/page").await.unwrap();
+        let logs = |rx: &std::sync::mpsc::Receiver<(String, String)>| -> Vec<String> { rx.try_iter().map(|(_, m)| m).collect() };
+        let mut ids = std::collections::HashMap::new();
+        for line in logs(&rx) {
+            if let Some(rest) = line.strip_prefix("node ") {
+                let (name, node) = rest.split_once(' ').unwrap();
+                ids.insert(name.to_string(), node.parse::<usize>().unwrap());
+            }
+        }
+        let centre = |list: &crate::rendering::DisplayList, node: usize| {
+            let h = list.hits().iter().find(|h| h.node == node).unwrap_or_else(|| panic!("no region for node {node}"));
+            (h.x + h.width / 2.0, h.y + h.height / 2.0)
+        };
+        let _ = list;
+        let list = browser.reflow().unwrap();
+
+        let (x, y) = centre(&list, ids["a"]);
+        let outcome = browser.click(x, y).await;
+        assert_eq!(outcome.navigate.as_deref(), Some("https://example.test/a"), "inline link");
+        assert!(matches!(browser.take_page_requests().as_slice(), [super::PageRequest::Navigate { url, .. }] if url == "https://example.test/a"));
+        let events = logs(&rx);
+        assert_eq!(events, ["doc mousedown a", "doc mouseup a", "doc click a"]);
+
+        let (x, y) = centre(&list, ids["b"]);
+        assert_eq!(browser.click(x, y).await.navigate.as_deref(), Some("https://example.test/b"), "block link");
+        browser.take_page_requests();
+
+        // An image in a link: the click lands on the image and reaches the link.
+        let (x, y) = centre(&list, ids["i"]);
+        assert_eq!(browser.click(x, y).await.navigate.as_deref(), Some("https://example.test/logo"), "logo link");
+        browser.take_page_requests();
+        logs(&rx);
+
+        let (x, y) = centre(&list, ids["d"]);
+        let outcome = browser.click(x, y).await;
+        assert_eq!(outcome.navigate, None);
+        assert_eq!(logs(&rx), ["doc mousedown d", "doc mouseup d", "div click d", "doc click d"]);
+
+        let (x, y) = centre(&list, ids["p"]);
+        let outcome = browser.click(x, y).await;
+        assert!(outcome.default_prevented);
+        assert_eq!(outcome.navigate, None, "a prevented click does not follow the link");
+        assert!(browser.take_page_requests().is_empty());
+        assert!(logs(&rx).contains(&"p prevented".to_string()));
     }
 
     #[tokio::test]

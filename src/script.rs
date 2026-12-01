@@ -31,6 +31,15 @@ pub trait CookieAccess {
     fn set_document_cookie(&self, url: &str, text: &str);
 }
 
+/// What a click did in the page.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct PointerOutcome {
+    /// Whether a script prevented the click's default action.
+    pub prevented: bool,
+    /// The address a link the click was on leads to, when it was not prevented.
+    pub navigate: Option<String>,
+}
+
 /// Something a page asked of the browser it runs in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PageRequest {
@@ -63,6 +72,12 @@ pub trait ScriptEngine {
 
     /// The profile's IndexedDB databases.
     fn set_indexed_db(&mut self, _db: std::sync::Arc<crate::indexed_db::IndexedDb>) {}
+
+    /// Dispatches a click at DOM node `node`: mousedown, mouseup and click, then
+    /// the default action of the click when the page did not prevent it.
+    fn dispatch_click(&mut self, _node: u32) -> PointerOutcome {
+        PointerOutcome::default()
+    }
 
     /// Marks this engine as an iframe's: its page sees a parent window.
     fn set_in_frame(&mut self, _in_frame: bool) {}
@@ -255,6 +270,9 @@ mod liora_engine {
     /// `window.parent`, `top`, and iframes' `contentWindow.postMessage`.
     const FRAMES_PRELUDE: &str = include_str!("script/frames_prelude.js");
 
+    /// Pointer events and the default actions of clicks (`__celeris_click`).
+    const POINTER_PRELUDE: &str = include_str!("script/pointer_prelude.js");
+
     /// The document finished parsing and its scripts ran: the load events
     /// fire as separate tasks, so microtasks queued by one run before the next.
     const LOADED: [&str; 2] = [
@@ -401,6 +419,18 @@ mod liora_engine {
             self.in_frame = in_frame;
         }
 
+        fn dispatch_click(&mut self, node: u32) -> super::PointerOutcome {
+            if self.run_script(&format!("__celeris_click({node});"), "click").is_err() {
+                return super::PointerOutcome::default();
+            }
+            let prevented = self.realm.get_global("__celeris_click_prevented") == Value::Bool(true);
+            let navigate = match self.realm.get_global("__celeris_click_navigate") {
+                Value::String(url) if !url.is_empty() => Some(url),
+                _ => None,
+            };
+            super::PointerOutcome { prevented, navigate }
+        }
+
         fn take_frame_messages(&mut self) -> Vec<(u32, String)> {
             self.web.take_frame_messages()
         }
@@ -461,7 +491,7 @@ mod liora_engine {
             for (name, value) in environment {
                 self.realm.set_global(name, value);
             }
-            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude"), (FRAMES_PRELUDE, "frames prelude")] {
+            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude"), (FRAMES_PRELUDE, "frames prelude"), (POINTER_PRELUDE, "pointer prelude")] {
                 if let Err(e) = self.run_native_script(source, origin) {
                     log::error!(target: "javascript", "{} failed: {}", origin, e);
                     if let Some(console) = &self.console {

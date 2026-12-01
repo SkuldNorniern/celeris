@@ -96,6 +96,8 @@ const STYLE_GET: u32 = 5000;
 const STYLE_SET: u32 = 6000;
 /// The node ID of an element wrapper (`__celeris_node()`), for frame messaging.
 const NODE_ID: u32 = 7000;
+/// `document.__celeris_wrap(node)`: the wrapper object of a node, for pointer events.
+const WRAP_NODE: u32 = 7001;
 
 /// Properties that read and write an attribute of the same meaning.
 const REFLECTED: &[(&str, &str)] = &[
@@ -415,6 +417,7 @@ impl DocumentHost {
 
         let document = heap.alloc_object();
         methods(heap, document, &[
+            (WRAP_NODE, "__celeris_wrap", 1),
             (GET_BY_ID, "getElementById", 1),
             (CREATE_ELEMENT, "createElement", 1),
             (CREATE_TEXT, "createTextNode", 1),
@@ -688,6 +691,13 @@ impl DocumentHost {
             NODE_TYPE => Ok(Value::Int(9)),
             NODE_NAME => Ok(Value::String("#document".to_string())),
             IS_CONNECTED => Ok(Value::Bool(true)),
+            WRAP_NODE => {
+                let node = match args.first() {
+                    Some(Value::Int(n)) if *n >= 0 => Some(*n as usize),
+                    _ => None,
+                };
+                Ok(self.wrap(node, heap))
+            }
             GET_BY_ID => {
                 let id = string_argument(args, 0)?;
                 // An empty id attribute does not give an element an ID.
