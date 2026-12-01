@@ -1908,7 +1908,9 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
         }
         "grid-area" => {
             let tokens: Vec<String> = parts(value).iter().filter_map(|v| keyword(v)).collect();
-            if let [name] = tokens.as_slice() && !name.eq_ignore_ascii_case("auto") && name.parse::<i32>().is_err() && !name.eq_ignore_ascii_case("span") {
+            // Area names are case-sensitive: `grid-area: siteNotice` names the template's `siteNotice`.
+            let raw: Vec<String> = parts(value).iter().filter_map(|v| match v { Value::Keyword(k) => Some(k.clone()), _ => None }).collect();
+            if let [name] = raw.as_slice() && !name.eq_ignore_ascii_case("auto") && name.parse::<i32>().is_err() && !name.eq_ignore_ascii_case("span") {
                 style.grid_area = Some(name.clone());
                 return;
             }

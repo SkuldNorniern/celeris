@@ -2501,6 +2501,67 @@ mod tests {
     }
 
     #[test]
+    fn empty_item_in_a_min_content_row_is_zero_high() {
+        let (list, ids) = laid_out(
+            "<html><body style='margin:0'><div id='g' class='g'><div id='empty' class='e'><div id='inner'></div></div><div id='main' style='height:300px'>x</div></div></body></html>",
+            ".g{display:grid;grid-template-rows:min-content auto} .e{}",
+            600.0,
+        );
+        let h = |id: &str| list.hits().iter().rev().find(|h| h.node == ids[id]).map(|h| h.height);
+        assert_eq!(h("empty"), Some(0.0), "empty item height");
+    }
+
+    #[test]
+    fn wikipedia_hiding_rule_hides_site_notice() {
+        let (list, ids) = laid_out(
+            "<html><body style='margin:0'><div id='wrap' class='wrap'><div id='siteNotice'></div><div id='after' style='height:10px'>x</div></div></body></html>",
+            "#siteNotice{font-size:0.8em;margin:24px 0;position:relative;text-align:center} .mw-editsection,.mw-editsection-like,.mw-indicators,.mw-redirectedfrom,#siteNotice,.usermessage{display:none}",
+            600.0,
+        );
+        let rect = |id: &str| list.hits().iter().find(|h| h.node == ids[id]).map(|h| (h.y, h.height));
+        assert_eq!(rect("after").map(|r| r.0), Some(0.0));
+    }
+
+    #[test]
+    fn display_none_in_a_long_selector_list_hides_an_id() {
+        let (list, ids) = laid_out(
+            "<html><body style='margin:0'><div id='wrap' class='wrap'><div id='siteNotice' style='height:40px'></div><div id='after' style='height:10px'>x</div></div></body></html>",
+            ".mw-editsection,.mw-indicators,#siteNotice,.usermessage{display:none} #siteNotice{margin:24px 0}",
+            600.0,
+        );
+        let rect = |id: &str| list.hits().iter().find(|h| h.node == ids[id]).map(|h| (h.y, h.height));
+        assert_eq!(rect("after").map(|r| r.0), Some(0.0), "the hidden notice takes no room");
+    }
+
+    #[test]
+    fn wikipedia_grid_puts_the_start_column_first() {
+        let (list, ids) = laid_out(
+            "<html><body style='margin:0'><div id='g' class='mw-page-container-inner'><div id='notice' class='vector-sitenotice-container'></div><div id='start' class='vector-column-start'><div id='menu' style='height:60px'>side</div></div><div id='page' class='mw-content-container' style='height:300px'>body</div><div id='foot' class='mw-footer-container' style='height:20px'>foot</div></div></body></html>",
+            "@media screen and (min-width:1120px){.mw-page-container-inner{display:grid;column-gap:24px;grid-template:min-content 1fr min-content / 12.25rem minmax(0,1fr);grid-template-areas:'siteNotice siteNotice' 'columnStart pageContent' 'footer footer'}} .vector-sitenotice-container{grid-area:siteNotice} .vector-column-start{grid-area:columnStart;margin-left:-12px} .mw-content-container{grid-area:pageContent} .mw-footer-container{grid-area:footer}",
+            1920.0,
+        );
+        let rect = |id: &str| list.hits().iter().find(|h| h.node == ids[id]).map(|h| (h.x, h.y, h.width, h.height));
+        assert_eq!(rect("notice").map(|r| r.3), Some(0.0));
+        assert!(rect("start").unwrap().0 < 16.0, "{:?}", rect("start"));
+    }
+
+    #[test]
+    fn named_areas_with_min_content_rows_keep_an_empty_top_area_empty() {
+        let (list, ids) = laid_out(
+            "<html><body style='margin:0'><div id='g' class='g'><div id='notice' class='n'></div><div id='start' class='s' style='height:100px'>side</div><div id='page' class='p' style='height:300px'>body</div><div id='foot' class='f' style='height:20px'>foot</div></div></body></html>",
+            ".g{display:grid;grid-template:min-content 1fr min-content / 12.25rem minmax(0,1fr);grid-template-areas:'siteNotice siteNotice' 'columnStart pageContent' 'footer footer';column-gap:24px} .n{grid-area:siteNotice} .s{grid-area:columnStart} .p{grid-area:pageContent} .f{grid-area:footer}",
+            1200.0,
+        );
+        let h = |id: &str| list.hits().iter().rev().find(|h| h.node == ids[id]).map(|h| (h.y, h.height));
+        let rect = |id: &str| list.hits().iter().find(|h| h.node == ids[id]).map(|h| (h.x, h.y, h.width, h.height));
+        // The empty notice spans both columns of its min-content row: no height.
+        assert_eq!(rect("notice"), Some((0.0, 0.0, 1200.0, 0.0)));
+        // The sidebar is in column one of the 1fr row, the body in column two.
+        assert_eq!(rect("start").map(|r| (r.0, r.1)), Some((0.0, 0.0)));
+        assert_eq!(rect("page").map(|r| r.0), Some(220.0));
+    }
+
+    #[test]
     fn hit_regions_name_the_element_under_each_point() {
         let (list, ids) = laid_out(
             "<html><body style='margin:0'><div id='box' style='width:200px;height:50px'><span id='word'>hello</span></div><div id='ghost' style='height:50px;pointer-events:none'></div><div id='hidden' style='visibility:hidden;height:20px'></div></body></html>",
