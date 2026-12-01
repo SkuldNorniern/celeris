@@ -656,3 +656,52 @@ req.onsuccess = function () {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The next log line once the engine has pumped for a while (workers report
+/// from their own threads).
+fn next_log_while_pumping(engine: &mut Box<dyn ScriptEngine>, rx: &std::sync::mpsc::Receiver<(String, String)>) -> String {
+    for _ in 0..2000 {
+        engine.pump_due();
+        if let Ok((_, message)) = rx.try_recv() {
+            return message;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("no log from the page within 10 seconds");
+}
+
+#[test]
+fn dedicated_workers_echo_messages_on_their_own_thread() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var source = "onmessage = function (e) { postMessage('echo ' + e.data.n); };";
+var w = new Worker('data:text/javascript,' + encodeURIComponent(source));
+w.onmessage = function (e) { console.log('main got ' + e.data); w.terminate(); };
+w.postMessage({ n: 4 });"##,
+            "worker-echo.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "main got echo 4");
+}
+
+#[test]
+fn worker_scripts_import_others_and_report_errors() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var source = "importScripts('data:text/javascript,var%20added%20%3D%202%3B'); postMessage(added * 10);";
+var w = new Worker('data:text/javascript,' + encodeURIComponent(source));
+w.onmessage = function (e) { console.log('main got ' + e.data); };
+var failing = new Worker('data:text/javascript,' + encodeURIComponent("throw new Error('boom');"));
+failing.onerror = function (e) { console.log('error ' + e.message); failing.terminate(); };"##,
+            "worker-import.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    let mut got = vec![next_log_while_pumping(&mut engine, &rx), next_log_while_pumping(&mut engine, &rx)];
+    got.sort();
+    assert_eq!(got[0], "error Error: boom");
+    assert_eq!(got[1], "main got 20");
+}

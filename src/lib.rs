@@ -117,6 +117,7 @@ impl Browser {
                 engine.set_cookie_access(std::sync::Arc::new(network.clone()));
                 engine.set_local_storage(std::sync::Arc::clone(&network.local_storage));
                 engine.set_indexed_db(std::sync::Arc::clone(&network.indexed_db));
+                engine.set_network(std::sync::Arc::clone(&network.manager));
                 engine
             },
             title: None,

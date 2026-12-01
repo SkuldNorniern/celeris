@@ -18,6 +18,7 @@ mod dom_host;
 #[cfg(feature = "liora")]
 mod web_host;
 mod indexed_db_host;
+mod worker_host;
 pub(crate) mod dom_tree;
 
 /// `(level, message)` pairs from `console.*`.
@@ -58,6 +59,12 @@ pub trait ScriptEngine {
 
     /// The profile's IndexedDB databases.
     fn set_indexed_db(&mut self, _db: std::sync::Arc<crate::indexed_db::IndexedDb>) {}
+
+    /// The profile's network, which dedicated workers fetch their scripts with.
+    fn set_network(&mut self, _network: std::sync::Arc<crate::networking::NetworkManager>) {}
+
+    /// Makes this engine a dedicated worker's: its messages go to the page through `link`.
+    fn set_worker_link(&mut self, _link: worker_host::WorkerLink) {}
 
     /// Where `document.cookie` reads and writes.
     fn set_cookie_access(&mut self, _cookies: std::sync::Arc<dyn CookieAccess + Send + Sync>) {}
@@ -215,6 +222,9 @@ mod liora_engine {
     /// `indexedDB`, over the profile's databases in the host.
     const INDEXED_DB_PRELUDE: &str = include_str!("script/indexeddb_prelude.js");
 
+    /// `Worker`, over the dedicated workers in the host.
+    const WORKER_PRELUDE: &str = include_str!("script/worker_prelude.js");
+
     /// The document finished parsing and its scripts ran: the load events
     /// fire as separate tasks, so microtasks queued by one run before the next.
     const LOADED: [&str; 2] = [
@@ -357,6 +367,14 @@ mod liora_engine {
             self.web.set_indexed_db(db);
         }
 
+        fn set_network(&mut self, network: std::sync::Arc<crate::networking::NetworkManager>) {
+            self.web.set_network(network);
+        }
+
+        fn set_worker_link(&mut self, link: super::worker_host::WorkerLink) {
+            self.web.set_worker_link(link);
+        }
+
         fn set_cookie_access(&mut self, cookies: std::sync::Arc<dyn super::CookieAccess + Send + Sync>) {
             self.web.set_cookies(cookies);
         }
@@ -390,7 +408,7 @@ mod liora_engine {
             for (name, value) in environment {
                 self.realm.set_global(name, value);
             }
-            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude")] {
+            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude")] {
                 if let Err(e) = self.run_native_script(source, origin) {
                     log::error!(target: "javascript", "{} failed: {}", origin, e);
                     if let Some(console) = &self.console {
@@ -424,7 +442,8 @@ mod liora_engine {
             }
             let timers = self.drain_tasks(DUE_TIMER);
             let sockets = self.run_script("__celeris_ws_ran = __celeris_ws_dispatch();", "websocket").is_ok() && self.realm.get_global("__celeris_ws_ran") == Value::Bool(true);
-            timers || sockets
+            let workers = self.web.workers_pending() && self.run_script("__celeris_worker_dispatch_events();", "worker").is_ok();
+            timers || sockets || workers
         }
 
         fn set_console_sender(&mut self, sender: ConsoleSender) {

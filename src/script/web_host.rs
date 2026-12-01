@@ -6,6 +6,7 @@
 //! the DOM's.
 
 use super::{CookieAccess, PageRequest};
+use super::worker_host::{Hub, Report, WorkerLink, fetch_text};
 use crate::indexed_db::IndexedDb;
 use crate::storage::StorageArea;
 use crate::url::Url;
@@ -40,6 +41,13 @@ const WS_CLOSE: u32 = FIRST + 16;
 const WS_STATE: u32 = FIRST + 17;
 const WS_POLL: u32 = FIRST + 18;
 const IDB: u32 = FIRST + 19;
+const WORKER_START: u32 = FIRST + 20;
+const WORKER_POST: u32 = FIRST + 21;
+const WORKER_TERMINATE: u32 = FIRST + 22;
+const WORKER_POLL: u32 = FIRST + 23;
+const WORKER_SELF_POST: u32 = FIRST + 24;
+const WORKER_FETCH: u32 = FIRST + 25;
+const WORKER_CLOSE: u32 = FIRST + 26;
 
 /// What the page reaches through the host: its requests to the browser,
 /// waiting for the embedder, and the cookie jar.
@@ -56,6 +64,10 @@ pub(super) struct WebHost {
     next_socket: std::cell::Cell<u32>,
     /// The profile's IndexedDB databases (shared by the profile's browsers).
     indexed_db: RefCell<Arc<IndexedDb>>,
+    /// This page's dedicated workers.
+    workers: RefCell<Hub>,
+    /// The link to the page, when this engine is a dedicated worker's.
+    worker_link: RefCell<Option<WorkerLink>>,
 }
 
 impl WebHost {
@@ -69,6 +81,19 @@ impl WebHost {
 
     pub(super) fn set_indexed_db(&self, db: Arc<IndexedDb>) {
         *self.indexed_db.borrow_mut() = db;
+    }
+
+    pub(super) fn set_network(&self, network: Arc<crate::networking::NetworkManager>) {
+        self.workers.borrow_mut().set_network(network);
+    }
+
+    pub(super) fn set_worker_link(&self, link: WorkerLink) {
+        *self.worker_link.borrow_mut() = Some(link);
+    }
+
+    /// Whether a worker reported something the page has not handled yet.
+    pub(super) fn workers_pending(&self) -> bool {
+        self.workers.borrow().pending()
     }
 
     pub(super) fn set_cookies(&self, cookies: Arc<dyn CookieAccess + Send + Sync>) {
@@ -170,6 +195,13 @@ pub(super) fn install(realm: &mut Realm) {
         (WS_STATE, "__celeris_ws_state", 1),
         (WS_POLL, "__celeris_ws_poll", 0),
         (IDB, "__celeris_idb", 0),
+        (WORKER_START, "__celeris_worker_start", 1),
+        (WORKER_POST, "__celeris_worker_post", 2),
+        (WORKER_TERMINATE, "__celeris_worker_terminate", 1),
+        (WORKER_POLL, "__celeris_worker_poll", 0),
+        (WORKER_SELF_POST, "__celeris_worker_self_post", 1),
+        (WORKER_FETCH, "__celeris_worker_fetch", 1),
+        (WORKER_CLOSE, "__celeris_worker_close", 0),
     ] {
         let function = realm.heap_mut().alloc_host_function(binding, name, length);
         realm.set_global(name, function);
@@ -251,6 +283,32 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
         IDB => {
             let db = host.indexed_db.borrow().clone();
             Ok(Value::String(super::indexed_db_host::call(&db, args)))
+        }
+        WORKER_START => Ok(Value::Int(host.workers.borrow_mut().start(text(0).unwrap_or_default()) as i32)),
+        WORKER_POST => {
+            host.workers.borrow().post(int_arg(args, 0), text(1).unwrap_or_default());
+            Ok(Value::Undefined)
+        }
+        WORKER_TERMINATE => {
+            host.workers.borrow_mut().terminate(int_arg(args, 0));
+            Ok(Value::Undefined)
+        }
+        WORKER_POLL => Ok(Value::String(host.workers.borrow().poll_json())),
+        WORKER_SELF_POST => {
+            if let Some(link) = host.worker_link.borrow().as_ref() {
+                let _ = link.outbox.send(Report::Message(text(0).unwrap_or_default()));
+            }
+            Ok(Value::Undefined)
+        }
+        WORKER_FETCH => {
+            let network = host.worker_link.borrow().as_ref().and_then(|link| link.network.clone());
+            fetch_text(&text(0).unwrap_or_default(), network.as_deref()).map(Value::String).map_err(Value::String)
+        }
+        WORKER_CLOSE => {
+            if let Some(link) = host.worker_link.borrow().as_ref() {
+                link.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(Value::Undefined)
         }
         QUEUE_MICROTASK => {
             heap.enqueue_microtask(args.first().cloned().unwrap_or(Value::Undefined));
