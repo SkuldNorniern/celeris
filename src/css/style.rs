@@ -476,7 +476,8 @@ impl StyleEngine {
         Self { stylesheet }
     }
 
-    /// URLs of `mask-image` declarations, which are fetched like images.
+    /// URLs of `mask-image` declarations, and of the `background-image` in
+    /// the same rule (the icon a mask shapes), which are fetched like images.
     pub fn mask_urls(&self) -> Vec<String> {
         fn collect(value: &crate::css::Value, out: &mut Vec<String>) {
             match value {
@@ -489,14 +490,24 @@ impl StyleEngine {
                 _ => {}
             }
         }
-        let mut out = Vec::new();
-        for rule in self.stylesheet.rules() {
-            if let super::Rule::StyleRule { declarations, .. } = rule {
-                for declaration in declarations.iter().filter(|d| d.property.ends_with("mask-image")) {
-                    collect(&declaration.value, &mut out);
+        fn scan(rules: &[Rule], out: &mut Vec<String>, collect: &dyn Fn(&crate::css::Value, &mut Vec<String>)) {
+            for rule in rules {
+                match rule {
+                    super::Rule::StyleRule { declarations, .. } if declarations.iter().any(|d| d.property.ends_with("mask-image")) => {
+                        for declaration in declarations.iter().filter(|d| d.property.ends_with("mask-image") || d.property == "background-image") {
+                            collect(&declaration.value, out);
+                        }
+                    }
+                    super::Rule::AtRule(super::AtRule::Media { rules, .. } | super::AtRule::Supports { rules, .. } | super::AtRule::Layer { rules, .. }) => {
+                        let inner: Vec<Rule> = rules.iter().map(|r| (**r).clone()).collect();
+                        scan(&inner, out, collect);
+                    }
+                    _ => {}
                 }
             }
         }
+        let mut out = Vec::new();
+        scan(self.stylesheet.rules(), &mut out, &collect);
         out
     }
 
@@ -1197,3 +1208,19 @@ mod pseudo_tests {
         assert_eq!(matched("h1 + p { color: red } #d ~ em { color: red }", html), ["?", "e"]);
     }
 }
+
+#[cfg(test)]
+mod mask_url_tests {
+    use super::StyleEngine;
+    use crate::css::parser::CssParser;
+
+    #[test]
+    fn mask_urls_include_rules_inside_media_blocks() {
+        let sheet = CssParser::new("@media (min-width: 1px) { .icon { background-image: url(a.svg); mask-image: url(a.svg) } } .plain { mask-image: url(b.svg) }".into()).parse();
+        let mut urls = StyleEngine::new(sheet).mask_urls();
+        urls.sort();
+        urls.dedup();
+        assert_eq!(urls, ["a.svg", "b.svg"]);
+    }
+}
+

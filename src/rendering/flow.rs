@@ -699,6 +699,11 @@ impl<'a> Context<'a> {
             }
             return;
         }
+        // An icon with no background colour: its background image, shaped by the mask.
+        if let (None, Some(_), Some(url)) = (style.background, style.mask_image.as_ref(), style.background_image.as_ref()) {
+            let data = self.images.get(url).map(|image| Arc::clone(&image.data));
+            frag.decoration.push(DisplayItem::Image { url: url.clone(), x: 0.0, y: 0.0, width: frag.w, height: frag.h, alt: String::new(), data });
+        }
         if let (Some(bg), None) = (style.background, masked) {
             frag.decoration.push(rect(0.0, 0.0, frag.w, frag.h, fade(bg)));
         }
@@ -2615,6 +2620,14 @@ mod tests {
     }
 
     #[test]
+    fn masked_icon_without_background_colour_paints_its_background_image() {
+        let items = render("<html><body><span class='i'></span></body></html>",
+            "body{margin:0} .i{display:inline-block;width:20px;height:20px;background-image:url(https://example.test/icon.svg);mask-image:url(https://example.test/icon.svg)}", 400.0);
+        assert!(items.iter().any(|i| matches!(i, DisplayItem::Image { url, width, height, .. } if url.ends_with("icon.svg") && *width == 20.0 && *height == 20.0)), "{items:?}");
+        assert!(!items.iter().any(|i| matches!(i, DisplayItem::Mask { .. })), "{items:?}");
+    }
+
+    #[test]
     fn mask_image_paints_its_shape_in_the_background_colour_not_a_box() {
         let items = render("<html><body><span class='i'></span></body></html>",
             "body{margin:0} .i{display:inline-block;width:20px;height:20px;background-color:#36c;mask-image:url(https://example.test/icon.svg)}", 400.0);
@@ -2634,19 +2647,6 @@ mod tests {
         let line = 16.8;
         let centered = top.0 + top.1 + (32.0 - 2.0 * top.1 - line) / 2.0;
         assert!((y - centered).abs() < 2.0, "label y {y}, expected about {centered}");
-    }
-
-    #[test]
-    fn zz_probe_squares() {
-        let html = std::fs::read_to_string("C:/Users/skuld/AppData/Local/Temp/claude/e477cfd45bbc7f64/d10fe369-c195-48a9-a042-4883385177ac/scratchpad/cap-visual/wfix/full.html").unwrap();
-        let items = render(&html, "", 1200.0);
-        for i in &items {
-            match i {
-                DisplayItem::Rectangle { x, y, width, height, color } if *width <= 12.0 && *height <= 12.0 && *y < 320.0 => eprintln!("PROBE SQ x={x} y={y} w={width} h={height} {color:?}"),
-                DisplayItem::Vector { x, y, width, height, markup, .. } if *y < 320.0 => eprintln!("PROBE VEC x={x} y={y} w={width} h={height} {}", markup.chars().take(80).collect::<String>()),
-                _ => {}
-            }
-        }
     }
 
     #[test]
