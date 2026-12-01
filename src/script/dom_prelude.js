@@ -185,7 +185,10 @@
   window.cancelAnimationFrame = clearTimer;
   window.queueMicrotask = function (callback) {
     if (typeof callback !== 'function') throw new TypeError("Failed to execute 'queueMicrotask' on 'Window': parameter 1 is not of type 'Function'.");
-    __celeris_queue_microtask(callback);
+    // A throwing microtask is reported here, with its stack, rather than by the engine.
+    __celeris_queue_microtask(function () {
+      try { callback(); } catch (error) { report(error); }
+    });
   };
 
   // There is no clock yet: after the page loads, pending timers run in
