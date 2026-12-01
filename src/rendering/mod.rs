@@ -82,6 +82,19 @@ struct Painter {
 #[derive(Debug, Clone)]
 pub struct DisplayList {
     items: Vec<DisplayItem>,
+    /// Where DOM elements are, in paint order: the last region under a point is
+    /// the element a click there is on.
+    hits: Vec<HitRegion>,
+}
+
+/// A region of the page that belongs to one DOM node.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HitRegion {
+    pub node: usize,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -289,7 +302,20 @@ impl Color {
 
 impl DisplayList {
     pub fn new() -> Self {
-        Self { items: Vec::new() }
+        Self { items: Vec::new(), hits: Vec::new() }
+    }
+
+    /// The DOM node under `point` (page content coordinates), if any.
+    pub fn node_at(&self, point: (f32, f32)) -> Option<usize> {
+        self.hits.iter().rev().find(|h| point.0 >= h.x && point.0 < h.x + h.width && point.1 >= h.y && point.1 < h.y + h.height).map(|h| h.node)
+    }
+
+    pub fn hits(&self) -> &[HitRegion] {
+        &self.hits
+    }
+
+    pub fn add_hit(&mut self, node: usize, x: f32, y: f32, width: f32, height: f32) {
+        self.hits.push(HitRegion { node, x, y, width, height });
     }
 
     pub fn items(&self) -> &[DisplayItem] {

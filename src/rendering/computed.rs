@@ -171,6 +171,8 @@ pub struct Style {
     /// `clear`: bit 1 left, bit 2 right.
     pub clear: u8,
     pub visible: bool,
+    /// `pointer-events: none`: the box takes no clicks (inherited).
+    pub no_pointer: bool,
     pub opacity: f32,
     /// The translation part of `transform` / `translate`; percentages are
     /// of the box's own border box.
@@ -258,6 +260,7 @@ impl Style {
             float_right: false,
             clear: 0,
             visible: true,
+            no_pointer: false,
             opacity: 1.0,
             translate: [Len::ZERO; 2],
             width: Len::Auto,
@@ -334,6 +337,7 @@ impl Style {
             list_style: self.list_style,
             uppercase: self.uppercase,
             visible: self.visible,
+            no_pointer: self.no_pointer,
             vars: Rc::clone(&self.vars),
             ..Style::initial()
         }
@@ -1384,7 +1388,7 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
     let inherited = matches!(
         property,
         "color" | "font" | "font-size" | "font-family" | "font-weight" | "font-style" | "line-height" | "text-align"
-            | "white-space" | "text-transform" | "visibility" | "list-style" | "list-style-type"
+            | "white-space" | "text-transform" | "visibility" | "pointer-events" | "list-style" | "list-style-type"
     );
     if k.as_deref() == Some("inherit") || (k.as_deref() == Some("unset") && inherited) {
         inherit_one(property, style, parent);
@@ -1459,6 +1463,7 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
             }
         }
         "visibility" => style.visible = !matches!(k.as_deref(), Some("hidden") | Some("collapse")),
+        "pointer-events" => style.no_pointer = k.as_deref() == Some("none"),
         "transform" => style.translate = transform_translation(value, font, viewport),
         "translate" => {
             let parts: Vec<&Value> = match value {

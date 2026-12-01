@@ -281,6 +281,10 @@ struct Frag {
     clip: Option<[f32; 4]>,
     /// The `href` of an `<a>` this box is, so the whole box is a link.
     href: Option<String>,
+    /// The DOM node this box is, for clicks (none for hidden or pointer-less boxes).
+    node: Option<usize>,
+    /// Regions of text owned by inline elements, relative to this box.
+    regions: Vec<(usize, [f32; 4])>,
 }
 
 struct Laid {
@@ -386,6 +390,12 @@ fn flatten(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     if let Some(href) = &frag.href {
         list.add_item(DisplayItem::Link { href: href.clone(), x, y, width: frag.w, height: frag.h });
     }
+    if let Some(node) = frag.node {
+        list.add_hit(node, x, y, frag.w, frag.h);
+    }
+    for (node, [rx, ry, rw, rh]) in &frag.regions {
+        list.add_hit(*node, x + rx, y + ry, *rw, *rh);
+    }
     for child in &frag.children {
         flatten(child, x, y, list);
     }
@@ -484,6 +494,9 @@ impl<'a> Context<'a> {
     /// percentages), `avail` the room for the margin box.
     fn layout_box(&self, node: &Node, style: &Style, cb: f32, avail: f32, sizing: Sizing, in_line: bool) -> Laid {
         let mut laid = self.layout_box_contents(node, style, cb, avail, sizing, in_line);
+        if style.visible && !style.no_pointer {
+            laid.frag.node = Some(node.id());
+        }
         // Any box that is an `<a href>` is a link over its whole border box, however
         // it is laid out (block, inline-block, flex item, cell).
         if tag(node) == "a" {
@@ -1140,7 +1153,7 @@ impl<'a> Context<'a> {
         let mut atoms = Vec::new();
         let mut boxes = Vec::new();
         for node in nodes {
-            self.atoms(node, parent, None, &[], &mut atoms, &mut boxes, width, measure);
+            self.atoms(node, parent, None, &[], &mut atoms, &mut boxes, width, measure, node.id());
         }
         if !atoms.iter().any(|a| matches!(a, Atom::Word { .. } | Atom::Box { .. } | Atom::Break { .. } | Atom::Edge { .. })) {
             return (Vec::new(), 0.0, 0.0, None);
@@ -1288,7 +1301,8 @@ impl<'a> Context<'a> {
         };
         for &(i, x) in &line.placed {
             match &atoms[i] {
-                Atom::Word { text, style, href, width, .. } => {
+                Atom::Word { text, style, href, width, owner, .. } => {
+                    frag.regions.push((*owner, [x, baseline - style.font_size, *width, style.font_size * 1.25]));
                     let joinable = run.as_ref().is_some_and(|(_, rx, rw, rs, rh)| Rc::ptr_eq(rs, style) && rh == href && (rx + rw - x).abs() < 0.5);
                     if joinable {
                         if let Some((t, _, w, _, _)) = run.as_mut() {
@@ -1340,11 +1354,11 @@ impl<'a> Context<'a> {
 
     /// Flattens inline content into atoms.
     #[allow(clippy::too_many_arguments)]
-    fn atoms(&self, node: &Node, parent: &Style, href: Option<&str>, owners: &[usize], out: &mut Vec<Atom>, boxes: &mut Vec<InlineBox>, width: f32, measure: bool) {
+    fn atoms(&self, node: &Node, parent: &Style, href: Option<&str>, owners: &[usize], out: &mut Vec<Atom>, boxes: &mut Vec<InlineBox>, width: f32, measure: bool, owner: usize) {
         match node.node_type() {
             NodeType::Text(text) => {
                 let style = Rc::new(parent.clone());
-                self.text_atoms(text, &style, href, owners, out);
+                self.text_atoms(text, &style, href, owners, owner, out);
             }
             NodeType::Element { .. } => {
                 let style = self.style(node, parent);
@@ -1379,7 +1393,7 @@ impl<'a> Context<'a> {
                     out.push(Atom::Edge { width: left, owners: inner.clone(), id });
                 }
                 for child in node.children() {
-                    self.atoms(child, &style, href, &inner, out, boxes, width, measure);
+                    self.atoms(child, &style, href, &inner, out, boxes, width, measure, node.id());
                 }
                 let right = margin[1] + style.border[1] + padding[1];
                 if right > 0.0 {
@@ -1390,7 +1404,7 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn text_atoms(&self, text: &str, style: &Rc<Style>, href: Option<&str>, owners: &[usize], out: &mut Vec<Atom>) {
+    fn text_atoms(&self, text: &str, style: &Rc<Style>, href: Option<&str>, owners: &[usize], owner: usize, out: &mut Vec<Atom>) {
         let text_style = style.text_style();
         let transformed;
         let text = match style.uppercase {
@@ -1412,7 +1426,7 @@ impl<'a> Context<'a> {
             while let Some(line) = lines.next() {
                 let expanded = line.replace('\t', "        ");
                 if !expanded.is_empty() {
-                    out.push(Atom::Word { width: self.text_width(&expanded, &text_style), text: expanded, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), glue: true });
+                    out.push(Atom::Word { width: self.text_width(&expanded, &text_style), text: expanded, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), glue: true, owner });
                 }
                 if lines.peek().is_some() {
                     out.push(Atom::Break { style: Rc::clone(style) });
@@ -1429,7 +1443,7 @@ impl<'a> Context<'a> {
                 out.push(Atom::Space { width: space_width, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec() });
             }
             first = false;
-            out.push(Atom::Word { width: self.text_width(word, &text_style), text: word.to_string(), style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), glue: style.nowrap });
+            out.push(Atom::Word { width: self.text_width(word, &text_style), text: word.to_string(), style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), glue: style.nowrap, owner });
         }
         if !first && text.ends_with(char::is_whitespace) {
             out.push(Atom::Space { width: space_width, style: Rc::clone(style), href, owners: owners.to_vec() });
@@ -2317,7 +2331,7 @@ impl InlineBox {
 }
 
 enum Atom {
-    Word { text: String, width: f32, style: Rc<Style>, href: Option<String>, owners: Vec<usize>, glue: bool },
+    Word { text: String, width: f32, style: Rc<Style>, href: Option<String>, owners: Vec<usize>, glue: bool, owner: usize },
     Space { width: f32, style: Rc<Style>, href: Option<String>, owners: Vec<usize> },
     Break { style: Rc<Style> },
     Box { laid: Laid, href: Option<String>, owners: Vec<usize>, middle: bool },
@@ -2457,6 +2471,43 @@ mod tests {
         fn width(&self, text: &str, font_size: f32) -> f32 {
             text.chars().count() as f32 * font_size * 0.5
         }
+    }
+
+    /// The display list and the DOM node ids of the elements named by `ids`.
+    fn laid_out(html: &str, css: &str, width: f32) -> (crate::rendering::DisplayList, std::collections::HashMap<String, usize>) {
+        let dom = crate::html::parser::Parser::new(html.into()).parse();
+        let root = dom.root().expect("root").clone();
+        let mut ids = std::collections::HashMap::new();
+        fn walk(node: &Node, ids: &mut std::collections::HashMap<String, usize>) {
+            if let Some(id) = node.get_attribute("id") {
+                ids.insert(id.to_string(), node.id());
+            }
+            for child in node.children() {
+                walk(child, ids);
+            }
+        }
+        walk(&root, &mut ids);
+        let sheet = crate::css::parser::CssParser::new(css.into()).parse();
+        let cascade = StyleEngine::new(sheet).cascade(&root, &Media { width, height: 600.0 });
+        let list = layout(&root, &cascade, &Fixed, Viewport { width, height: 600.0 }, &ImageSizes::new(), &Frames::new());
+        (list, ids)
+    }
+
+    #[test]
+    fn hit_regions_name_the_element_under_each_point() {
+        let (list, ids) = laid_out(
+            "<html><body style='margin:0'><div id='box' style='width:200px;height:50px'><span id='word'>hello</span></div><div id='ghost' style='height:50px;pointer-events:none'></div><div id='hidden' style='visibility:hidden;height:20px'></div></body></html>",
+            "",
+            400.0,
+        );
+        // Text inside the span: the span's word is under the point, not the div.
+        let word = list.hits().iter().find(|h| h.node == ids["word"]).expect("word region");
+        assert_eq!(list.node_at((word.x + 2.0, word.y + 2.0)), Some(ids["word"]));
+        // Empty space in the box: the box itself.
+        assert_eq!(list.node_at((150.0, 10.0)), Some(ids["box"]));
+        // pointer-events: none takes no click; the element behind it does (body).
+        assert!(list.hits().iter().all(|h| h.node != ids["ghost"]));
+        assert!(list.hits().iter().all(|h| h.node != ids["hidden"]));
     }
 
     fn render(html: &str, css: &str, width: f32) -> Vec<DisplayItem> {
