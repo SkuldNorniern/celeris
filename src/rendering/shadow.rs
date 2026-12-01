@@ -8,10 +8,97 @@
 
 use std::borrow::Cow;
 
+use crate::css::rules::{AtRule, Rule};
+use crate::css::selector::{Selector, SelectorComponent};
 use crate::dom::{Node, NodeType};
 
 /// The tag of the element that holds a shadow root's children.
 pub const SHADOW_ROOT_TAG: &str = "celeris-shadow-root";
+/// On each element of a shadow tree: the id of its shadow root.
+pub const SCOPE_ATTR: &str = "data-celeris-scope";
+/// On a host: the id of its shadow root (for `:host`).
+pub const HOST_ATTR: &str = "data-celeris-host";
+/// On a light child assigned to a slot: the id of that slot's shadow root (for `::slotted`).
+pub const SLOTTED_ATTR: &str = "data-celeris-slotted";
+
+/// The rules of a shadow tree's `<style>` or `<link>`, limited to that tree:
+/// each selector only matches elements of the shadow root `scope`, `:host`
+/// matches the host, `:host(sel)` a host matching `sel`, and `::slotted(sel)`
+/// the light children assigned to the tree's slots. `None` leaves them as they are.
+pub fn scope_rules(rules: &[Rule], scope: Option<usize>) -> Vec<Rule> {
+    match scope {
+        None => rules.to_vec(),
+        Some(id) => rules.iter().map(|rule| scope_rule(rule, id)).collect(),
+    }
+}
+
+fn scope_rule(rule: &Rule, scope: usize) -> Rule {
+    match rule {
+        Rule::StyleRule { selectors, declarations } => Rule::StyleRule {
+            selectors: selectors.iter().flat_map(|selector| scope_selector(selector, scope)).collect(),
+            declarations: declarations.clone(),
+        },
+        Rule::AtRule(at) => Rule::AtRule(match at {
+            AtRule::Media { condition, rules } => AtRule::Media { condition: condition.clone(), rules: scope_boxed(rules, scope) },
+            AtRule::Supports { condition, rules } => AtRule::Supports { condition: condition.clone(), rules: scope_boxed(rules, scope) },
+            AtRule::Layer { name, rules } => AtRule::Layer { name: name.clone(), rules: scope_boxed(rules, scope) },
+            other => other.clone(),
+        }),
+    }
+}
+
+fn scope_boxed(rules: &[Box<Rule>], scope: usize) -> Vec<Box<Rule>> {
+    rules.iter().map(|rule| Box::new(scope_rule(rule, scope))).collect()
+}
+
+/// The selectors a shadow-scoped selector stands for; a `:host(...)` or
+/// `::slotted(...)` argument that does not parse drops the selector.
+fn scope_selector(selector: &Selector, scope: usize) -> Vec<Selector> {
+    let scoped = |prefix: SelectorComponent, rest: &[SelectorComponent]| -> Selector {
+        let mut components = vec![prefix];
+        components.extend(rest.iter().cloned());
+        Selector::new(components)
+    };
+    let id = scope.to_string();
+    match selector.components.split_first() {
+        Some((SelectorComponent::PseudoClass(name), rest)) if name == "host" => {
+            vec![scoped(SelectorComponent::Attribute(HOST_ATTR.into(), Some(id)), rest)]
+        }
+        Some((SelectorComponent::PseudoClass(name), rest)) if name.starts_with("host(") => {
+            parse_argument(name, "host(")
+                .into_iter()
+                .map(|inner| {
+                    let mut components = vec![SelectorComponent::Attribute(HOST_ATTR.into(), Some(id.clone()))];
+                    components.extend(inner.components);
+                    components.extend(rest.iter().cloned());
+                    Selector::new(components)
+                })
+                .collect()
+        }
+        Some((SelectorComponent::PseudoElement(name), rest)) if name.starts_with("slotted(") => {
+            parse_argument(name, "slotted(")
+                .into_iter()
+                .map(|inner| {
+                    let mut components = vec![SelectorComponent::Attribute(SLOTTED_ATTR.into(), Some(id.clone()))];
+                    components.extend(inner.components);
+                    components.extend(rest.iter().cloned());
+                    Selector::new(components)
+                })
+                .collect()
+        }
+        _ => vec![scoped(SelectorComponent::Attribute(SCOPE_ATTR.into(), Some(id)), &selector.components)],
+    }
+}
+
+/// The selectors inside `name` (`host(.a)` with prefix `host(`).
+fn parse_argument(name: &str, prefix: &str) -> Vec<Selector> {
+    let inner = name[prefix.len()..].trim_end_matches(')');
+    let sheet = crate::css::parser::CssParser::new(format!("{inner} {{}}")).parse();
+    match sheet.rules().first() {
+        Some(Rule::StyleRule { selectors, .. }) => selectors.clone(),
+        _ => Vec::new(),
+    }
+}
 
 /// The tree to style and lay out: `root` itself when no element has a shadow
 /// root, otherwise a copy with shadow trees composed in place of light children.
@@ -30,13 +117,19 @@ fn has_shadow_root(node: &Node) -> bool {
     node.children().iter().any(|child| tag(child) == Some(SHADOW_ROOT_TAG) || has_shadow_root(child))
 }
 
+fn set(node: &mut Node, attribute: &str, value: usize) {
+    node.set_attribute(attribute, &value.to_string());
+}
+
 fn compose_node(node: &Node) -> Node {
     let mut out = node.without_children();
     match node.children().iter().find(|child| tag(child) == Some(SHADOW_ROOT_TAG)) {
         Some(shadow) => {
+            let scope = shadow.id();
+            set(&mut out, HOST_ATTR, scope);
             let light: Vec<&Node> = node.children().iter().filter(|child| tag(child) != Some(SHADOW_ROOT_TAG)).collect();
             for child in shadow.children() {
-                fill(child, &light, &mut out);
+                fill(child, &light, scope, &mut out);
             }
         }
         None => {
@@ -48,12 +141,16 @@ fn compose_node(node: &Node) -> Node {
     out
 }
 
-/// Adds a node of a shadow tree to `out`, with `light` the host's light
+/// Adds a node of shadow tree `scope` to `out`, with `light` the host's light
 /// children. Slots at any depth of the shadow tree take their assigned light
 /// children; a nested host composes its own shadow tree.
-fn fill(node: &Node, light: &[&Node], out: &mut Node) {
+fn fill(node: &Node, light: &[&Node], scope: usize, out: &mut Node) {
     if tag(node).is_none() || node.children().iter().any(|child| tag(child) == Some(SHADOW_ROOT_TAG)) {
-        out.add_child(compose_node(node));
+        let mut composed = compose_node(node);
+        if tag(node).is_some() {
+            set(&mut composed, SCOPE_ATTR, scope);
+        }
+        out.add_child(composed);
         return;
     }
     if tag(node) == Some("slot") {
@@ -65,18 +162,23 @@ fn fill(node: &Node, light: &[&Node], out: &mut Node) {
             .collect();
         if assigned.is_empty() {
             for child in node.children() {
-                fill(child, light, out);
+                fill(child, light, scope, out);
             }
         } else {
             for child in assigned {
-                out.add_child(compose_node(child));
+                let mut slotted = compose_node(child);
+                if tag(child).is_some() {
+                    set(&mut slotted, SLOTTED_ATTR, scope);
+                }
+                out.add_child(slotted);
             }
         }
         return;
     }
     let mut element = node.without_children();
+    set(&mut element, SCOPE_ATTR, scope);
     for child in node.children() {
-        fill(child, light, &mut element);
+        fill(child, light, scope, &mut element);
     }
     out.add_child(element);
 }
@@ -153,5 +255,28 @@ mod tests {
         assert!(texts.contains(&"shadow".to_string()) && texts.contains(&"light".to_string()), "{texts:?}");
         assert!(texts.contains(&"inside".to_string()), "{texts:?}");
         assert!(!texts.contains(&"dropped".to_string()) && !texts.contains(&"hidden".to_string()), "{texts:?}");
+    }
+
+    #[tokio::test]
+    async fn shadow_styles_stay_inside_their_tree_and_reach_host_and_slots() {
+        let mut browser = crate::Browser::new(crate::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let html = "<html><body style='margin:0'><div id='h'><span>light</span></div><p>outside</p><script>
+            var host = document.getElementById('h');
+            var root = host.attachShadow({ mode: 'open' });
+            root.innerHTML = '<style>p { color: rgb(255, 0, 0) } :host { background: rgb(0, 128, 0) } ::slotted(span) { color: rgb(0, 0, 255) }</style><p>inside</p><slot></slot>';
+        </script></body></html>";
+        let (list, _) = browser.load_html(html, "https://example.test/page").await.unwrap();
+        let color_of = |word: &str| {
+            list.items().iter().find_map(|item| match item {
+                crate::rendering::DisplayItem::Text { content, color, .. } if content == word => Some((color.r, color.g, color.b)),
+                _ => None,
+            })
+        };
+        assert_eq!(color_of("inside"), Some((255, 0, 0)));
+        assert_eq!(color_of("light"), Some((0, 0, 255)));
+        assert_ne!(color_of("outside"), Some((255, 0, 0)));
+        let host_green = list.items().iter().any(|item| matches!(item,
+            crate::rendering::DisplayItem::Rectangle { color, .. } if (color.r, color.g, color.b) == (0, 128, 0)));
+        assert!(host_green);
     }
 }

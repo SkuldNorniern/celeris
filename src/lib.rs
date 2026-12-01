@@ -440,8 +440,8 @@ impl Browser {
                 PageScript::Inline { .. } => None,
             });
             let style_urls = sources.iter().filter_map(|source| match source {
-                CssSource::External(href) => Some(href.as_str()),
-                CssSource::Inline(_) => None,
+                CssSource::External(href, _) => Some(href.as_str()),
+                CssSource::Inline(..) => None,
             });
             for reference in script_urls.chain(style_urls) {
                 if let Ok(resolved) = base.resolve_reference(reference) {
@@ -1186,14 +1186,14 @@ impl Browser {
 
         for source in css_sources {
             match source {
-                CssSource::Inline(css) => {
+                CssSource::Inline(css, scope) => {
                     log::debug!(target: "browser", "Parsing inline CSS ({} chars)", css.len());
                     let mut parser = css::parser::CssParser::new(css.clone());
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse())) {
                         Ok(parsed) => {
                             log::debug!(target: "browser", "Parsed {} CSS rules from inline styles", parsed.rules().len());
-                            for rule in parsed.rules() {
-                                stylesheet.add_rule(rule.clone());
+                            for rule in rendering::shadow::scope_rules(parsed.rules(), scope) {
+                                stylesheet.add_rule(rule);
                             }
                         }
                         Err(e) => {
@@ -1202,7 +1202,7 @@ impl Browser {
                         }
                     }
                 }
-                CssSource::External(href) => {
+                CssSource::External(href, scope) => {
                     let Some(base) = base_uri else { continue };
                     let resolved = match base.resolve_reference(&href) {
                         Ok(r) => r,
@@ -1237,8 +1237,8 @@ impl Browser {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse())) {
                         Ok(parsed) => {
                             log::debug!(target: "browser", "Parsed {} CSS rules from {}", parsed.rules().len(), resolved);
-                            for rule in parsed.rules() {
-                                stylesheet.add_rule(rule.clone());
+                            for rule in rendering::shadow::scope_rules(parsed.rules(), scope) {
+                                stylesheet.add_rule(rule);
                             }
                         }
                         Err(e) => {
@@ -1254,13 +1254,20 @@ impl Browser {
     }
 
     fn collect_css_sources(&self, node: &dom::Node, sources: &mut Vec<CssSource>) {
+        self.collect_css_sources_in(node, None, sources);
+    }
+
+    /// `scope` is the shadow root `node` lies in, if any: its styles apply
+    /// only inside that tree.
+    fn collect_css_sources_in(&self, node: &dom::Node, scope: Option<usize>, sources: &mut Vec<CssSource>) {
+        let scope = if node.is_element(rendering::shadow::SHADOW_ROOT_TAG) { Some(node.id()) } else { scope };
         match node.node_type() {
             dom::NodeType::Element { tag_name, attributes, .. } => {
                 // Inline <style> tags
                 if tag_name.eq_ignore_ascii_case("style") {
                     if let Some(text_node) = node.children().first() {
                         if let dom::NodeType::Text(css) = text_node.node_type() {
-                            sources.push(CssSource::Inline(css.clone()));
+                            sources.push(CssSource::Inline(css.clone(), scope));
                         }
                     }
                 }
@@ -1276,14 +1283,14 @@ impl Browser {
                         });
                     if is_stylesheet {
                         if let Some(href) = attributes.iter().find(|a| a.name.eq_ignore_ascii_case("href")) {
-                            sources.push(CssSource::External(href.value.clone()));
+                            sources.push(CssSource::External(href.value.clone(), scope));
                         }
                     }
                 }
 
                 // Recurse into children
                 for child in node.children() {
-                    self.collect_css_sources(child, sources);
+                    self.collect_css_sources_in(child, scope, sources);
                 }
             }
             _ => {}
@@ -1292,8 +1299,9 @@ impl Browser {
 }
 
 enum CssSource {
-    Inline(String),
-    External(String),
+    /// Inline CSS, and the shadow root it is scoped to, if any.
+    Inline(String, Option<usize>),
+    External(String, Option<usize>),
 }
 
 #[cfg(test)]
