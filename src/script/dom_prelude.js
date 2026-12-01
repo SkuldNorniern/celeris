@@ -156,6 +156,11 @@
     }
     return id;
   }
+  window.__celeris_post_message_task = function (callback) {
+    var id = addTimer(callback, 0, [], false);
+    for (var i = 0; i < timers.length; i++) if (timers[i].id === id) timers[i].message = true;
+    return id;
+  };
   function clearTimer(id) {
     for (var i = timers.length - 1; i >= 0; i--) if (timers[i].id === id) timers.splice(i, 1);
   }
@@ -182,11 +187,14 @@
   // There is no clock yet: after the page loads, pending timers run in
   // delay order, each as its own task and each interval once. Long delays
   // are left for later.
-  window.__celeris_run_timer = function (maxDelay) {
+  // Posted messages are zero-delay tasks of their own; `messagesOnly` runs
+  // just those (the ones a page's message channels queued while scripts ran).
+  window.__celeris_run_timer = function (maxDelay, messagesOnly) {
     var best = -1;
     for (var i = 0; i < timers.length; i++) {
       var timer = timers[i];
       if (timer.delay > maxDelay) continue;
+      if (messagesOnly && !timer.message) continue;
       if (best < 0 || timer.delay < timers[best].delay || (timer.delay === timers[best].delay && timer.order < timers[best].order)) best = i;
     }
     if (best < 0) return false;

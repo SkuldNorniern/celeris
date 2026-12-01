@@ -746,8 +746,8 @@
     Port.prototype.addEventListener = function (type, listener) { if (type === 'message') this.onmessage = listener; };
     Port.prototype.removeEventListener = function () {};
     var a = new Port(), b = new Port();
-    a.postMessage = function (data) { setTimeout(function () { if (typeof b.onmessage === 'function') b.onmessage({ data: data }); }, 0); };
-    b.postMessage = function (data) { setTimeout(function () { if (typeof a.onmessage === 'function') a.onmessage({ data: data }); }, 0); };
+    a.postMessage = function (data) { __celeris_post_message_task(function () { if (typeof b.onmessage === 'function') b.onmessage({ data: data }); }); };
+    b.postMessage = function (data) { __celeris_post_message_task(function () { if (typeof a.onmessage === 'function') a.onmessage({ data: data }); }); };
     this.port1 = a;
     this.port2 = b;
   });

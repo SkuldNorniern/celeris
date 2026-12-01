@@ -86,6 +86,10 @@ pub trait ScriptEngine {
         Ok(())
     }
 
+    /// Runs the timers and messages that are due, up to a budget, so work
+    /// scheduled by scripts that ran since the last call happens.
+    fn run_tasks(&mut self) {}
+
     fn set_console_sender(&mut self, sender: ConsoleSender);
 
     /// The element `document.currentScript` names while a script runs.
@@ -203,6 +207,9 @@ mod liora_engine {
     /// global reports whether one did.
     const NEXT_TIMER: &str = "__celeris_timer_ran = __celeris_run_timer(5000);";
 
+    /// The earliest zero-delay message task, if one is queued.
+    const IMMEDIATE_TIMER: &str = "__celeris_timer_ran = __celeris_run_timer(0, true);";
+
     /// Timers run after load, one task each; a page that keeps scheduling
     /// is cut off here.
     const TIMER_TASKS: usize = 1000;
@@ -253,6 +260,19 @@ mod liora_engine {
             self.realm
                 .run_native_script(&host, source)
                 .map_err(|e| format!("{}: {}", origin, plain(&e.to_string())))
+        }
+
+        /// Runs timers with `next` (one task each) until none is due or the
+        /// task budget is spent; a throwing timer is logged and skipped.
+        fn drain_tasks(&mut self, next: &str) {
+            for _ in 0..TIMER_TASKS {
+                if let Err(error) = self.run_script(next, "timer") {
+                    log::warn!(target: "javascript", "{error}");
+                }
+                if self.realm.get_global("__celeris_timer_ran") != Value::Bool(true) {
+                    break;
+                }
+            }
         }
     }
 
@@ -355,18 +375,18 @@ mod liora_engine {
             if self.document.is_none() {
                 return Ok(());
             }
+            // Zero-delay tasks queued while the scripts ran (a message posted by
+            // React, say) are delivered before DOMContentLoaded, as in a browser.
+            self.drain_tasks(IMMEDIATE_TIMER);
             for task in LOADED {
                 self.run_script(task, "page load events")?;
             }
-            for _ in 0..TIMER_TASKS {
-                if let Err(error) = self.run_script(NEXT_TIMER, "timer") {
-                    log::warn!(target: "javascript", "{error}");
-                }
-                if self.realm.get_global("__celeris_timer_ran") != Value::Bool(true) {
-                    break;
-                }
-            }
+            self.run_tasks();
             Ok(())
+        }
+
+        fn run_tasks(&mut self) {
+            self.drain_tasks(NEXT_TIMER);
         }
 
         fn set_console_sender(&mut self, sender: ConsoleSender) {

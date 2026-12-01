@@ -430,3 +430,18 @@ fn abort_without_reason_gives_an_abort_error() {
     assert_eq!(rx.try_recv().unwrap().1, "true true AbortError listener");
     assert_eq!(rx.try_recv().unwrap().1, "stop");
 }
+
+#[test]
+fn posted_messages_and_zero_timers_run_before_dom_content_loaded() {
+    let (mut engine, _root, rx) = fixture();
+    engine.run_script(r#"
+        var channel = new MessageChannel();
+        var flushed = false;
+        channel.port1.onmessage = function (event) { flushed = event.data === 'flush'; console.log('message', event.data); };
+        channel.port2.postMessage('flush');
+        setTimeout(function () { console.log('timer', flushed); }, 0);
+        document.addEventListener('DOMContentLoaded', function () { console.log('dcl', flushed); });
+    "#, "messages.js").unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(logs(&rx), ["message flush", "dcl true", "timer true"]);
+}

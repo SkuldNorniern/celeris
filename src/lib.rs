@@ -463,6 +463,7 @@ impl Browser {
                 log::warn!(target: "javascript", "Error firing DOMContentLoaded: {}", e);
             }
             self.run_inserted_scripts(&shared_dom_root, base_uri.as_ref(), &mut prefetch).await;
+            self.script.run_tasks();
         }
 
         // Use the shared DOM root for rendering (may have been modified by JS)
