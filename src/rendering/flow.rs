@@ -2555,6 +2555,20 @@ mod tests {
     }
 
     #[test]
+    fn flex_shorthand_reads_unitless_zero_as_grow_so_calc_basis_wraps() {
+        fn columns(items: &[DisplayItem]) -> Vec<f32> {
+            items.iter().filter_map(|i| match i {
+                DisplayItem::Text { x, y, .. } if *y < 10.0 => Some(*x),
+                _ => None,
+            }).collect()
+        }
+        let row: String = (0..8).map(|n| format!("<div class='i'><p>{}</p></div>", (b'a' + n as u8) as char)).collect();
+        let html = format!("<div class='w'>{row}</div>");
+        let wrapped = render(&html, "body{margin:0} p{margin:0} .w{display:flex;flex-wrap:wrap} .i{flex:1 0 calc(25% - 12px)}", 800.0);
+        assert_eq!(columns(&wrapped), [0.0, 200.0, 400.0, 600.0]);
+    }
+
+    #[test]
     fn grids_place_items_in_tracks_and_rows() {
         let html = "<html><body><div class='g'><p>A</p><p>B</p><p class='wide'>C</p><p>D</p></div></body></html>";
         let items = render(html, "body{margin:0} p{margin:0} .g{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px} .wide{grid-column:span 2 / span 2}", 210.0);

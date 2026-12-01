@@ -1757,14 +1757,28 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                     style.basis = Len::Auto;
                 }
                 _ => {
-                    let numbers: Vec<f32> = all.iter().filter_map(|v| match v {
-                        Value::Keyword(k) => k.parse().ok(),
+                    // The first two unitless numbers are grow and shrink (a
+                    // unitless `0` parses as a zero length); the next
+                    // non-keyword value is the basis.
+                    let flex_number = |v: &Value| match v {
+                        Value::Keyword(k) => k.parse::<f32>().ok(),
+                        Value::Length(n, Unit::Px) if *n == 0.0 => Some(0.0),
                         _ => None,
-                    }).collect();
-                    let basis = all.iter().find_map(|v| match v {
-                        Value::Keyword(_) => None,
-                        other => len(other),
-                    });
+                    };
+                    let mut numbers: Vec<f32> = Vec::new();
+                    let mut basis: Option<Len> = None;
+                    for v in &all {
+                        if numbers.len() < 2 {
+                            if let Some(n) = flex_number(v) {
+                                numbers.push(n);
+                                continue;
+                            }
+                        }
+                        if matches!(v, Value::Keyword(_)) || basis.is_some() {
+                            continue;
+                        }
+                        basis = len(v);
+                    }
                     style.grow = numbers.first().copied().unwrap_or(1.0);
                     style.shrink = numbers.get(1).copied().unwrap_or(1.0);
                     style.basis = basis.unwrap_or(if numbers.is_empty() { Len::Auto } else { Len::ZERO });
