@@ -38,6 +38,11 @@ fn number(args: &[Value], index: usize) -> Option<f64> {
     }
 }
 
+/// The journal id argument (0 for none).
+fn journal_arg(args: &[Value], index: usize) -> u32 {
+    number(args, index).unwrap_or(0.0).max(0.0) as u32
+}
+
 fn flag(args: &[Value], index: usize) -> bool {
     matches!(args.get(index), Some(Value::Bool(true)))
 }
@@ -111,11 +116,20 @@ fn dispatch(db: &IndexedDb, args: &[Value]) -> Result<String, Failure> {
             )
         }
         "setVersion" => {
-            db.set_version(&origin, &name, number(args, 3).unwrap_or(0.0) as u64)?;
+            db.set_version(&origin, &name, number(args, 3).unwrap_or(0.0) as u64, journal_arg(args, 4))?;
             "null".to_string()
         }
         "delete" => {
             db.delete_database(&origin, &name)?;
+            "null".to_string()
+        }
+        "begin" => db.begin().to_string(),
+        "commit" => {
+            db.commit(journal_arg(args, 3));
+            "null".to_string()
+        }
+        "rollback" => {
+            db.rollback(journal_arg(args, 3));
             "null".to_string()
         }
         "flush" => {
@@ -124,28 +138,28 @@ fn dispatch(db: &IndexedDb, args: &[Value]) -> Result<String, Failure> {
         }
         "describe" => db.describe(&origin, &name).unwrap_or_else(|| "null".to_string()),
         "createStore" => {
-            db.create_store(&origin, &name, &store()?, text(args, 4), flag(args, 5))?;
+            db.create_store(&origin, &name, &store()?, text(args, 4), flag(args, 5), journal_arg(args, 6))?;
             "null".to_string()
         }
         "deleteStore" => {
-            db.delete_store(&origin, &name, &store()?)?;
+            db.delete_store(&origin, &name, &store()?, journal_arg(args, 4))?;
             "null".to_string()
         }
         "createIndex" => {
             let key_path = required(args, 5)?;
             let backfill = backfill_of(wire_array(args, 8));
-            db.create_index(&origin, &name, &store()?, &required(args, 4)?, &key_path, flag(args, 6), flag(args, 7), backfill)?;
+            db.create_index(&origin, &name, &store()?, &required(args, 4)?, &key_path, flag(args, 6), flag(args, 7), backfill, journal_arg(args, 9))?;
             "null".to_string()
         }
         "deleteIndex" => {
-            db.delete_index(&origin, &name, &store()?, &required(args, 4)?)?;
+            db.delete_index(&origin, &name, &store()?, &required(args, 4)?, journal_arg(args, 5))?;
             "null".to_string()
         }
         "nextKey" => key_json(&db.next_generated_key(&origin, &name, &store()?)?),
         "put" => {
             let key = key_arg(args, 4)?;
             let entries = entries_of(wire_array(args, 6));
-            let stored = db.put(&origin, &name, &store()?, key, required(args, 5)?, entries, flag(args, 7))?;
+            let stored = db.put(&origin, &name, &store()?, key, required(args, 5)?, entries, flag(args, 7), journal_arg(args, 8))?;
             key_json(&stored)
         }
         "get" => {
@@ -167,9 +181,9 @@ fn dispatch(db: &IndexedDb, args: &[Value]) -> Result<String, Failure> {
             let hits = db.query(&origin, &name, &store()?, index.as_deref(), &range, reverse, after, limit)?;
             format!("[{}]", hits.iter().map(hit_json).collect::<Vec<_>>().join(","))
         }
-        "remove" => db.remove_range(&origin, &name, &store()?, &range_arg(args, 4)?)?.to_string(),
+        "remove" => db.remove_range(&origin, &name, &store()?, &range_arg(args, 4)?, journal_arg(args, 8))?.to_string(),
         "clear" => {
-            db.clear(&origin, &name, &store()?)?;
+            db.clear(&origin, &name, &store()?, journal_arg(args, 4))?;
             "null".to_string()
         }
         _ => return Err(type_error("unknown IndexedDB operation")),

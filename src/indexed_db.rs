@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// A spec key: numbers, dates, strings (UTF-16 code units), binary, arrays.
@@ -269,6 +270,16 @@ pub struct Opened {
 pub struct IndexedDb {
     databases: Mutex<BTreeMap<(String, String), Database>>,
     dir: Option<PathBuf>,
+    /// Undo logs of the transactions in progress, by journal id.
+    journals: Mutex<BTreeMap<u32, Vec<Undo>>>,
+    next_journal: AtomicU32,
+}
+
+/// How to take back one change: a record's previous state, or a whole
+/// database's (for schema changes and versions).
+enum Undo {
+    Record { origin: String, name: String, store: String, key: Key, previous: Option<Record> },
+    Database { origin: String, name: String, previous: Option<Database> },
 }
 
 fn store_mut<'a>(db: &'a mut Database, name: &str) -> Result<&'a mut Store, Failure> {
@@ -364,12 +375,13 @@ impl IndexedDb {
         }
     }
 
-    pub fn set_version(&self, origin: &str, name: &str, version: u64) -> Result<(), Failure> {
+    /// Sets the version; the caller flushes when the transaction commits.
+    pub fn set_version(&self, origin: &str, name: &str, version: u64, journal: u32) -> Result<(), Failure> {
+        self.snapshot(journal, origin, name);
         self.with_db(origin, name, |db| {
             db.version = version;
             Ok(())
-        })?;
-        self.flush(origin, name)
+        })
     }
 
     pub fn delete_database(&self, origin: &str, name: &str) -> Result<(), Failure> {
@@ -414,7 +426,8 @@ impl IndexedDb {
         Some(format!("{{\"version\":{},\"stores\":[{}]}}", db.version, stores.join(",")))
     }
 
-    pub fn create_store(&self, origin: &str, name: &str, store: &str, key_path: Option<String>, auto_increment: bool) -> Result<(), Failure> {
+    pub fn create_store(&self, origin: &str, name: &str, store: &str, key_path: Option<String>, auto_increment: bool, journal: u32) -> Result<(), Failure> {
+        self.snapshot(journal, origin, name);
         self.with_db(origin, name, |db| {
             if db.stores.contains_key(store) {
                 return Err(fail("ConstraintError", "An object store with this name already exists."));
@@ -424,7 +437,8 @@ impl IndexedDb {
         })
     }
 
-    pub fn delete_store(&self, origin: &str, name: &str, store: &str) -> Result<(), Failure> {
+    pub fn delete_store(&self, origin: &str, name: &str, store: &str, journal: u32) -> Result<(), Failure> {
+        self.snapshot(journal, origin, name);
         self.with_db(origin, name, |db| db.stores.remove(store).map(drop).ok_or_else(|| fail("NotFoundError", "The specified object store was not found.")))
     }
 
@@ -440,7 +454,9 @@ impl IndexedDb {
         unique: bool,
         multi_entry: bool,
         backfill: Vec<(Key, Vec<Key>)>,
+        journal: u32,
     ) -> Result<(), Failure> {
+        self.snapshot(journal, origin, name);
         self.with_store(origin, name, store, |s| {
             if s.indexes.contains_key(index) {
                 return Err(fail("ConstraintError", "An index with this name already exists."));
@@ -460,7 +476,8 @@ impl IndexedDb {
         })
     }
 
-    pub fn delete_index(&self, origin: &str, name: &str, store: &str, index: &str) -> Result<(), Failure> {
+    pub fn delete_index(&self, origin: &str, name: &str, store: &str, index: &str, journal: u32) -> Result<(), Failure> {
+        self.snapshot(journal, origin, name);
         self.with_store(origin, name, store, |s| s.indexes.remove(index).map(drop).ok_or_else(|| fail("NotFoundError", "The specified index was not found.")))
     }
 
@@ -484,6 +501,7 @@ impl IndexedDb {
         value: String,
         entries: Vec<(String, Vec<Key>)>,
         no_overwrite: bool,
+        journal: u32,
     ) -> Result<Key, Failure> {
         self.with_store(origin, name, store, |s| {
             let key = key.ok_or_else(|| fail("DataError", "Evaluating the object store's key path did not yield a value."))?;
@@ -501,6 +519,8 @@ impl IndexedDb {
                     }
                 }
             }
+            let previous = s.records.get(&key).cloned();
+            self.push_undo(journal, Undo::Record { origin: origin.to_string(), name: name.to_string(), store: store.to_string(), key: key.clone(), previous });
             s.remove_record(&key);
             if let (Key::Number(n), true) = (&key, s.auto_increment) {
                 if *n >= 1.0 && n.floor() + 1.0 > s.next_key as f64 {
@@ -559,18 +579,23 @@ impl IndexedDb {
     }
 
     /// Removes every record whose key is in `range`; the count removed.
-    pub fn remove_range(&self, origin: &str, name: &str, store: &str, range: &KeyRange) -> Result<usize, Failure> {
+    pub fn remove_range(&self, origin: &str, name: &str, store: &str, range: &KeyRange, journal: u32) -> Result<usize, Failure> {
         self.with_store(origin, name, store, |s| {
             let keys: Vec<Key> = s.records.keys().filter(|k| range.contains(k)).cloned().collect();
             for key in &keys {
+                let previous = s.records.get(key).cloned();
+                self.push_undo(journal, Undo::Record { origin: origin.to_string(), name: name.to_string(), store: store.to_string(), key: key.clone(), previous });
                 s.remove_record(key);
             }
             Ok(keys.len())
         })
     }
 
-    pub fn clear(&self, origin: &str, name: &str, store: &str) -> Result<(), Failure> {
+    pub fn clear(&self, origin: &str, name: &str, store: &str, journal: u32) -> Result<(), Failure> {
         self.with_store(origin, name, store, |s| {
+            for (key, record) in s.records.iter() {
+                self.push_undo(journal, Undo::Record { origin: origin.to_string(), name: name.to_string(), store: store.to_string(), key: key.clone(), previous: Some(record.clone()) });
+            }
             s.records.clear();
             for index in s.indexes.values_mut() {
                 index.entries.clear();
@@ -581,6 +606,60 @@ impl IndexedDb {
 }
 
 impl IndexedDb {
+    /// A new transaction's undo log; its id is the journal argument of its changes.
+    pub fn begin(&self) -> u32 {
+        let id = self.next_journal.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        self.journals.lock().unwrap_or_else(PoisonError::into_inner).insert(id, Vec::new());
+        id
+    }
+
+    /// The transaction completed: its changes stand and its undo log goes.
+    pub fn commit(&self, journal: u32) {
+        self.journals.lock().unwrap_or_else(PoisonError::into_inner).remove(&journal);
+    }
+
+    /// The transaction aborted: its changes are taken back, newest first.
+    pub fn rollback(&self, journal: u32) {
+        let undos = self.journals.lock().unwrap_or_else(PoisonError::into_inner).remove(&journal).unwrap_or_default();
+        let mut databases = self.lock();
+        for undo in undos.into_iter().rev() {
+            match undo {
+                Undo::Database { origin, name, previous } => match previous {
+                    Some(db) => {
+                        databases.insert((origin, name), db);
+                    }
+                    None => {
+                        databases.remove(&(origin, name));
+                    }
+                },
+                Undo::Record { origin, name, store, key, previous } => {
+                    let Some(s) = databases.get_mut(&(origin, name)).and_then(|db| db.stores.get_mut(&store)) else { continue };
+                    s.remove_record(&key);
+                    if let Some(record) = previous {
+                        s.file_under(&key, &record.index_entries);
+                        s.records.insert(key, record);
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_undo(&self, journal: u32, undo: Undo) {
+        if journal == 0 {
+            return;
+        }
+        self.journals.lock().unwrap_or_else(PoisonError::into_inner).entry(journal).or_default().push(undo);
+    }
+
+    /// Keeps the database as it is now, for a rollback of a schema change.
+    fn snapshot(&self, journal: u32, origin: &str, name: &str) {
+        if journal == 0 {
+            return;
+        }
+        let previous = self.lock().get(&(origin.to_string(), name.to_string())).cloned();
+        self.push_undo(journal, Undo::Database { origin: origin.to_string(), name: name.to_string(), previous });
+    }
+
     /// Databases kept in `dir`, loaded now. Writes reach it on
     /// [`IndexedDb::flush`] and on version changes.
     pub fn in_directory(dir: PathBuf) -> Self {
@@ -598,7 +677,7 @@ impl IndexedDb {
                 }
             }
         }
-        Self { databases: Mutex::new(databases), dir: Some(dir) }
+        Self { databases: Mutex::new(databases), dir: Some(dir), ..Self::default() }
     }
 
     fn file_of(&self, origin: &str, name: &str) -> Option<PathBuf> {
@@ -794,13 +873,13 @@ mod tests {
     }
 
     fn put_value(db: &IndexedDb, key: f64, value: &str) {
-        db.put("o", "db", "st", Some(n(key)), value.to_string(), Vec::new(), false).unwrap();
+        db.put("o", "db", "st", Some(n(key)), value.to_string(), Vec::new(), false, 0).unwrap();
     }
 
     fn fixture() -> IndexedDb {
         let db = IndexedDb::default();
         db.open("o", "db", None).unwrap();
-        db.create_store("o", "db", "st", Some("id".into()), false).unwrap();
+        db.create_store("o", "db", "st", Some("id".into()), false, 0).unwrap();
         db
     }
 
@@ -808,10 +887,10 @@ mod tests {
     fn open_reports_when_an_upgrade_is_due() {
         let db = IndexedDb::default();
         assert_eq!(db.open("o", "db", None).unwrap(), Opened { old_version: 0, new_version: 1, upgrade: true });
-        db.set_version("o", "db", 1).unwrap();
+        db.set_version("o", "db", 1, 0).unwrap();
         assert!(!db.open("o", "db", None).unwrap().upgrade);
         assert!(db.open("o", "db", Some(2)).unwrap().upgrade);
-        db.set_version("o", "db", 2).unwrap();
+        db.set_version("o", "db", 2, 0).unwrap();
         assert_eq!(db.open("o", "db", Some(1)).unwrap_err().name, "VersionError");
         assert_eq!(db.open("o", "db", Some(0)).unwrap_err().name, "TypeError");
     }
@@ -822,7 +901,7 @@ mod tests {
         put_value(&db, 1.0, "{\"a\":1}");
         assert_eq!(db.get("o", "db", "st", &n(1.0)).unwrap().as_deref(), Some("{\"a\":1}"));
         assert_eq!(db.get("o", "db", "st", &n(2.0)).unwrap(), None);
-        let clash = db.put("o", "db", "st", Some(n(1.0)), "{}".into(), Vec::new(), true).unwrap_err();
+        let clash = db.put("o", "db", "st", Some(n(1.0)), "{}".into(), Vec::new(), true, 0).unwrap_err();
         assert_eq!(clash.name, "ConstraintError");
     }
 
@@ -831,7 +910,7 @@ mod tests {
         let db = fixture();
         assert_eq!(db.get("o", "nope", "st", &n(1.0)).unwrap_err().name, "NotFoundError");
         assert_eq!(db.get("o", "db", "gone", &n(1.0)).unwrap_err().name, "NotFoundError");
-        assert_eq!(db.put("o", "db", "st", None, "{}".into(), Vec::new(), false).unwrap_err().name, "DataError");
+        assert_eq!(db.put("o", "db", "st", None, "{}".into(), Vec::new(), false, 0).unwrap_err().name, "DataError");
     }
 
     #[test]
@@ -864,27 +943,27 @@ mod tests {
     #[test]
     fn indexes_follow_puts_and_deletes() {
         let db = fixture();
-        db.create_index("o", "db", "st", "by_tag", "tag", false, true, Vec::new()).unwrap();
-        db.put("o", "db", "st", Some(n(1.0)), "a".into(), vec![("by_tag".into(), vec![s("x"), s("y")])], false).unwrap();
-        db.put("o", "db", "st", Some(n(2.0)), "b".into(), vec![("by_tag".into(), vec![s("y")])], false).unwrap();
+        db.create_index("o", "db", "st", "by_tag", "tag", false, true, Vec::new(), 0).unwrap();
+        db.put("o", "db", "st", Some(n(1.0)), "a".into(), vec![("by_tag".into(), vec![s("x"), s("y")])], false, 0).unwrap();
+        db.put("o", "db", "st", Some(n(2.0)), "b".into(), vec![("by_tag".into(), vec![s("y")])], false, 0).unwrap();
         let hits = db.query("o", "db", "st", Some("by_tag"), &KeyRange::only(s("y")), false, None, 0).unwrap();
         assert_eq!(hits.iter().map(|h| h.primary.clone()).collect::<Vec<_>>(), vec![n(1.0), n(2.0)]);
-        db.put("o", "db", "st", Some(n(1.0)), "a2".into(), vec![("by_tag".into(), vec![s("x")])], false).unwrap();
+        db.put("o", "db", "st", Some(n(1.0)), "a2".into(), vec![("by_tag".into(), vec![s("x")])], false, 0).unwrap();
         let y = db.query("o", "db", "st", Some("by_tag"), &KeyRange::only(s("y")), false, None, 0).unwrap();
         assert_eq!(y.iter().map(|h| h.primary.clone()).collect::<Vec<_>>(), vec![n(2.0)]);
-        assert_eq!(db.remove_range("o", "db", "st", &KeyRange::only(n(2.0))).unwrap(), 1);
+        assert_eq!(db.remove_range("o", "db", "st", &KeyRange::only(n(2.0)), 0).unwrap(), 1);
         assert!(db.query("o", "db", "st", Some("by_tag"), &KeyRange::all(), false, None, 0).unwrap().iter().all(|h| h.primary == n(1.0)));
     }
 
     #[test]
     fn unique_indexes_reject_duplicates_and_backfill() {
         let db = fixture();
-        db.create_index("o", "db", "st", "by_name", "name", true, false, Vec::new()).unwrap();
-        db.put("o", "db", "st", Some(n(1.0)), "a".into(), vec![("by_name".into(), vec![s("ann")])], false).unwrap();
-        let clash = db.put("o", "db", "st", Some(n(2.0)), "b".into(), vec![("by_name".into(), vec![s("ann")])], false).unwrap_err();
+        db.create_index("o", "db", "st", "by_name", "name", true, false, Vec::new(), 0).unwrap();
+        db.put("o", "db", "st", Some(n(1.0)), "a".into(), vec![("by_name".into(), vec![s("ann")])], false, 0).unwrap();
+        let clash = db.put("o", "db", "st", Some(n(2.0)), "b".into(), vec![("by_name".into(), vec![s("ann")])], false, 0).unwrap_err();
         assert_eq!(clash.name, "ConstraintError");
-        db.put("o", "db", "st", Some(n(1.0)), "a".into(), vec![("by_name".into(), vec![s("bob")])], false).unwrap();
-        db.create_index("o", "db", "st", "by_age", "age", false, false, vec![(n(1.0), vec![n(30.0)]), (n(2.0), vec![n(30.0)])]).unwrap();
+        db.put("o", "db", "st", Some(n(1.0)), "a".into(), vec![("by_name".into(), vec![s("bob")])], false, 0).unwrap();
+        db.create_index("o", "db", "st", "by_age", "age", false, false, vec![(n(1.0), vec![n(30.0)]), (n(2.0), vec![n(30.0)])], 0).unwrap();
         let rows = db.query("o", "db", "st", Some("by_age"), &KeyRange::only(n(30.0)), false, None, 0).unwrap();
         assert_eq!(rows.len(), 2);
     }
@@ -893,10 +972,10 @@ mod tests {
     fn auto_increment_generates_and_follows_explicit_keys() {
         let db = IndexedDb::default();
         db.open("o", "db", None).unwrap();
-        db.create_store("o", "db", "st", None, true).unwrap();
+        db.create_store("o", "db", "st", None, true, 0).unwrap();
         assert_eq!(db.next_generated_key("o", "db", "st").unwrap(), n(1.0));
         assert_eq!(db.next_generated_key("o", "db", "st").unwrap(), n(2.0));
-        db.put("o", "db", "st", Some(n(10.0)), "x".into(), Vec::new(), false).unwrap();
+        db.put("o", "db", "st", Some(n(10.0)), "x".into(), Vec::new(), false, 0).unwrap();
         assert_eq!(db.next_generated_key("o", "db", "st").unwrap(), n(11.0));
     }
 
@@ -904,9 +983,9 @@ mod tests {
     fn clear_and_delete_store_and_database() {
         let db = fixture();
         put_value(&db, 1.0, "v");
-        db.clear("o", "db", "st").unwrap();
+        db.clear("o", "db", "st", 0).unwrap();
         assert_eq!(db.get("o", "db", "st", &n(1.0)).unwrap(), None);
-        db.delete_store("o", "db", "st").unwrap();
+        db.delete_store("o", "db", "st", 0).unwrap();
         assert_eq!(db.describe("o", "db").unwrap(), "{\"version\":0,\"stores\":[]}");
         db.delete_database("o", "db").unwrap();
         assert_eq!(db.version("o", "db"), None);
@@ -915,8 +994,8 @@ mod tests {
     #[test]
     fn describe_lists_stores_and_indexes() {
         let db = fixture();
-        db.create_index("o", "db", "st", "by_tag", "tag", false, true, Vec::new()).unwrap();
-        db.set_version("o", "db", 3).unwrap();
+        db.create_index("o", "db", "st", "by_tag", "tag", false, true, Vec::new(), 0).unwrap();
+        db.set_version("o", "db", 3, 0).unwrap();
         assert_eq!(
             db.describe("o", "db").unwrap(),
             "{\"version\":3,\"stores\":[{\"name\":\"st\",\"keyPath\":\"id\",\"autoIncrement\":false,\"indexes\":[{\"name\":\"by_tag\",\"keyPath\":\"tag\",\"unique\":false,\"multiEntry\":true}]}]}"
@@ -938,12 +1017,12 @@ mod tests {
         let before = {
             let db = IndexedDb::in_directory(dir.clone());
             db.open(ORIGIN, "app", None).unwrap();
-            db.create_store(ORIGIN, "app", "notes", Some("id".into()), true).unwrap();
-            db.create_index(ORIGIN, "app", "notes", "by_tag", "tag", false, true, Vec::new()).unwrap();
-            db.set_version(ORIGIN, "app", 1).unwrap();
+            db.create_store(ORIGIN, "app", "notes", Some("id".into()), true, 0).unwrap();
+            db.create_index(ORIGIN, "app", "notes", "by_tag", "tag", false, true, Vec::new(), 0).unwrap();
+            db.set_version(ORIGIN, "app", 1, 0).unwrap();
             let entries = vec![("by_tag".to_string(), vec![s("x"), s("y")])];
-            db.put(ORIGIN, "app", "notes", Some(n(1.0)), "{\"text\":\"a\"}".into(), entries, false).unwrap();
-            db.put(ORIGIN, "app", "notes", Some(Key::Date(9.0)), "{}".into(), Vec::new(), false).unwrap();
+            db.put(ORIGIN, "app", "notes", Some(n(1.0)), "{\"text\":\"a\"}".into(), entries, false, 0).unwrap();
+            db.put(ORIGIN, "app", "notes", Some(Key::Date(9.0)), "{}".into(), Vec::new(), false, 0).unwrap();
             db.flush(ORIGIN, "app").unwrap();
             db.describe(ORIGIN, "app").unwrap()
         };
@@ -964,5 +1043,42 @@ mod tests {
         let db = fixture();
         db.flush("o", "db").unwrap();
         assert_eq!(db.file_of("o", "db"), None);
+    }
+
+    #[test]
+    fn an_aborted_transaction_takes_back_its_writes() {
+        let db = fixture();
+        put_value(&db, 1.0, "a");
+        let journal = db.begin();
+        db.put("o", "db", "st", Some(n(1.0)), "changed".into(), Vec::new(), false, journal).unwrap();
+        db.put("o", "db", "st", Some(n(2.0)), "new".into(), Vec::new(), false, journal).unwrap();
+        db.remove_range("o", "db", "st", &KeyRange::only(n(1.0)), journal).unwrap();
+        db.clear("o", "db", "st", journal).unwrap();
+        db.rollback(journal);
+        assert_eq!(db.get("o", "db", "st", &n(1.0)).unwrap().as_deref(), Some("a"));
+        assert_eq!(db.get("o", "db", "st", &n(2.0)).unwrap(), None);
+    }
+
+    #[test]
+    fn a_committed_transaction_keeps_its_writes() {
+        let db = fixture();
+        let journal = db.begin();
+        db.put("o", "db", "st", Some(n(1.0)), "kept".into(), Vec::new(), false, journal).unwrap();
+        db.commit(journal);
+        db.rollback(journal);
+        assert_eq!(db.get("o", "db", "st", &n(1.0)).unwrap().as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn an_aborted_upgrade_restores_the_schema_and_version() {
+        let db = IndexedDb::default();
+        db.open("o", "db", None).unwrap();
+        db.set_version("o", "db", 1, 0).unwrap();
+        let journal = db.begin();
+        db.create_store("o", "db", "extra", None, false, journal).unwrap();
+        db.set_version("o", "db", 2, journal).unwrap();
+        db.rollback(journal);
+        assert_eq!(db.version("o", "db"), Some(1));
+        assert_eq!(db.describe("o", "db").unwrap(), "{\"version\":1,\"stores\":[]}");
     }
 }

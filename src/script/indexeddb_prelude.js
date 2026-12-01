@@ -208,6 +208,10 @@
     this.__stores = {};
     this.__parent = db;
     this.__onFinish = null;
+    // Writes are journaled so an abort can take them back (readonly has none).
+    this.__journal = mode === 'readonly' ? 0 : host('begin', db.__origin, db.name);
+    this.__onCommit = null;
+    this.__onAbort = null;
     addListener(this);
     schedule(this);
   }
@@ -245,12 +249,20 @@
     schedule(txn);
   }
 
+  // A finished transaction takes back its writes (abort) or keeps them and
+  // writes the database file (complete).
   function finish(txn) {
     txn.__done = true;
-    if (txn.__writes) host('flush', txn.db.__origin, txn.db.name);
+    var origin = txn.db.__origin;
+    var name = txn.db.name;
     if (txn.__aborted) {
+      if (txn.__journal) host('rollback', origin, name, txn.__journal);
+      if (txn.__onAbort) txn.__onAbort();
       fire(txn, 'abort', newEvent({ bubbles: true }), true);
     } else {
+      if (txn.__journal) host('commit', origin, name, txn.__journal);
+      if (txn.__onCommit) txn.__onCommit();
+      if (txn.__writes || txn.__upgrade) host('flush', origin, name);
       fire(txn, 'complete', newEvent({}), false);
     }
     if (txn.__onFinish) txn.__onFinish(txn.__aborted);
@@ -480,7 +492,7 @@
       keyWire(primary);
       var text = encodeValue(stored);
       var entries = entriesFor(meta, stored);
-      var written = host('put', txn.db.__origin, txn.db.name, store.name, keyWire(primary), text, entries, noOverwrite);
+      var written = host('put', txn.db.__origin, txn.db.name, store.name, keyWire(primary), text, entries, noOverwrite, txn.__journal);
       txn.__writes = true;
       return written;
     }, this);
@@ -539,7 +551,7 @@
     requireWritable(txn);
     return enqueue(txn, function () {
       var range = rangeArgs(query);
-      var removed = host('remove', txn.db.__origin, txn.db.name, store.name, range[0], range[1], range[2], range[3]);
+      var removed = host('remove', txn.db.__origin, txn.db.name, store.name, range[0], range[1], range[2], range[3], txn.__journal);
       if (removed) txn.__writes = true;
       return undefined;
     }, this);
@@ -550,7 +562,7 @@
     var txn = this.transaction;
     requireWritable(txn);
     return enqueue(txn, function () {
-      host('clear', txn.db.__origin, txn.db.name, store.name);
+      host('clear', txn.db.__origin, txn.db.name, store.name, txn.__journal);
       txn.__writes = true;
       return undefined;
     }, this);
@@ -579,7 +591,7 @@
     var multi = !!(options && options.multiEntry);
     if (!validKeyPath(keyPath)) throw new DOMException("Failed to execute 'createIndex': The keyPath argument contains an invalid key path.", 'SyntaxError');
     var backfill = backfillFor(store, keyPath, multi);
-    host('createIndex', txn.db.__origin, txn.db.name, this.name, String(name), pathToHost(keyPath), unique, multi, backfill);
+    host('createIndex', txn.db.__origin, txn.db.name, this.name, String(name), pathToHost(keyPath), unique, multi, backfill, txn.__journal);
     this.indexNames.push(String(name));
     return new IDBIndex(this, { name: String(name), keyPath: keyPath, unique: unique, multiEntry: multi });
   };
@@ -587,7 +599,7 @@
   IDBObjectStore.prototype.deleteIndex = function (name) {
     var txn = this.transaction;
     if (!txn.__upgrade) throw new DOMException('The object store can only be altered from a versionchange transaction.', 'InvalidStateError');
-    host('deleteIndex', txn.db.__origin, txn.db.name, this.name, String(name));
+    host('deleteIndex', txn.db.__origin, txn.db.name, this.name, String(name), txn.__journal);
     this.indexNames = this.indexNames.filter(function (n) { return n !== String(name); });
   };
 
@@ -756,7 +768,7 @@
     var primary = cursor.__position.primary;
     var store = cursor.__store;
     return enqueue(txn, function () {
-      host('remove', txn.db.__origin, txn.db.name, store.name, primary, false, primary, false);
+      host('remove', txn.db.__origin, txn.db.name, store.name, primary, false, primary, false, txn.__journal);
       txn.__writes = true;
       return undefined;
     }, cursor.source);
@@ -827,7 +839,7 @@
     var keyPath = options && options.keyPath !== undefined ? options.keyPath : null;
     if (keyPath !== null && !validKeyPath(keyPath)) throw new DOMException("Failed to execute 'createObjectStore': The keyPath argument contains an invalid key path.", 'SyntaxError');
     var auto = !!(options && options.autoIncrement);
-    host('createStore', this.__origin, this.name, String(name), pathToHost(keyPath), auto);
+    host('createStore', this.__origin, this.name, String(name), pathToHost(keyPath), auto, upgrade.__journal);
     upgrade.objectStoreNames.push(String(name));
     upgrade.__scope.push(String(name));
     return upgrade.objectStore(String(name));
@@ -836,7 +848,7 @@
   IDBDatabase.prototype.deleteObjectStore = function (name) {
     var upgrade = this.__upgrade;
     if (!upgrade) throw new DOMException('The database is not running a version change transaction.', 'InvalidStateError');
-    host('deleteStore', this.__origin, this.name, String(name));
+    host('deleteStore', this.__origin, this.name, String(name), upgrade.__journal);
     upgrade.objectStoreNames = upgrade.objectStoreNames.filter(function (n) { return n !== String(name); });
   };
 
@@ -886,17 +898,23 @@
       request.__result = db;
       request.readyState = 'done';
       fire(request, 'upgradeneeded', newEvent({ oldVersion: opened.old, newVersion: opened.new }), false);
+      // The version is set when the upgrade commits; an aborted upgrade of a new
+      // database leaves nothing behind.
+      txn.__onCommit = function () {
+        host('setVersion', origin, databaseName, opened.new);
+        db.version = opened.new;
+      };
+      txn.__onAbort = function () {
+        if (opened.old === 0) host('delete', origin, databaseName);
+      };
       txn.__onFinish = function (aborted) {
         db.__upgrade = null;
         if (aborted) {
-          host('delete', origin, databaseName);
           request.readyState = 'done';
           request.error = new DOMException('The upgrade transaction was aborted.', 'AbortError');
           fire(request, 'error', newEvent({ bubbles: true, cancelable: true }), false);
           return;
         }
-        host('setVersion', origin, databaseName, opened.new);
-        db.version = opened.new;
         request.readyState = 'done';
         request.transaction = null;
         fire(request, 'success', newEvent({}), false);

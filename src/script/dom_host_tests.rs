@@ -705,3 +705,52 @@ failing.onerror = function (e) { console.log('error ' + e.message); failing.term
     assert_eq!(got[0], "error Error: boom");
     assert_eq!(got[1], "main got 20");
 }
+
+#[test]
+fn an_aborted_indexed_db_transaction_takes_back_its_writes() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var req = indexedDB.open('rollback', 1);
+req.onupgradeneeded = function () { req.result.createObjectStore('s').add('kept', 1); };
+req.onsuccess = function () {
+  var db = req.result;
+  var t = db.transaction('s', 'readwrite');
+  t.objectStore('s').put('changed', 1);
+  t.objectStore('s').add('extra', 2);
+  t.abort();
+  t.onabort = function () {
+    var read = db.transaction('s');
+    var all = read.objectStore('s').getAll();
+    read.oncomplete = function () { console.log('after ' + all.result.join(',')); };
+  };
+};"##,
+            "idb-rollback.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "after kept");
+}
+
+#[test]
+fn an_aborted_indexed_db_upgrade_leaves_the_old_schema_and_version() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var first = indexedDB.open('rollback-upgrade', 1);
+first.onupgradeneeded = function () { first.result.createObjectStore('a'); };
+first.onsuccess = function () {
+  first.result.close();
+  var second = indexedDB.open('rollback-upgrade', 2);
+  second.onupgradeneeded = function () { second.result.createObjectStore('b'); second.transaction.abort(); };
+  second.onerror = function () {
+    var third = indexedDB.open('rollback-upgrade');
+    third.onsuccess = function () { console.log('stores ' + third.result.version + ' ' + third.result.objectStoreNames.join(',')); };
+  };
+};"##,
+            "idb-upgrade-rollback.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "stores 1 a");
+}
