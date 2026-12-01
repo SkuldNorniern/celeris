@@ -1603,6 +1603,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn array_index_assignment_at_length_grows_the_array() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(r#"<html><body><script>
+            var a = ['x']; var n = a.length; a[1] = 'y'; console.log('p1', a.length);
+            var b = ['x']; b[1] = 'y'; console.log('p2', b.length);
+            var c = ['x']; var m = c.length; c[1] = 'y'; console.log('p3', c.length, c.join('|'));
+        </script></body></html>"#, "https://fixture.invalid/").await.unwrap();
+        let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert_eq!(logs, ["p1 2", "p2 2", "p3 2 x|y"], "{logs:?}");
+    }
+
+    #[tokio::test]
+    async fn exact_webpack_deferred_queue_runs_the_entry() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let runtime = include_str!("script/webpack_queue_fixture.js");
+        let page = format!(r#"<html><body><script>
+            self.webpackChunkddg = self.webpackChunkddg || [];
+            self.webpackChunkddg.push([[8096], {{8096: function () {{}}}}, null]);
+        </script><script>
+            {runtime}
+            var g = self.webpackChunkddg = self.webpackChunkddg || [];
+            g.forEach(installChunk.bind(null, 0));
+            g.push = installChunk.bind(null, g.push.bind(g));
+            var f1ran = false, f2ran = false;
+            l.O(0, [8792], function () {{ f1ran = true; }}, 5);
+            var c = l.O(void 0, [8096], function () {{ f2ran = true; }});
+            console.log('before-flush', f1ran, f2ran);
+            c = l.O(c);
+            console.log('after-flush', f1ran, f2ran, e[8096]);
+        </script></body></html>"#);
+        browser.load_html(&page, "https://fixture.invalid/").await.unwrap();
+        let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert_eq!(logs, ["before-flush false false", "after-flush true true 0"], "{logs:?}");
+    }
+
+    #[tokio::test]
     async fn module_scripts_run_before_domcontentloaded_listeners() {
         let mut browser = super::Browser::new(super::BrowserConfig {
             headless: true, debug: false, enable_javascript: true,
