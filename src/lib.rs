@@ -1513,6 +1513,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn module_script_errors_are_reported() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(r#"<html><body><script type="module">
+            console.log('before');
+            throw new Error('module boom');
+        </script></body></html>"#, "https://fixture.invalid/").await.unwrap();
+        let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(logs.iter().any(|m| m.contains("module boom")), "{logs:?}");
+    }
+
+    #[tokio::test]
     async fn live_script_mutations_reach_initial_and_subsequent_frames() {
         use crate::rendering::DisplayItem;
         let mut browser = super::Browser::new(super::BrowserConfig {
