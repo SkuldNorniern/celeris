@@ -692,6 +692,11 @@ impl Browser {
     ) {
         let (now, later): (Vec<_>, Vec<_>) = scripts.into_iter().partition(|s| !s.deferred());
         for script in now.into_iter().chain(later) {
+            debug!(target: "browser", "Script start: {}", match &script {
+                PageScript::Inline { label, .. } => label.clone(),
+                PageScript::External { src, deferred, .. } => format!("external {src} (deferred: {deferred})"),
+                PageScript::Module { label, src, .. } => format!("{label} {}", src.as_deref().unwrap_or("inline")),
+            });
             match script {
                 PageScript::Inline { source, node, label } => {
                     debug!(target: "browser", "Executing {label}");
@@ -1542,6 +1547,59 @@ mod tests {
         </script></body></html>"#, "https://fixture.invalid/").await.unwrap();
         let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
         assert_eq!(logs, ["before 1 true", "cb 8096", "installed 0 1", "cb 7777", "after 0 2"], "{logs:?}");
+    }
+
+    #[tokio::test]
+    async fn globals_are_shared_across_classic_deferred_async_and_module_scripts() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            loop {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut request = [0; 4096];
+                let count = stream.read(&mut request).unwrap();
+                let line = String::from_utf8_lossy(&request[..count]).to_string();
+                let body = if line.starts_with("GET /defer.js") {
+                    "console.log('deferred', self.q === window.q, self.q.length, self.webpackChunkddg.length);"
+                } else {
+                    "console.log('async', self.q === window.q, self.q.length);"
+                };
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let page = format!(r#"<html><body>
+            <script>self.q = [1]; window.q2 = {{}}; console.log('classic', self === window, globalThis === window);</script>
+            <script type="module">
+                self.webpackChunkddg = self.webpackChunkddg || [];
+                console.log('module', self.q === window.q, globalThis.q === self.q, self.q.length, window.q2 !== undefined);
+                self.q.push(2);
+                self.webpackChunkddg.push([[1], {{}}, null]);
+            </script>
+            <script defer src="/defer.js"></script>
+            <script async src="/async.js"></script>
+            <script>null.broken;</script>
+            <script>console.log('late', self.q.length, typeof self.webpackChunkddg);</script>
+        </body></html>"#);
+        browser.load_html(&page, &format!("http://{address}/")).await.unwrap();
+        drop(server);
+        let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        // The throwing script is reported, and the scripts after it still run.
+        assert_eq!(logs.iter().filter(|m| m.contains("uncaught exception")).count(), 1, "{logs:?}");
+        let logs: Vec<String> = logs.into_iter().filter(|m| !m.contains("uncaught exception")).collect();
+        assert_eq!(logs, [
+            "classic true true",
+            "late 1 undefined",
+            "module true true 1 true",
+            "deferred true 2 1",
+            "async true 2",
+        ], "{logs:?}");
     }
 
     #[tokio::test]
