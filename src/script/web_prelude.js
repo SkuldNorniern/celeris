@@ -882,13 +882,70 @@
     this.signal = new AbortSignal();
   });
   window.AbortController.prototype.abort = function (reason) { abortSignal(this.signal, reason); };
+  // Channels of one name in this page deliver to each other (not to themselves).
+  var broadcastChannels = {};
   define(window, 'BroadcastChannel', function BroadcastChannel(name) {
-    this.name = name;
-    this.postMessage = function () {};
-    this.close = function () {};
-    this.addEventListener = function () {};
-    this.removeEventListener = function () {};
+    var self = this;
+    this.name = String(name);
+    this.onmessage = null;
+    this.__listeners = [];
+    this.__closed = false;
+    (broadcastChannels[this.name] = broadcastChannels[this.name] || []).push(this);
+    this.postMessage = function (data) {
+      if (self.__closed) throw new DOMException('BroadcastChannel is closed.', 'InvalidStateError');
+      var peers = (broadcastChannels[self.name] || []).slice();
+      peers.forEach(function (peer) {
+        if (peer === self || peer.__closed) return;
+        setTimeout(function () {
+          var event = { type: 'message', data: data, origin: '', lastEventId: '', source: null, target: peer };
+          if (typeof peer.onmessage === 'function') peer.onmessage(event);
+          peer.__listeners.slice().forEach(function (l) { if (typeof l === 'function') l.call(peer, event); });
+        }, 0);
+      });
+    };
+    this.close = function () {
+      self.__closed = true;
+      broadcastChannels[self.name] = (broadcastChannels[self.name] || []).filter(function (c) { return c !== self; });
+    };
+    this.addEventListener = function (type, listener) { if (type === 'message') self.__listeners.push(listener); };
+    this.removeEventListener = function (type, listener) { if (type === 'message') self.__listeners = self.__listeners.filter(function (l) { return l !== listener; }); };
   });
+
+  // Service workers are not run: the page sees a browser that has none.
+  var serviceWorker = {
+    controller: null,
+    ready: new Promise(function () {}),
+    oncontrollerchange: null,
+    onmessage: null,
+    register: function () {
+      return Promise.reject(new DOMException('Service workers are not supported in this browser.', 'NotSupportedError'));
+    },
+    getRegistration: function () { return Promise.resolve(undefined); },
+    getRegistrations: function () { return Promise.resolve([]); },
+    addEventListener: function () {},
+    removeEventListener: function () {}
+  };
+  Object.defineProperty(navigator, 'serviceWorker', { value: serviceWorker, enumerable: true, configurable: true });
+
+  // Notifications can be constructed and reported, but nothing is shown.
+  function Notification(title, options) {
+    this.title = String(title);
+    this.body = options && options.body !== undefined ? String(options.body) : '';
+    this.tag = options && options.tag !== undefined ? String(options.tag) : '';
+    this.onclick = null;
+    this.onclose = null;
+    this.onerror = null;
+    this.onshow = null;
+  }
+  Notification.permission = 'default';
+  Notification.maxActions = 0;
+  Notification.requestPermission = function (callback) {
+    var result = Notification.permission;
+    if (typeof callback === 'function') callback(result);
+    return Promise.resolve(result);
+  };
+  Notification.prototype.close = function () {};
+  window.Notification = Notification;
   define(window, 'MessageChannel', function MessageChannel() {
     function Port() { this.onmessage = null; }
     Port.prototype.start = function () {};

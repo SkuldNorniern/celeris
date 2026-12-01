@@ -460,3 +460,19 @@ fn abort_signal_is_a_class_with_static_helpers() {
     assert_eq!(rx.try_recv().unwrap().1, "true AbortError");
     assert_eq!(rx.try_recv().unwrap().1, "true stop");
 }
+
+#[test]
+fn broadcast_channel_peers_hear_each_other_and_gap_stubs_exist() {
+    let (mut engine, _root, rx) = fixture();
+    engine
+        .run_script(
+            r#"var a = new BroadcastChannel('news'), b = new BroadcastChannel('news'), other = new BroadcastChannel('x'); var got = []; b.onmessage = function (e) { got.push('b:' + e.data); }; a.onmessage = function () { got.push('a'); }; other.onmessage = function () { got.push('x'); }; a.postMessage('hi'); setTimeout(function () { console.log('bc', got.join(',')); b.close(); a.postMessage('again'); setTimeout(function () { console.log('closed', got.join(',')); }, 0); }, 0); console.log('sw', typeof navigator.serviceWorker.register, 'serviceWorker' in navigator); console.log('notif', Notification.permission, new Notification('t', { body: 'b' }).body);"#,
+            "gaps.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "sw function true");
+    assert_eq!(rx.try_recv().unwrap().1, "notif default b");
+    assert_eq!(rx.try_recv().unwrap().1, "bc b:hi");
+    assert_eq!(rx.try_recv().unwrap().1, "closed b:hi");
+}
