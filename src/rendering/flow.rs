@@ -1795,10 +1795,15 @@ impl<'a> Context<'a> {
             let frame_w = resolve_edges(&s.padding, width)[1] + resolve_edges(&s.padding, width)[3] + s.border[1] + s.border[3];
             let to_border = |w: f32| if s.border_box { w } else { w + frame_w };
             let max = self.item_max_content(node, s, style) - margins[1] - margins[3];
-            let base = definite(s.basis, width)
-                .map(to_border)
-                .or_else(|| definite(s.width, width).map(to_border))
-                .unwrap_or(max);
+            // Intrinsic sizing has no definite main size, so items contribute their max-content.
+            let base = if measure {
+                max
+            } else {
+                definite(s.basis, width)
+                    .map(to_border)
+                    .or_else(|| definite(s.width, width).map(to_border))
+                    .unwrap_or(max)
+            };
             let min = if let Some(min) = definite(s.min_width, width).filter(|m| *m > 0.0) {
                 to_border(min)
             } else if s.overflow_hidden || definite(s.width, width).is_some() || definite(s.basis, width).is_some() {
