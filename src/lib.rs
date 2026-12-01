@@ -88,6 +88,9 @@ struct Page {
     images: rendering::flow::ImageSizes,
     /// Its iframes' documents, laid out.
     frames: rendering::flow::Frames,
+    /// The browsers running those documents, by iframe node: they keep their
+    /// timers and scripts going, and their changes repaint the frame.
+    child_frames: std::collections::HashMap<usize, Browser>,
     /// What relative URLs in the page resolve against.
     base_url: String,
 }
@@ -167,7 +170,23 @@ impl Browser {
         if self.page.is_none() {
             return false;
         }
-        self.script.pump_due()
+        let mut ran = self.script.pump_due();
+        // Frames run their own work; a frame whose layout changed repaints in this page.
+        let mut repainted = Vec::new();
+        if let Some(page) = self.page.as_mut() {
+            for (node, child) in page.child_frames.iter_mut() {
+                if child.pump()
+                    && let Some(list) = child.reflow()
+                {
+                    repainted.push((*node, std::sync::Arc::new(list)));
+                }
+            }
+            for (node, list) in repainted.iter() {
+                page.frames.insert(*node, list.clone());
+            }
+        }
+        ran |= !repainted.is_empty();
+        ran
     }
 
     /// The current document as HTML markup, after scripts changed it.
@@ -521,6 +540,7 @@ impl Browser {
             base_url: url.to_string(),
             requests: Vec::new(),
             frames: rendering::flow::Frames::new(),
+            child_frames: std::collections::HashMap::new(),
         });
         self.load_frames().await;
         let display_list = self.reflow().ok_or("No loaded document")?;
@@ -753,6 +773,7 @@ impl Browser {
         let mut wanted = Vec::new();
         collect_frames(&page.root.borrow(), &mut wanted);
         let mut frames = rendering::flow::Frames::new();
+        let mut children = std::collections::HashMap::new();
         for (node, src, width, height) in wanted.into_iter().take(MAX_FRAMES) {
             let Ok(url) = base.resolve_reference(&src) else { continue };
             if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -771,12 +792,14 @@ impl Browser {
                 Ok((list, _)) => {
                     let list = if child.load_images().await { child.reflow().unwrap_or(list) } else { list };
                     frames.insert(node, std::sync::Arc::new(list));
+                    children.insert(node, child);
                 }
                 Err(e) => log::warn!(target: "browser", "Frame {url} did not load: {e}"),
             }
         }
         if let Some(page) = self.page.as_mut() {
             page.frames = frames;
+            page.child_frames = children;
         }
     }
 
@@ -1394,6 +1417,40 @@ mod tests {
         let clip = items.iter().position(|i| matches!(i, crate::rendering::DisplayItem::Clip { width, height, .. } if *width == 200.0 && *height == 50.0));
         let text = items.iter().position(|i| matches!(i, crate::rendering::DisplayItem::Text { content, y, .. } if content == "inner" && *y >= 40.0));
         assert!(clip.is_some() && text.is_some() && clip < text, "{items:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_frames_timers_repaint_the_parent_page() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buffer = [0; 2048];
+                let _ = stream.read(&mut buffer);
+                let body = "<html><body style='margin:0'><p id='t' style='margin:0'>inner</p><script>setTimeout(function () { document.getElementById('t').textContent = 'later'; }, 5500);</script></body></html>";
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let html = "<html><body style='margin:0'><iframe src='/inner' width='200' height='50'></iframe></body></html>";
+        browser.load_html(html, &format!("{base}/page")).await.unwrap();
+        let has = |list: &crate::rendering::DisplayList, text: &str| list.items().iter().any(|i| matches!(i, crate::rendering::DisplayItem::Text { content, .. } if content == text));
+        let first = browser.reflow().unwrap();
+        assert!(has(&first, "inner"), "the first paint shows the frame before its timer");
+        let mut repainted = false;
+        // Load runs timers up to 5 s away; this one is due after load.
+        for _ in 0..1000 {
+            if browser.pump() {
+                let list = browser.reflow().unwrap();
+                if has(&list, "later") {
+                    repainted = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(repainted, "the frame's timer did not repaint the parent");
     }
 
     #[tokio::test]
