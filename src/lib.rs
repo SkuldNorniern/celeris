@@ -1513,6 +1513,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn webpack_jsonp_bootstrap_installs_pre_pushed_chunks() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(r#"<html><body><script>
+            self.webpackChunkddg = self.webpackChunkddg || [];
+            self.webpackChunkddg.push([[8096], {8096: function () {}}, null]);
+        </script><script>
+            (function () {
+                var installed = {8792: 0};
+                var cb = function (parentPush, data) {
+                    var ids = data[0], mods = data[1];
+                    for (var i = 0; i < ids.length; i++) installed[ids[i]] = 0;
+                    if (parentPush) parentPush(data);
+                    console.log('cb', ids.join(','));
+                };
+                var g = self.webpackChunkddg = self.webpackChunkddg || [];
+                console.log('before', g.length, self === window);
+                g.forEach(cb.bind(null, 0));
+                g.push = cb.bind(null, g.push.bind(g));
+                console.log('installed', installed[8096], g.length);
+                g.push([[7777], {7777: function () {}}, null]);
+                console.log('after', installed[7777], g.length);
+            })();
+        </script></body></html>"#, "https://fixture.invalid/").await.unwrap();
+        let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert_eq!(logs, ["before 1 true", "cb 8096", "installed 0 1", "cb 7777", "after 0 2"], "{logs:?}");
+    }
+
+    #[tokio::test]
     async fn module_scripts_run_before_domcontentloaded_listeners() {
         let mut browser = super::Browser::new(super::BrowserConfig {
             headless: true, debug: false, enable_javascript: true,
