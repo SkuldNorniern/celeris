@@ -32,6 +32,49 @@ pub fn scope_rules(rules: &[Rule], scope: Option<usize>) -> Vec<Rule> {
     }
 }
 
+/// The rules a stylesheet source contributes. Shadow-scoped rules are scoped
+/// to their tree; when the page has shadow roots, page rules skip the elements
+/// inside them (inherited properties still reach them through the tree).
+pub fn stylesheet_rules(rules: &[Rule], scope: Option<usize>, page_has_shadow: bool) -> Vec<Rule> {
+    match scope {
+        Some(id) => rules.iter().map(|rule| scope_rule(rule, id)).collect(),
+        None if page_has_shadow => rules.iter().map(isolate_rule).collect(),
+        None => rules.to_vec(),
+    }
+}
+
+/// Whether any element of  has a shadow root.
+pub fn has_shadow_root_in(root: &Node) -> bool {
+    has_shadow_root(root)
+}
+
+fn isolate_rule(rule: &Rule) -> Rule {
+    match rule {
+        Rule::StyleRule { selectors, declarations } => Rule::StyleRule {
+            selectors: selectors.iter().map(isolate_selector).collect(),
+            declarations: declarations.clone(),
+        },
+        Rule::AtRule(at) => Rule::AtRule(match at {
+            AtRule::Media { condition, rules } => AtRule::Media { condition: condition.clone(), rules: rules.iter().map(|r| Box::new(isolate_rule(r))).collect() },
+            AtRule::Supports { condition, rules } => AtRule::Supports { condition: condition.clone(), rules: rules.iter().map(|r| Box::new(isolate_rule(r))).collect() },
+            AtRule::Layer { name, rules } => AtRule::Layer { name: name.clone(), rules: rules.iter().map(|r| Box::new(isolate_rule(r))).collect() },
+            other => other.clone(),
+        }),
+    }
+}
+
+/// The selector with `:not([data-celeris-scope])` on its rightmost compound.
+fn isolate_selector(selector: &Selector) -> Selector {
+    let start = selector
+        .components
+        .iter()
+        .rposition(|c| matches!(c, SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent | SelectorComponent::Sibling))
+        .map_or(0, |i| i + 1);
+    let mut components = selector.components.clone();
+    components.insert(start, SelectorComponent::PseudoClass(format!("not([{SCOPE_ATTR}])")));
+    Selector::new(components)
+}
+
 fn scope_rule(rule: &Rule, scope: usize) -> Rule {
     match rule {
         Rule::StyleRule { selectors, declarations } => Rule::StyleRule {
@@ -278,5 +321,22 @@ mod tests {
         let host_green = list.items().iter().any(|item| matches!(item,
             crate::rendering::DisplayItem::Rectangle { color, .. } if (color.r, color.g, color.b) == (0, 128, 0)));
         assert!(host_green);
+    }
+    #[tokio::test]
+    async fn page_rules_do_not_reach_inside_shadow_trees() {
+        let mut browser = crate::Browser::new(crate::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let html = "<html><head><style>em { color: rgb(0, 255, 0) } div { color: rgb(0, 0, 255) }</style></head><body style='margin:0'><em>outer</em><div id='h'></div><script>
+            var root = document.getElementById('h').attachShadow({ mode: 'open' });
+            root.innerHTML = '<em>inner</em>';
+        </script></body></html>";
+        let (list, _) = browser.load_html(html, "https://example.test/page").await.unwrap();
+        let color_of = |word: &str| {
+            list.items().iter().find_map(|item| match item {
+                crate::rendering::DisplayItem::Text { content, color, .. } if content == word => Some((color.r, color.g, color.b)),
+                _ => None,
+            })
+        };
+        assert_eq!(color_of("outer"), Some((0, 255, 0)));
+        assert_ne!(color_of("inner"), Some((0, 255, 0)));
     }
 }

@@ -1179,6 +1179,7 @@ impl Browser {
 
         let mut stylesheet = css::StyleSheet::new();
         let mut css_sources = Vec::new();
+        let page_has_shadow = rendering::shadow::has_shadow_root_in(root);
 
         // Collect inline styles and external stylesheet URLs
         self.collect_css_sources(root, &mut css_sources);
@@ -1192,7 +1193,7 @@ impl Browser {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse())) {
                         Ok(parsed) => {
                             log::debug!(target: "browser", "Parsed {} CSS rules from inline styles", parsed.rules().len());
-                            for rule in rendering::shadow::scope_rules(parsed.rules(), scope) {
+                            for rule in rendering::shadow::stylesheet_rules(parsed.rules(), scope, page_has_shadow) {
                                 stylesheet.add_rule(rule);
                             }
                         }
@@ -1237,7 +1238,7 @@ impl Browser {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse())) {
                         Ok(parsed) => {
                             log::debug!(target: "browser", "Parsed {} CSS rules from {}", parsed.rules().len(), resolved);
-                            for rule in rendering::shadow::scope_rules(parsed.rules(), scope) {
+                            for rule in rendering::shadow::stylesheet_rules(parsed.rules(), scope, page_has_shadow) {
                                 stylesheet.add_rule(rule);
                             }
                         }
