@@ -152,7 +152,8 @@
   function addTimer(callback, delay, args, repeat) {
     var id = nextTimer++;
     if (typeof callback === 'function') {
-      timers.push({ id: id, callback: callback, delay: Number(delay) || 0, args: args, repeat: repeat, order: id });
+      var wait = Number(delay) || 0;
+      timers.push({ id: id, callback: callback, delay: wait, due: Date.now() + wait, args: args, repeat: repeat, order: id });
     }
     return id;
   }
@@ -189,6 +190,21 @@
   // are left for later.
   // Posted messages are zero-delay tasks of their own; `messagesOnly` runs
   // just those (the ones a page's message channels queued while scripts ran).
+  // Runs the earliest timer whose time has come (by the clock), one task.
+  window.__celeris_run_due = function () {
+    var now = Date.now();
+    var best = -1;
+    for (var i = 0; i < timers.length; i++) {
+      var timer = timers[i];
+      if (timer.due > now) continue;
+      if (best < 0 || timer.due < timers[best].due || (timer.due === timers[best].due && timer.order < timers[best].order)) best = i;
+    }
+    if (best < 0) return false;
+    var next = timers.splice(best, 1)[0];
+    try { next.callback.apply(window, next.args); } catch (error) { report(error); }
+    return true;
+  };
+
   window.__celeris_run_timer = function (maxDelay, messagesOnly) {
     var best = -1;
     for (var i = 0; i < timers.length; i++) {

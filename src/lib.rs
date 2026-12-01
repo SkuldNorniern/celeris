@@ -153,7 +153,7 @@ impl Browser {
         if self.page.is_none() {
             return false;
         }
-        self.script.run_tasks()
+        self.script.pump_due()
     }
 
     /// The current document as HTML markup, after scripts changed it.
@@ -1495,6 +1495,11 @@ mod tests {
         while let Ok((_, message)) = rx.try_recv() { logs.push(message); }
         assert_eq!(logs, ["timer", "message"], "tasks run in the order they were queued");
         assert!(!browser.pump(), "the queue is empty again");
+        browser.evaluate_script("setTimeout(function () { console.log('later'); }, 150);", "later.js").unwrap();
+        assert!(!browser.pump(), "a timer is not run before its time");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(browser.pump(), "the timer is due by the clock");
+        assert_eq!(rx.try_recv().unwrap().1, "later");
     }
 
     #[tokio::test]

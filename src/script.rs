@@ -93,6 +93,12 @@ pub trait ScriptEngine {
         false
     }
 
+    /// Runs the timers and messages whose time has come by the clock. Reports
+    /// whether any ran.
+    fn pump_due(&mut self) -> bool {
+        false
+    }
+
     fn set_console_sender(&mut self, sender: ConsoleSender);
 
     /// The element `document.currentScript` names while a script runs.
@@ -209,6 +215,9 @@ mod liora_engine {
     /// One timer task: the earliest timer due within the delay runs; the
     /// global reports whether one did.
     const NEXT_TIMER: &str = "__celeris_timer_ran = __celeris_run_timer(5000);";
+
+    /// The earliest timer whose time has come by the clock.
+    const DUE_TIMER: &str = "__celeris_timer_ran = __celeris_run_due();";
 
     /// The earliest zero-delay message task, if one is queued.
     const IMMEDIATE_TIMER: &str = "__celeris_timer_ran = __celeris_run_timer(0, true);";
@@ -393,6 +402,13 @@ mod liora_engine {
 
         fn run_tasks(&mut self) -> bool {
             self.drain_tasks(NEXT_TIMER)
+        }
+
+        fn pump_due(&mut self) -> bool {
+            if self.document.is_none() {
+                return false;
+            }
+            self.drain_tasks(DUE_TIMER)
         }
 
         fn set_console_sender(&mut self, sender: ConsoleSender) {
