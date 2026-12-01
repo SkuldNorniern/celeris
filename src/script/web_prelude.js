@@ -712,9 +712,25 @@
     this.forEach = function (cb, thisArg) { Object.keys(map).forEach(function (k) { cb.call(thisArg, map[k], k); }); };
   });
   define(window, 'AbortController', function AbortController() {
-    var signal = { aborted: false, reason: undefined, onabort: null, addEventListener: function () {}, removeEventListener: function () {}, throwIfAborted: function () {} };
+    var listeners = [];
+    var signal = {
+      aborted: false,
+      reason: undefined,
+      onabort: null,
+      addEventListener: function (type, listener) { if (type === 'abort') listeners.push(listener); },
+      removeEventListener: function (type, listener) { listeners = listeners.filter(function (l) { return l !== listener; }); },
+      throwIfAborted: function () { if (signal.aborted) throw signal.reason; }
+    };
     this.signal = signal;
-    this.abort = function (reason) { signal.aborted = true; signal.reason = reason; if (typeof signal.onabort === 'function') signal.onabort(); };
+    // Without a reason the signal's reason is an AbortError, never undefined.
+    this.abort = function (reason) {
+      if (signal.aborted) return;
+      signal.aborted = true;
+      signal.reason = reason === undefined ? new DOMException('signal is aborted without reason', 'AbortError') : reason;
+      var event = { type: 'abort', target: signal };
+      if (typeof signal.onabort === 'function') signal.onabort(event);
+      listeners.slice().forEach(function (listener) { listener.call(signal, event); });
+    };
   });
   define(window, 'BroadcastChannel', function BroadcastChannel(name) {
     this.name = name;

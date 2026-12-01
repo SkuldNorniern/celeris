@@ -417,3 +417,16 @@ fn attach_shadow_exposes_open_roots_and_hosts() {
     assert_eq!(rx.try_recv().unwrap().1, "true true open");
     assert_eq!(rx.try_recv().unwrap().1, "null");
 }
+
+#[test]
+fn abort_without_reason_gives_an_abort_error() {
+    let (mut engine, _root, rx) = fixture();
+    engine
+        .run_script(
+            "var c = new AbortController(); var seen = []; c.signal.addEventListener('abort', function () { seen.push('listener'); }); c.abort(); console.log(c.signal.aborted, c.signal.reason instanceof DOMException, c.signal.reason.name, seen.join(',')); var d = new AbortController(); d.abort('stop'); console.log(d.signal.reason);",
+            "abort.js",
+        )
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "true true AbortError listener");
+    assert_eq!(rx.try_recv().unwrap().1, "stop");
+}
