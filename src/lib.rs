@@ -1603,6 +1603,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_array_length_survives_every_mutation_path() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(r#"<html><body><script>
+            function cached(a) { var n = a.length; return n; }
+            var a1 = [1]; cached(a1); a1.length = 3; console.log('length-assign', a1.length);
+            var a2 = [1]; cached(a2); a2.push(2, 3); console.log('push', a2.length);
+            var a3 = [1, 2, 3]; cached(a3); a3.pop(); console.log('pop', a3.length);
+            var a4 = [1, 2, 3]; cached(a4); a4.splice(1, 0, 9, 9); console.log('splice-insert', a4.length);
+            var a5 = [1]; cached(a5); a5.unshift(0, 0); console.log('unshift', a5.length);
+            var a6 = [1, 2]; cached(a6); a6.shift(); console.log('shift', a6.length);
+            var a7 = [1]; cached(a7); Array.prototype.push.call(a7, 5); console.log('call-push', a7.length);
+            var a8 = [1, 2]; cached(a8); Array.prototype.pop.call(a8); console.log('call-pop', a8.length);
+            var a9 = [1]; cached(a9); a9[4] = 'z'; console.log('sparse-index', a9.length);
+            var b1 = []; cached(b1); b1.length = 0; b1[0] = 'q'; console.log('empty-then-index', b1.length);
+            var b2 = [1, 2, 3]; cached(b2); b2.length = 1; console.log('truncate', b2.length, b2.join('|'));
+        </script></body></html>"#, "https://fixture.invalid/").await.unwrap();
+        let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert_eq!(logs, [
+            "length-assign 3", "push 3", "pop 2", "splice-insert 5", "unshift 3", "shift 1",
+            "call-push 2", "call-pop 1", "sparse-index 5", "empty-then-index 1", "truncate 1 1",
+        ], "{logs:?}");
+    }
+
+    #[tokio::test]
     async fn array_index_assignment_at_length_grows_the_array() {
         let mut browser = super::Browser::new(super::BrowserConfig {
             headless: true, debug: false, enable_javascript: true,
