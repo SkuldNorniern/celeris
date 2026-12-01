@@ -109,6 +109,12 @@ mod regression_tests {
     }
 
     #[test]
+    fn sass_use_statements_are_dropped_without_losing_rules() {
+        let sheet = CssParser::new("@use postcss-pxtorem; p { color: red } @USE 'theme' as t; a { color: blue }".into()).parse();
+        assert_eq!(sheet.rules().len(), 2);
+    }
+
+    #[test]
     fn nested_style_rules_flatten_against_their_parent() {
         let sheet = CssParser::new(".card { color: red; &:hover { color: blue } .title { font-weight: bold } & .x { margin: 0 } }".into()).parse();
         assert_eq!(sheet.rules().len(), 4);
@@ -157,6 +163,14 @@ impl CssParser {
             self.consume_whitespace();
             if self.eof() { break; }
             let start = self.position;
+            // Preprocessor leftovers (`@use` from Sass) are not CSS: dropped silently.
+            if self.input.get(start..).unwrap_or("").get(..4).is_some_and(|s| s.eq_ignore_ascii_case("@use")) {
+                self.skip_at_rule();
+                if self.position == start {
+                    self.next_char();
+                }
+                continue;
+            }
             if let Some(rule) = self.parse_rule() {
                 stylesheet.add_rule(rule);
                 for nested in self.take_nested() {
