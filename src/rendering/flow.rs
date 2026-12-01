@@ -357,6 +357,7 @@ fn shift(item: &mut DisplayItem, dx: f32, dy: f32) {
         | DisplayItem::Control { x, y, .. }
         | DisplayItem::RoundedBox { x, y, .. }
         | DisplayItem::Vector { x, y, .. }
+        | DisplayItem::Mask { x, y, .. }
         | DisplayItem::Clip { x, y, .. } => {
             *x += dx;
             *y += dy;
@@ -676,23 +677,29 @@ impl<'a> Context<'a> {
             let (r, g, b, a) = c.rgba();
             Color::new(r, g, b, (a as f32 * style.opacity) as u8)
         };
+        // A mask shows its image's shape in the background colour instead of a box.
+        let masked = style.mask_image.as_ref().filter(|_| style.background.is_some());
+        if let (Some(url), Some(bg)) = (masked, style.background) {
+            let data = self.images.get(url).map(|image| Arc::clone(&image.data));
+            frag.decoration.push(DisplayItem::Mask { url: url.clone(), x: 0.0, y: 0.0, width: frag.w, height: frag.h, color: fade(bg), data });
+        }
         if style.radius > 0.0 {
             let border = style.border[0];
-            if style.background.is_some() || border > 0.0 {
+            if (style.background.is_some() && masked.is_none()) || border > 0.0 {
                 frag.decoration.push(DisplayItem::RoundedBox {
                     x: 0.0,
                     y: 0.0,
                     width: frag.w,
                     height: frag.h,
                     radius: style.radius.min(frag.w / 2.0).min(frag.h / 2.0),
-                    fill: style.background.map(fade),
+                    fill: style.background.filter(|_| masked.is_none()).map(fade),
                     border,
                     border_color: fade(style.border_color[0]),
                 });
             }
             return;
         }
-        if let Some(bg) = style.background {
+        if let (Some(bg), None) = (style.background, masked) {
             frag.decoration.push(rect(0.0, 0.0, frag.w, frag.h, fade(bg)));
         }
         let [t, r, b, l] = style.border;
@@ -2608,6 +2615,14 @@ mod tests {
     }
 
     #[test]
+    fn mask_image_paints_its_shape_in_the_background_colour_not_a_box() {
+        let items = render("<html><body><span class='i'></span></body></html>",
+            "body{margin:0} .i{display:inline-block;width:20px;height:20px;background-color:#36c;mask-image:url(https://example.test/icon.svg)}", 400.0);
+        assert!(items.iter().any(|i| matches!(i, DisplayItem::Mask { url, width, height, color, .. } if url.ends_with("icon.svg") && *width == 20.0 && *height == 20.0 && color.rgba() == (0x33, 0x66, 0xcc, 255))), "{items:?}");
+        assert!(!items.iter().any(|i| matches!(i, DisplayItem::Rectangle { color, .. } if color.rgba() == (0x33, 0x66, 0xcc, 255))), "{items:?}");
+    }
+
+    #[test]
     fn single_flex_line_centers_items_within_min_height() {
         let items = render("<html><body><button class='b'><span>Search</span></button></body></html>",
             "body{margin:0} .b{display:inline-flex;align-items:center;min-height:32px;box-sizing:border-box;border:1px solid #888;padding:0 11px;font-size:14px;font-weight:700;line-height:normal}", 400.0);
@@ -2619,6 +2634,19 @@ mod tests {
         let line = 16.8;
         let centered = top.0 + top.1 + (32.0 - 2.0 * top.1 - line) / 2.0;
         assert!((y - centered).abs() < 2.0, "label y {y}, expected about {centered}");
+    }
+
+    #[test]
+    fn zz_probe_squares() {
+        let html = std::fs::read_to_string("C:/Users/skuld/AppData/Local/Temp/claude/e477cfd45bbc7f64/d10fe369-c195-48a9-a042-4883385177ac/scratchpad/cap-visual/wfix/full.html").unwrap();
+        let items = render(&html, "", 1200.0);
+        for i in &items {
+            match i {
+                DisplayItem::Rectangle { x, y, width, height, color } if *width <= 12.0 && *height <= 12.0 && *y < 320.0 => eprintln!("PROBE SQ x={x} y={y} w={width} h={height} {color:?}"),
+                DisplayItem::Vector { x, y, width, height, markup, .. } if *y < 320.0 => eprintln!("PROBE VEC x={x} y={y} w={width} h={height} {}", markup.chars().take(80).collect::<String>()),
+                _ => {}
+            }
+        }
     }
 
     #[test]

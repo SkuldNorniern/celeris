@@ -476,6 +476,30 @@ impl StyleEngine {
         Self { stylesheet }
     }
 
+    /// URLs of `mask-image` declarations, which are fetched like images.
+    pub fn mask_urls(&self) -> Vec<String> {
+        fn collect(value: &crate::css::Value, out: &mut Vec<String>) {
+            match value {
+                crate::css::Value::Function(name, args) if name.eq_ignore_ascii_case("url") => {
+                    if let Some(crate::css::Value::String(url)) = args.first() {
+                        out.push(url.clone());
+                    }
+                }
+                crate::css::Value::Multiple(values) => values.iter().for_each(|v| collect(v, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for rule in self.stylesheet.rules() {
+            if let super::Rule::StyleRule { declarations, .. } = rule {
+                for declaration in declarations.iter().filter(|d| d.property.ends_with("mask-image")) {
+                    collect(&declaration.value, &mut out);
+                }
+            }
+        }
+        out
+    }
+
     /// Each element's own winning declarations (inheritance is the layout's
     /// job), with `@media` rules applied for `media`.
     pub fn cascade(&self, root: &Node, media: &Media) -> Cascade {

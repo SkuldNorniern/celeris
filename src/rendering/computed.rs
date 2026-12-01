@@ -190,6 +190,8 @@ pub struct Style {
     pub radius: f32,
     pub background: Option<Color>,
     pub background_image: Option<String>,
+    /// `mask-image: url(...)`: the box shows the image's shape in its background colour.
+    pub mask_image: Option<String>,
     pub overflow_hidden: bool,
     // Inherited.
     pub color: Color,
@@ -272,6 +274,7 @@ impl Style {
             radius: 0.0,
             background: None,
             background_image: None,
+            mask_image: None,
             overflow_hidden: false,
             color: Color::new(0, 0, 0, 255),
             families: vec!["sans-serif".into()],
@@ -1594,6 +1597,15 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                 }
             } else if let Some(c) = found {
                 style.background = (c.a > 0).then_some(c);
+            }
+        }
+        "mask-image" | "-webkit-mask-image" => {
+            style.mask_image = match value {
+                Value::Function(name, args) if name.eq_ignore_ascii_case("url") => match args.first() {
+                    Some(Value::String(url)) => Some(url.clone()),
+                    _ => None,
+                },
+                _ => None,
             }
         }
         "background-image" => {

@@ -163,6 +163,7 @@ impl Browser {
         };
         let mut sources = Vec::new();
         collect_image_sources(&page.root.borrow(), &mut sources);
+        sources.extend(page.styles.mask_urls());
         let mut seen = std::collections::HashSet::new();
         sources.retain(|s| !page.images.contains_key(s) && seen.insert(s.clone()));
         sources.truncate(MAX_IMAGES);

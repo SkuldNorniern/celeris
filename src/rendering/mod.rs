@@ -129,6 +129,16 @@ pub enum DisplayItem {
         border_color: Color,
     },
     /// Vector artwork (an inline `<svg>`), with `currentColor` as `color`.
+    /// An image's shape painted in `color`: `mask-image` on a box with a background.
+    Mask {
+        url: String,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        color: Color,
+        data: Option<Arc<[u8]>>,
+    },
     Vector {
         markup: Arc<str>,
         x: f32,
