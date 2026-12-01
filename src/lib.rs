@@ -2,6 +2,7 @@ mod css;
 mod dom;
 mod html;
 pub mod image;
+pub mod indexed_db;
 pub mod logger;
 mod networking;
 pub mod parallel;
