@@ -209,6 +209,9 @@ mod liora_engine {
     /// `location`, `navigator`, `URL` and the rest of the Web platform pages expect.
     const WEB_PRELUDE: &str = include_str!("script/web_prelude.js");
 
+    /// Structured-clone encoding for values that cross as text (IndexedDB, messages).
+    const CLONE_PRELUDE: &str = include_str!("script/clone_prelude.js");
+
     /// `indexedDB`, over the profile's databases in the host.
     const INDEXED_DB_PRELUDE: &str = include_str!("script/indexeddb_prelude.js");
 
@@ -387,7 +390,7 @@ mod liora_engine {
             for (name, value) in environment {
                 self.realm.set_global(name, value);
             }
-            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude")] {
+            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude")] {
                 if let Err(e) = self.run_native_script(source, origin) {
                     log::error!(target: "javascript", "{} failed: {}", origin, e);
                     if let Some(console) = &self.console {
