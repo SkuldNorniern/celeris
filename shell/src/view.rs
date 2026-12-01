@@ -88,6 +88,7 @@ pub fn content_height(list: &DisplayList) -> f32 {
             | DisplayItem::Link { y, height, .. }
             | DisplayItem::RoundedBox { y, height, .. }
             | DisplayItem::Vector { y, height, .. }
+            | DisplayItem::Mask { y, height, .. }
             | DisplayItem::Control { y, height, .. } => *y + *height,
             DisplayItem::Clip { .. } | DisplayItem::Unclip => 0.0,
         };
@@ -311,7 +312,8 @@ fn paint_item(
             draw::outline(ctx, area, 1.0, color::BORDER)?;
             draw::text(ctx, value, area.x + 4.0, area.y + 4.0, small, color::TEXT)
         }
-        DisplayItem::Vector { .. } | DisplayItem::Clip { .. } | DisplayItem::Unclip => Ok(()),
+        // The reference shell does not decode masks; the engine paints them in the embedder.
+        DisplayItem::Mask { .. } | DisplayItem::Vector { .. } | DisplayItem::Clip { .. } | DisplayItem::Unclip => Ok(()),
     }
 }
 
