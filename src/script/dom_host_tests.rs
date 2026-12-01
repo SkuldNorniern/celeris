@@ -780,3 +780,47 @@ req.onsuccess = function () {
     engine.dom_content_loaded().unwrap();
     assert_eq!(rx.try_recv().unwrap().1, "dollar number 5 x true 7");
 }
+
+#[test]
+fn a_version_change_asks_open_connections_to_close() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var first = indexedDB.open('vc1', 1);
+first.onupgradeneeded = function () { first.result.createObjectStore('s'); };
+first.onsuccess = function () {
+  var old = first.result;
+  old.onversionchange = function (e) { console.log('vc ' + e.oldVersion + ' ' + e.newVersion); old.close(); };
+  var second = indexedDB.open('vc1', 2);
+  second.onsuccess = function () { console.log('upgraded ' + second.result.version); };
+};"##,
+            "idb-versionchange.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "vc 1 2");
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "upgraded 2");
+}
+
+#[test]
+fn a_blocked_upgrade_waits_for_the_connections_to_close() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var first = indexedDB.open('vc2', 1);
+first.onupgradeneeded = function () { first.result.createObjectStore('s'); };
+first.onsuccess = function () {
+  var old = first.result;
+  old.onversionchange = function () { console.log('vc still open'); setTimeout(function () { old.close(); }, 5); };
+  var second = indexedDB.open('vc2', 2);
+  second.onblocked = function () { console.log('blocked'); };
+  second.onsuccess = function () { console.log('upgraded ' + second.result.version); };
+};"##,
+            "idb-blocked.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "vc still open");
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "blocked");
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "upgraded 2");
+}

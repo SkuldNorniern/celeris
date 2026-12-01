@@ -854,6 +854,7 @@
 
   IDBDatabase.prototype.close = function () {
     this.__closed = true;
+    unregister(this);
   };
 
   // ---- indexedDB ----------------------------------------------------------
@@ -861,6 +862,45 @@
   // open() and deleteDatabase() run as tasks; an upgrade runs its
   // upgradeneeded handler, then its queued requests, and sets the version
   // once they complete.
+  // Open connections by origin and database name, so a version change can ask
+  // them to close (versionchange) and can see when they have not (blocked).
+  var connections = {};
+  function connectionsOf(origin, name) {
+    var key = origin + ' ' + name;
+    return connections[key] || (connections[key] = []);
+  }
+  function openConnections(origin, name) {
+    return connectionsOf(origin, name).filter(function (c) { return !c.__closed; });
+  }
+  function register(db) {
+    connectionsOf(db.__origin, db.name).push(db);
+  }
+  function unregister(db) {
+    var list = connectionsOf(db.__origin, db.name);
+    var at = list.indexOf(db);
+    if (at >= 0) list.splice(at, 1);
+  }
+
+  // Runs `then` once no connection to the database is open. Open connections
+  // get versionchange; while one stays open the request gets blocked.
+  function whenUnblocked(request, origin, name, oldVersion, newVersion, then) {
+    openConnections(origin, name).forEach(function (c) {
+      fire(c, 'versionchange', newEvent({ oldVersion: oldVersion, newVersion: newVersion }), false);
+    });
+    function check() {
+      if (openConnections(origin, name).length === 0) {
+        then();
+        return;
+      }
+      if (!request.__blocked) {
+        request.__blocked = true;
+        fire(request, 'blocked', newEvent({ oldVersion: oldVersion, newVersion: newVersion }), false);
+      }
+      setTimeout(check, 1);
+    }
+    check();
+  }
+
   function openDatabase(name, version) {
     var origin = currentOrigin();
     var request = new IDBOpenDBRequest(indexedDB);
@@ -869,7 +909,8 @@
     if (requested !== undefined && (!isFinite(requested) || requested < 1 || Math.floor(requested) !== requested)) {
       throw new TypeError("Failed to execute 'open' on 'IDBFactory': The version provided must be a positive integer.");
     }
-    setTimeout(function () {
+    setTimeout(openTask, 0);
+    function openTask() {
       var opened;
       try {
         opened = host('open', origin, databaseName, requested === undefined ? null : requested);
@@ -879,10 +920,19 @@
         fire(request, 'error', newEvent({ bubbles: true, cancelable: true }), false);
         return;
       }
+      if (opened.upgrade) {
+        whenUnblocked(request, origin, databaseName, opened.old, opened.new, function () { startOpen(opened); });
+        return;
+      }
+      startOpen(opened);
+    }
+
+    function startOpen(opened) {
       var db = new IDBDatabase(databaseName, origin);
       db.version = opened.old;
       if (!opened.upgrade) {
         db.version = opened.new;
+        register(db);
         request.readyState = 'done';
         request.__result = db;
         fire(request, 'success', newEvent({}), false);
@@ -915,11 +965,12 @@
           fire(request, 'error', newEvent({ bubbles: true, cancelable: true }), false);
           return;
         }
+        register(db);
         request.readyState = 'done';
         request.transaction = null;
         fire(request, 'success', newEvent({}), false);
       };
-    }, 0);
+    }
     return request;
   }
 
@@ -930,16 +981,20 @@
       var request = new IDBOpenDBRequest(indexedDB);
       var databaseName = String(name);
       setTimeout(function () {
-        try {
-          host('delete', origin, databaseName);
-          request.readyState = 'done';
-          request.__result = undefined;
-          fire(request, 'success', newEvent({ oldVersion: 0, newVersion: null }), false);
-        } catch (error) {
-          request.readyState = 'done';
-          request.error = error;
-          fire(request, 'error', newEvent({ bubbles: true, cancelable: true }), false);
-        }
+        var before = host('describe', origin, databaseName);
+        var oldVersion = before ? before.version : 0;
+        whenUnblocked(request, origin, databaseName, oldVersion, null, function () {
+          try {
+            host('delete', origin, databaseName);
+            request.readyState = 'done';
+            request.__result = undefined;
+            fire(request, 'success', newEvent({ oldVersion: oldVersion, newVersion: null }), false);
+          } catch (error) {
+            request.readyState = 'done';
+            request.error = error;
+            fire(request, 'error', newEvent({ bubbles: true, cancelable: true }), false);
+          }
+        });
       }, 0);
       return request;
     },
