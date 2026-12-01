@@ -537,6 +537,103 @@
     return style;
   };
 
+  // ---- WebSocket -----------------------------------------------------------------
+  // The socket runs on its own thread in the engine; these events reach the
+  // page from `__celeris_ws_dispatch`, which the embedder's pump calls.
+
+  var webSockets = {};
+  function bytesToBuffer(latin1) {
+    var view = new Uint8Array(latin1.length);
+    for (var i = 0; i < latin1.length; i++) view[i] = latin1.charCodeAt(i);
+    return view.buffer;
+  }
+  function bufferToLatin1(data) {
+    var view = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    var out = '';
+    for (var i = 0; i < view.length; i += 8192) out += String.fromCharCode.apply(null, Array.prototype.slice.call(view, i, i + 8192));
+    return out;
+  }
+  function dispatchToSocket(socket, event) {
+    event.target = socket;
+    event.currentTarget = socket;
+    var handler = socket['on' + event.type];
+    if (typeof handler === 'function') handler.call(socket, event);
+    var list = (socket.__listeners[event.type] || []).slice();
+    for (var i = 0; i < list.length; i++) {
+      if (typeof list[i] === 'function') list[i].call(socket, event);
+      else if (list[i] && typeof list[i].handleEvent === 'function') list[i].handleEvent(event);
+    }
+  }
+  window.__celeris_ws_dispatch = function () {
+    var list = JSON.parse(__celeris_ws_poll());
+    for (var i = 0; i < list.length; i++) {
+      var e = list[i];
+      var socket = webSockets[e.id];
+      if (!socket) continue;
+      var event;
+      if (e.type === 'open') {
+        socket.protocol = e.protocol;
+        event = { type: 'open' };
+      } else if (e.type === 'message') {
+        event = { type: 'message', data: e.binary !== undefined ? bytesToBuffer(e.binary) : e.data };
+      } else if (e.type === 'error') {
+        event = { type: 'error', message: e.message };
+      } else {
+        event = { type: 'close', code: e.code, reason: e.reason, wasClean: e.clean };
+        delete webSockets[e.id];
+      }
+      dispatchToSocket(socket, event);
+    }
+    return list.length > 0;
+  };
+  define(window, 'WebSocket', function WebSocket(url, protocols) {
+    var text = String(url);
+    if (!/^wss?:\/\//i.test(text)) throw new SyntaxError("Failed to construct 'WebSocket': The URL '" + text + "' is invalid.");
+    this.url = text;
+    this.protocol = '';
+    this.extensions = '';
+    this.binaryType = 'arraybuffer';
+    this.bufferedAmount = 0;
+    this.onopen = null;
+    this.onmessage = null;
+    this.onerror = null;
+    this.onclose = null;
+    this.__listeners = {};
+    var list = protocols === undefined ? [] : (Array.isArray(protocols) ? protocols : [protocols]);
+    this.__id = __celeris_ws_open(text, list.map(String).join(','));
+    webSockets[this.__id] = this;
+  });
+  var WebSocketProto = window.WebSocket.prototype;
+  WebSocketProto.CONNECTING = 0;
+  WebSocketProto.OPEN = 1;
+  WebSocketProto.CLOSING = 2;
+  WebSocketProto.CLOSED = 3;
+  Object.defineProperty(WebSocketProto, 'readyState', { get: function () { return __celeris_ws_state(this.__id); } });
+  WebSocketProto.send = function (data) {
+    if (__celeris_ws_state(this.__id) === 0) {
+      throw new DOMException("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", 'InvalidStateError');
+    }
+    if (data !== null && typeof data === 'object' && (data instanceof ArrayBuffer || ArrayBuffer.isView(data))) {
+      __celeris_ws_send(this.__id, bufferToLatin1(data), true);
+    } else {
+      __celeris_ws_send(this.__id, String(data), false);
+    }
+  };
+  WebSocketProto.close = function (code, reason) {
+    if (code !== undefined && code !== 1000 && !(code >= 3000 && code <= 4999)) {
+      throw new DOMException("Failed to execute 'close' on 'WebSocket': The code must be either 1000, or between 3000 and 4999.", 'InvalidAccessError');
+    }
+    __celeris_ws_close(this.__id, code === undefined ? 1000 : code, reason === undefined ? '' : String(reason));
+  };
+  WebSocketProto.addEventListener = function (type, listener) {
+    var list = this.__listeners[type] || (this.__listeners[type] = []);
+    if (list.indexOf(listener) < 0) list.push(listener);
+  };
+  WebSocketProto.removeEventListener = function (type, listener) {
+    var list = this.__listeners[type];
+    if (list) this.__listeners[type] = list.filter(function (l) { return l !== listener; });
+  };
+
   // ---- observers ----------------------------------------------------------------
 
   function Observer(callback) { this.__callback = callback; this.__targets = []; }

@@ -33,6 +33,11 @@ const STORAGE: u32 = FIRST + 10;
 const QUEUE_MICROTASK: u32 = FIRST + 11;
 const CSS_SUPPORTS: u32 = FIRST + 12;
 const PARSE_COLOR: u32 = FIRST + 13;
+const WS_OPEN: u32 = FIRST + 14;
+const WS_SEND: u32 = FIRST + 15;
+const WS_CLOSE: u32 = FIRST + 16;
+const WS_STATE: u32 = FIRST + 17;
+const WS_POLL: u32 = FIRST + 18;
 
 /// What the page reaches through the host: its requests to the browser,
 /// waiting for the embedder, and the cookie jar.
@@ -44,6 +49,9 @@ pub(super) struct WebHost {
     local_storage: RefCell<Option<Arc<StorageArea>>>,
     /// This tab's `sessionStorage`, kept across its navigations.
     session_storage: StorageArea,
+    /// The page's WebSockets, by the id the page holds them under.
+    sockets: RefCell<std::collections::BTreeMap<u32, crate::networking::websocket_client::Socket>>,
+    next_socket: std::cell::Cell<u32>,
 }
 
 impl WebHost {
@@ -85,6 +93,52 @@ fn uint8_array(bytes: Vec<u8>, heap: &mut Heap) -> Value {
     Value::Object(heap.alloc_typed_view(TypedView { kind: ElementKind::Uint8, buffer, offset: 0, length }))
 }
 
+fn int_arg(args: &[Value], index: usize) -> u32 {
+    match args.get(index) {
+        Some(Value::Int(n)) => (*n).max(0) as u32,
+        Some(Value::Number(n)) if *n >= 0.0 => *n as u32,
+        _ => 0,
+    }
+}
+
+/// Every WebSocket event since the last poll, as a JSON array for the page.
+fn poll_sockets_json(host: &WebHost) -> String {
+    use crate::networking::websocket::Message;
+    use crate::networking::websocket_client::Event;
+    fn quote(text: &str) -> String {
+        let mut out = String::from("\"");
+        for c in text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+    let mut parts = Vec::new();
+    for (id, socket) in host.sockets.borrow().iter() {
+        for event in socket.poll() {
+            parts.push(match event {
+                Event::Open { protocol } => format!("{{\"id\":{id},\"type\":\"open\",\"protocol\":{}}}", quote(&protocol)),
+                Event::Message(Message::Text(text)) => format!("{{\"id\":{id},\"type\":\"message\",\"data\":{}}}", quote(&text)),
+                Event::Message(Message::Binary(bytes)) => {
+                    let latin1: String = bytes.iter().map(|b| *b as char).collect();
+                    format!("{{\"id\":{id},\"type\":\"message\",\"binary\":{}}}", quote(&latin1))
+                }
+                Event::Message(_) => continue,
+                Event::Error(message) => format!("{{\"id\":{id},\"type\":\"error\",\"message\":{}}}", quote(&message)),
+                Event::Close { code, reason, clean } => format!("{{\"id\":{id},\"type\":\"close\",\"code\":{code},\"reason\":{},\"clean\":{clean}}}", quote(&reason)),
+            });
+        }
+    }
+    format!("[{}]", parts.join(","))
+}
+
 /// Defines the host functions as globals.
 pub(super) fn install(realm: &mut Realm) {
     for (binding, name, length) in [
@@ -102,6 +156,11 @@ pub(super) fn install(realm: &mut Realm) {
         (QUEUE_MICROTASK, "__celeris_queue_microtask", 1),
         (CSS_SUPPORTS, "__celeris_css_supports", 2),
         (PARSE_COLOR, "__celeris_parse_color", 1),
+        (WS_OPEN, "__celeris_ws_open", 2),
+        (WS_SEND, "__celeris_ws_send", 3),
+        (WS_CLOSE, "__celeris_ws_close", 3),
+        (WS_STATE, "__celeris_ws_state", 1),
+        (WS_POLL, "__celeris_ws_poll", 0),
     ] {
         let function = realm.heap_mut().alloc_host_function(binding, name, length);
         realm.set_global(name, function);
@@ -142,6 +201,44 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
                 None => Value::Null,
             })
         }
+        WS_OPEN => {
+            use crate::networking::websocket_client::Socket;
+            let url = text(0).unwrap_or_default();
+            let protocols: Vec<String> = text(1).unwrap_or_default().split(',').filter(|p| !p.is_empty()).map(str::to_string).collect();
+            let id = host.next_socket.get() + 1;
+            host.next_socket.set(id);
+            host.sockets.borrow_mut().insert(id, Socket::connect(&url, protocols));
+            Ok(Value::Int(id as i32))
+        }
+        WS_SEND => {
+            use crate::networking::websocket::Message;
+            let id = int_arg(args, 0);
+            let data = text(1).unwrap_or_default();
+            let binary = matches!(args.get(2), Some(Value::Bool(true)));
+            let message = if binary {
+                // Binary data arrives as a string with one byte per character.
+                Message::Binary(data.chars().map(|c| c as u32 as u8).collect())
+            } else {
+                Message::Text(data)
+            };
+            let sent = host.sockets.borrow().get(&id).is_some_and(|s| s.send(message));
+            Ok(Value::Bool(sent))
+        }
+        WS_CLOSE => {
+            let id = int_arg(args, 0);
+            let code = int_arg(args, 1).clamp(0, 65535) as u16;
+            let reason = text(2).unwrap_or_default();
+            if let Some(socket) = host.sockets.borrow().get(&id) {
+                socket.close(code, reason);
+            }
+            Ok(Value::Undefined)
+        }
+        WS_STATE => {
+            let id = int_arg(args, 0);
+            let state = host.sockets.borrow().get(&id).map(|s| s.ready_state()).unwrap_or(3);
+            Ok(Value::Int(i32::from(state)))
+        }
+        WS_POLL => Ok(Value::String(poll_sockets_json(host))),
         QUEUE_MICROTASK => {
             heap.enqueue_microtask(args.first().cloned().unwrap_or(Value::Undefined));
             Ok(Value::Undefined)

@@ -1700,6 +1700,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn page_websocket_echoes_through_pump() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") { stream.read_exact(&mut byte).unwrap(); head.push(byte[0]); }
+            let text = String::from_utf8_lossy(&head).to_string();
+            let key = text.lines().find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ")).unwrap().trim().to_string();
+            let accept = crate::networking::websocket::accept_key(&key);
+            write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
+            let mut decoder = crate::networking::websocket::Decoder::default();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = match stream.read(&mut buf) { Ok(0) | Err(_) => return, Ok(n) => n };
+                decoder.push(&buf[..n]);
+                while let Ok(Some(message)) = decoder.next_message() {
+                    match message {
+                        crate::networking::websocket::Message::Text(t) => { let mut f = vec![0x81, t.len() as u8]; f.extend(t.bytes()); stream.write_all(&f).unwrap(); }
+                        crate::networking::websocket::Message::Close { code, .. } => {
+                            let mut f = vec![0x88, 2]; f.extend_from_slice(&code.to_be_bytes()); stream.write_all(&f).unwrap(); return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let page = concat!("<html><body><script>var ws = new WebSocket('ws://127.0.0.1:", "PORT", "/echo');",
+            "ws.onopen = function () { console.log('open', ws.readyState, JSON.stringify(ws.protocol)); ws.send('hi'); };",
+            "ws.onmessage = function (e) { console.log('msg', e.data); ws.close(1000, 'bye'); };",
+            "ws.onclose = function (e) { console.log('close', e.code, e.wasClean, ws.readyState); };",
+            "</script></body></html>").replace("PORT", &port.to_string());
+        browser.load_html(&page, "https://fixture.invalid/").await.unwrap();
+        let mut logs: Vec<String> = Vec::new();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while logs.len() < 3 && std::time::Instant::now() < end {
+            browser.pump();
+            logs.extend(rx.try_iter().map(|(_, m)| m));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        server.join().unwrap();
+        assert_eq!(logs, ["open 1 \"\"", "msg hi", "close 1000 true 3"], "{logs:?}");
+    }
+
+    #[tokio::test]
     async fn module_scripts_run_before_domcontentloaded_listeners() {
         let mut browser = super::Browser::new(super::BrowserConfig {
             headless: true, debug: false, enable_javascript: true,

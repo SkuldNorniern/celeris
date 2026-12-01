@@ -408,7 +408,9 @@ mod liora_engine {
             if self.document.is_none() {
                 return false;
             }
-            self.drain_tasks(DUE_TIMER)
+            let timers = self.drain_tasks(DUE_TIMER);
+            let sockets = self.run_script("__celeris_ws_ran = __celeris_ws_dispatch();", "websocket").is_ok() && self.realm.get_global("__celeris_ws_ran") == Value::Bool(true);
+            timers || sockets
         }
 
         fn set_console_sender(&mut self, sender: ConsoleSender) {
