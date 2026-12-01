@@ -1614,6 +1614,22 @@ mod tests {
         assert!(logs(&rx).contains(&"p prevented".to_string()));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clicking_a_label_toggles_its_checkbox() {
+        let html = "<html><body><label id='l' for='c'>check</label><input id='c' type='checkbox'>            <script>document.getElementById('c').addEventListener('change', function (e) { console.log('changed ' + this.checked); });            console.log('label ' + document.getElementById('l').__celeris_node());</script></body></html>";
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(html, "https://example.test/page").await.unwrap();
+        let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        let label: usize = logs.iter().find_map(|l| l.strip_prefix("label ")?.parse().ok()).expect("label node");
+        let list = browser.reflow().unwrap();
+        let region = list.hits().iter().find(|h| h.node == label).copied().expect("label region");
+        browser.click(region.x + 1.0, region.y + 1.0).await;
+        let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(logs.contains(&"changed true".to_string()), "{logs:?}");
+    }
+
     #[tokio::test]
     async fn scripts_inserted_by_scripts_run_and_fire_load() {
         let base = serve_slow_scripts(std::time::Duration::ZERO);

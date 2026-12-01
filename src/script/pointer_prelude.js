@@ -13,6 +13,28 @@
     return null;
   }
 
+  function labelOf(element) {
+    var node = element;
+    while (node && node.nodeType === 1) {
+      if (node.tagName === 'LABEL') return node;
+      node = node.parentNode;
+    }
+    return null;
+  }
+
+  // A click on a label acts on its control: a checkbox flips, a radio is set.
+  function toggleLabelled(label) {
+    var id = label.getAttribute('for');
+    var control = id !== null ? document.getElementById(id) : label.querySelector('input');
+    if (!control || control.tagName !== 'INPUT') return;
+    var type = (control.getAttribute('type') || 'text').toLowerCase();
+    if (type === 'checkbox') control.checked = !control.checked;
+    else if (type === 'radio') control.checked = true;
+    else return;
+    control.dispatchEvent(new Event('input', { bubbles: true }));
+    control.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
   window.__celeris_click = function (node) {
     var target = document.__celeris_wrap(node);
     if (!target) {
@@ -26,6 +48,8 @@
     target.dispatchEvent(click);
     var navigate = '';
     if (!click.defaultPrevented) {
+      var label = labelOf(target);
+      if (label) toggleLabelled(label);
       var link = linkOf(target);
       if (link) navigate = new URL(link.getAttribute('href'), location.href).href;
     }
