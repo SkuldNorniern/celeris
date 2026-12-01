@@ -1648,6 +1648,38 @@ mod tests {
         assert_eq!(list.node_at(link), Some(node));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_link_in_a_frame_navigates_the_frame_against_its_own_url() {
+        let _ = crate::logger::init(log::LevelFilter::Debug);
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buffer = [0; 2048];
+                let _ = stream.read(&mut buffer);
+                let body = "<html><body style='margin:0'><a id='l' href='next' style='display:block;height:40px'>go</a><script>console.log('frame at ' + location.href);</script></body></html>";
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let html = "<html><body style='margin:0'><iframe src='/dir/inner' width='200' height='50'></iframe></body></html>";
+        browser.load_html(html, &format!("{base}/page")).await.unwrap();
+        for _ in 0..5 { browser.pump(); }
+        let first: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        eprintln!("FRAMEDBG {first:?}"); let dbg = browser.reflow().unwrap(); eprintln!("FRAMEDBG texts {:?}", dbg.items().iter().filter_map(|i| match i { crate::rendering::DisplayItem::Text { content, .. } => Some(content.clone()), _ => None }).collect::<Vec<_>>());
+        assert!(first.contains(&format!("frame at {base}/dir/inner")), "{first:?}");
+        let list = browser.reflow().unwrap();
+        let frame = list.hits().iter().find(|h| h.width == 200.0 && h.height == 50.0).copied().expect("frame region");
+        let outcome = browser.click(frame.x + 5.0, frame.y + 5.0).await;
+        assert_eq!(outcome.navigate, None, "the page itself does not navigate");
+        let after: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(after.contains(&format!("frame at {base}/dir/next")), "{after:?}");
+        assert!(browser.take_page_requests().is_empty());
+    }
+
     #[tokio::test]
     async fn scripts_inserted_by_scripts_run_and_fire_load() {
         let base = serve_slow_scripts(std::time::Duration::ZERO);
