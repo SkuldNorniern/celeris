@@ -6,6 +6,7 @@
 //! the DOM's.
 
 use super::{CookieAccess, PageRequest};
+use crate::indexed_db::IndexedDb;
 use crate::storage::StorageArea;
 use crate::url::Url;
 use liora::{
@@ -38,6 +39,7 @@ const WS_SEND: u32 = FIRST + 15;
 const WS_CLOSE: u32 = FIRST + 16;
 const WS_STATE: u32 = FIRST + 17;
 const WS_POLL: u32 = FIRST + 18;
+const IDB: u32 = FIRST + 19;
 
 /// What the page reaches through the host: its requests to the browser,
 /// waiting for the embedder, and the cookie jar.
@@ -52,6 +54,8 @@ pub(super) struct WebHost {
     /// The page's WebSockets, by the id the page holds them under.
     sockets: RefCell<std::collections::BTreeMap<u32, crate::networking::websocket_client::Socket>>,
     next_socket: std::cell::Cell<u32>,
+    /// The profile's IndexedDB databases (shared by the profile's browsers).
+    indexed_db: RefCell<Arc<IndexedDb>>,
 }
 
 impl WebHost {
@@ -61,6 +65,10 @@ impl WebHost {
 
     pub(super) fn set_local_storage(&self, area: Arc<StorageArea>) {
         *self.local_storage.borrow_mut() = Some(area);
+    }
+
+    pub(super) fn set_indexed_db(&self, db: Arc<IndexedDb>) {
+        *self.indexed_db.borrow_mut() = db;
     }
 
     pub(super) fn set_cookies(&self, cookies: Arc<dyn CookieAccess + Send + Sync>) {
@@ -161,6 +169,7 @@ pub(super) fn install(realm: &mut Realm) {
         (WS_CLOSE, "__celeris_ws_close", 3),
         (WS_STATE, "__celeris_ws_state", 1),
         (WS_POLL, "__celeris_ws_poll", 0),
+        (IDB, "__celeris_idb", 0),
     ] {
         let function = realm.heap_mut().alloc_host_function(binding, name, length);
         realm.set_global(name, function);
@@ -239,6 +248,10 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             Ok(Value::Int(i32::from(state)))
         }
         WS_POLL => Ok(Value::String(poll_sockets_json(host))),
+        IDB => {
+            let db = host.indexed_db.borrow().clone();
+            Ok(Value::String(super::indexed_db_host::call(&db, args)))
+        }
         QUEUE_MICROTASK => {
             heap.enqueue_microtask(args.first().cloned().unwrap_or(Value::Undefined));
             Ok(Value::Undefined)

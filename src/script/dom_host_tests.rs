@@ -137,6 +137,23 @@ fn page(html: &str) -> (
     (engine, root, rx)
 }
 
+/// A page at an https origin, for APIs that refuse opaque origins.
+fn secure_fixture() -> (
+    Box<dyn ScriptEngine>,
+    Rc<RefCell<dom::Node>>,
+    std::sync::mpsc::Receiver<(String, String)>,
+) {
+    let mut parser = crate::html::parser::Parser::new("<html id='root'><body></body></html>".into());
+    let root = Rc::new(RefCell::new(parser.parse().root().unwrap().clone()));
+    let mut engine = default_engine();
+    let (tx, rx) = std::sync::mpsc::channel();
+    engine.set_console_sender(tx);
+    engine.begin_page();
+    engine.set_page("https://example.com/", (800, 600));
+    engine.bind_document(root.clone());
+    (engine, root, rx)
+}
+
 fn logs(rx: &std::sync::mpsc::Receiver<(String, String)>) -> Vec<String> {
     rx.try_iter().map(|(_, message)| message).collect()
 }
@@ -475,4 +492,130 @@ fn broadcast_channel_peers_hear_each_other_and_gap_stubs_exist() {
     assert_eq!(rx.try_recv().unwrap().1, "notif default b");
     assert_eq!(rx.try_recv().unwrap().1, "bc b:hi");
     assert_eq!(rx.try_recv().unwrap().1, "closed b:hi");
+}
+
+#[test]
+fn indexed_db_upgrades_indexes_and_walks_cursors() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var req = indexedDB.open('app', 1);
+req.onupgradeneeded = function (e) {
+  var s = req.result.createObjectStore('notes', { keyPath: 'id', autoIncrement: true });
+  s.createIndex('by_tag', 'tag', { multiEntry: true });
+  s.add({ tag: ['x', 'y'], text: 'a' });
+  s.add({ tag: ['y'], text: 'b' });
+  console.log('upgrade ' + e.oldVersion + '->' + e.newVersion);
+};
+req.onsuccess = function () {
+  var db = req.result;
+  console.log('open v' + db.version + ' stores ' + db.objectStoreNames.join(','));
+  var read = db.transaction('notes', 'readonly');
+  var tagged = read.objectStore('notes').index('by_tag').getAll('y');
+  var count = read.objectStore('notes').count();
+  read.oncomplete = function () {
+    console.log('y ' + tagged.result.map(function (r) { return r.text; }).join(','));
+    console.log('count ' + count.result);
+    var write = db.transaction('notes', 'readwrite');
+    write.objectStore('notes').put({ id: 1, tag: ['z'], text: 'A' });
+    write.objectStore('notes').delete(2);
+    write.oncomplete = function () {
+      var check = db.transaction('notes').objectStore('notes');
+      var keys = check.getAllKeys();
+      var walk = check.openCursor();
+      var seen = [];
+      walk.onsuccess = function () {
+        var cursor = walk.result;
+        if (!cursor) {
+          console.log('walk ' + seen.join(',') + ' keys ' + keys.result.join(','));
+          return;
+        }
+        seen.push(cursor.key + ':' + cursor.value.text);
+        cursor.continue();
+      };
+    };
+  };
+};"##,
+            "idb-flow.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "upgrade 0->1");
+    assert_eq!(rx.try_recv().unwrap().1, "open v1 stores notes");
+    assert_eq!(rx.try_recv().unwrap().1, "y a,b");
+    assert_eq!(rx.try_recv().unwrap().1, "count 2");
+    assert_eq!(rx.try_recv().unwrap().1, "walk 1:A keys 1");
+}
+
+#[test]
+fn indexed_db_reports_dom_errors_and_read_only_writes() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var req = indexedDB.open('errs', 1);
+req.onupgradeneeded = function () { req.result.createObjectStore('s', { keyPath: 'k' }).add({ k: 'a' }); };
+req.onsuccess = function () {
+  var db = req.result;
+  var t = db.transaction('s', 'readonly');
+  try { t.objectStore('s').put({ k: 'b' }); } catch (e) { console.log('ro ' + e.name); }
+  try { t.objectStore('nope'); } catch (e) { console.log('nf ' + e.name); }
+  var w = db.transaction('s', 'readwrite');
+  var dup = w.objectStore('s').add({ k: 'a' });
+  dup.onerror = function (ev) { console.log('dup ' + dup.error.name); ev.preventDefault(); };
+  w.oncomplete = function () { console.log('done ' + db.version); };
+};"##,
+            "idb-errors.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "ro ReadOnlyError");
+    assert_eq!(rx.try_recv().unwrap().1, "nf NotFoundError");
+    assert_eq!(rx.try_recv().unwrap().1, "dup ConstraintError");
+    assert_eq!(rx.try_recv().unwrap().1, "done 1");
+}
+
+#[test]
+fn indexed_db_orders_keys_by_spec_type_rank() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var req = indexedDB.open('keys', 1);
+req.onupgradeneeded = function () {
+  var s = req.result.createObjectStore('k');
+  [['b', 'v'], [2, 'v'], [[1], 'v'], ['a', 'v'], [1, 'v'], [new Date(5), 'v'], [new Uint8Array([7]).buffer, 'v']]
+    .forEach(function (pair) { s.add(pair[1], pair[0]); });
+};
+function name(k) {
+  if (k instanceof Date) return 'D';
+  if (k instanceof ArrayBuffer) return 'B';
+  if (Array.isArray(k)) return 'A' + k[0];
+  return String(k);
+}
+req.onsuccess = function () {
+  var store = req.result.transaction('k').objectStore('k');
+  var walk = store.openCursor();
+  var seen = [];
+  walk.onsuccess = function () {
+    var cursor = walk.result;
+    if (cursor) { seen.push(name(cursor.key)); cursor.continue(); return; }
+    console.log('keys ' + seen.join(','));
+    var range = store.count(IDBKeyRange.bound(1, 2));
+    range.onsuccess = function () { console.log('range ' + range.result); };
+    var back = store.openCursor(null, 'prev');
+    var reversed = [];
+    back.onsuccess = function () {
+      var c = back.result;
+      if (!c || reversed.length === 2) { console.log('back ' + reversed.join(',')); return; }
+      reversed.push(name(c.key));
+      c.continue();
+    };
+  };
+};"##,
+            "idb-keys.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "keys 1,2,D,a,b,B,A1");
+    assert_eq!(rx.try_recv().unwrap().1, "range 2");
+    assert_eq!(rx.try_recv().unwrap().1, "back A1,B");
 }

@@ -17,6 +17,7 @@ use crate::dom;
 mod dom_host;
 #[cfg(feature = "liora")]
 mod web_host;
+mod indexed_db_host;
 pub(crate) mod dom_tree;
 
 /// `(level, message)` pairs from `console.*`.
@@ -54,6 +55,9 @@ pub trait ScriptEngine {
 
     /// The profile's `localStorage`.
     fn set_local_storage(&mut self, _area: std::sync::Arc<crate::storage::StorageArea>) {}
+
+    /// The profile's IndexedDB databases.
+    fn set_indexed_db(&mut self, _db: std::sync::Arc<crate::indexed_db::IndexedDb>) {}
 
     /// Where `document.cookie` reads and writes.
     fn set_cookie_access(&mut self, _cookies: std::sync::Arc<dyn CookieAccess + Send + Sync>) {}
@@ -205,6 +209,9 @@ mod liora_engine {
     /// `location`, `navigator`, `URL` and the rest of the Web platform pages expect.
     const WEB_PRELUDE: &str = include_str!("script/web_prelude.js");
 
+    /// `indexedDB`, over the profile's databases in the host.
+    const INDEXED_DB_PRELUDE: &str = include_str!("script/indexeddb_prelude.js");
+
     /// The document finished parsing and its scripts ran: the load events
     /// fire as separate tasks, so microtasks queued by one run before the next.
     const LOADED: [&str; 2] = [
@@ -343,6 +350,10 @@ mod liora_engine {
             self.web.set_local_storage(area);
         }
 
+        fn set_indexed_db(&mut self, db: std::sync::Arc<crate::indexed_db::IndexedDb>) {
+            self.web.set_indexed_db(db);
+        }
+
         fn set_cookie_access(&mut self, cookies: std::sync::Arc<dyn super::CookieAccess + Send + Sync>) {
             self.web.set_cookies(cookies);
         }
@@ -376,7 +387,7 @@ mod liora_engine {
             for (name, value) in environment {
                 self.realm.set_global(name, value);
             }
-            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude")] {
+            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude")] {
                 if let Err(e) = self.run_native_script(source, origin) {
                     log::error!(target: "javascript", "{} failed: {}", origin, e);
                     if let Some(console) = &self.console {

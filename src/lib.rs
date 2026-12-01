@@ -26,6 +26,7 @@ use std::error::Error;
 pub struct Network {
     manager: std::sync::Arc<networking::NetworkManager>,
     local_storage: std::sync::Arc<storage::StorageArea>,
+    indexed_db: std::sync::Arc<indexed_db::IndexedDb>,
 }
 
 impl Network {
@@ -33,6 +34,7 @@ impl Network {
         Self {
             manager: std::sync::Arc::new(networking::NetworkManager::new()),
             local_storage: std::sync::Arc::new(storage::StorageArea::default()),
+            indexed_db: std::sync::Arc::new(indexed_db::IndexedDb::default()),
         }
     }
 }
@@ -106,6 +108,7 @@ impl Browser {
                 let mut engine = script::default_engine();
                 engine.set_cookie_access(std::sync::Arc::new(network.clone()));
                 engine.set_local_storage(std::sync::Arc::clone(&network.local_storage));
+                engine.set_indexed_db(std::sync::Arc::clone(&network.indexed_db));
                 engine
             },
             title: None,
