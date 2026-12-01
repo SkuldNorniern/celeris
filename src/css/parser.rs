@@ -63,6 +63,15 @@ mod regression_tests {
     }
 
     #[test]
+    fn keyframes_with_percentage_and_list_selectors_parse() {
+        let sheet = CssParser::new("@keyframes spin { 0%, 50% { opacity: 0 } to { opacity: 1 } }".into()).parse();
+        assert_eq!(sheet.rules().len(), 1);
+        let Rule::AtRule(super::super::AtRule::Keyframes { keyframes, .. }) = &sheet.rules()[0] else { panic!("keyframes") };
+        assert_eq!(keyframes.len(), 2);
+        assert_eq!(keyframes[0].selector, "0%, 50%");
+    }
+
+    #[test]
     fn large_media_groups_and_selector_lists_keep_their_tail() {
         let selectors = (0..75).map(|i| format!(".item{i}")).collect::<Vec<_>>().join(",");
         let input = format!("@media screen {{ {} }} {selectors} {{ color: red }}", ".item { display: block }".repeat(150));
@@ -92,6 +101,10 @@ impl CssParser {
                 stylesheet.add_rule(rule);
             } else {
                 skipped += 1;
+                if log::log_enabled!(log::Level::Debug) {
+                    let snippet: String = self.input.get(start..).unwrap_or("").chars().take(80).collect();
+                    log::debug!(target: "css", "Skipped rule: {}", snippet.replace('\n', " "));
+                }
                 self.position = start;
                 self.skip_rule();
             }
@@ -375,9 +388,17 @@ impl CssParser {
         let mut keyframe_iterations = 0;
         const MAX_KEYFRAMES: usize = 100; // Prevent excessive keyframes
 
-        while self.peek_char() != '}' && !self.eof() && keyframe_iterations < MAX_KEYFRAMES {
-            let selector = self.parse_identifier();
+        loop {
             self.consume_whitespace();
+            if self.peek_char() == '}' || self.eof() || keyframe_iterations >= MAX_KEYFRAMES {
+                break;
+            }
+            // Keyframe selectors are percentages, `from`/`to`, or lists of them.
+            let start = self.position;
+            while !self.eof() && self.peek_char() != '{' && self.peek_char() != '}' {
+                self.next_char();
+            }
+            let selector = self.input.get(start..self.position).unwrap_or("").trim().to_string();
             if !self.expect_char('{') {
                 return None;
             }
