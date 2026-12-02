@@ -476,14 +476,6 @@ impl StyleEngine {
         Self { stylesheet }
     }
 
-    /// Adds rules to the end of the page's stylesheet (what `insertRule` and
-    /// `adoptedStyleSheets` do), so they apply after the rules already there.
-    pub fn add_rules(&mut self, rules: Vec<crate::css::rules::Rule>) {
-        for rule in rules {
-            self.stylesheet.add_rule(rule);
-        }
-    }
-
     /// URLs of `mask-image` declarations, and of the `background-image` in
     /// the same rule (the icon a mask shapes), which are fetched like images.
     pub fn mask_urls(&self) -> Vec<String> {

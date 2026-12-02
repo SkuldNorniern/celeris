@@ -304,6 +304,8 @@ pub struct LayoutService {
     current: std::cell::RefCell<Option<DisplayList>>,
     /// The declarations that applied to each element in the last layout.
     cascade: std::cell::RefCell<crate::css::style::Cascade>,
+    /// The page's own rules, before any adopted sheet's.
+    base: std::cell::RefCell<Vec<crate::css::rules::Rule>>,
 }
 
 impl LayoutService {
@@ -325,20 +327,33 @@ impl LayoutService {
             dirty: std::cell::Cell::new(true),
             current: std::cell::RefCell::new(None),
             cascade: std::cell::RefCell::new(Default::default()),
+            base: std::cell::RefCell::new(Vec::new()),
         })
     }
 
-    /// Parses CSS text and adds its rules to the page, after the rules it has.
-    /// Returns how many rules were added.
-    pub fn add_css(&self, text: &str) -> usize {
+    /// Sets the page's own stylesheet (from its `<style>` and `<link>` elements).
+    /// Adopted sheets apply after it.
+    pub fn set_stylesheet(&self, sheet: crate::css::StyleSheet) {
+        *self.base.borrow_mut() = sheet.rules().to_vec();
+        *self.styles.borrow_mut() = crate::css::style::StyleEngine::new(sheet);
+        self.mark_dirty();
+    }
+
+    /// Replaces the rules adopted sheets add: the page's stylesheet is rebuilt
+    /// from its own rules followed by these (CSS text of every adopted sheet,
+    /// in order). Returns how many rules the adopted CSS has.
+    pub fn set_adopted_css(&self, text: &str) -> usize {
         let mut parser = crate::css::parser::CssParser::new(text.to_string());
         let parsed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse())) {
-            Ok(parsed) => parsed,
-            Err(_) => return 0,
+            Ok(parsed) => parsed.rules().to_vec(),
+            Err(_) => Vec::new(),
         };
-        let rules = parsed.rules().to_vec();
-        let count = rules.len();
-        self.styles.borrow_mut().add_rules(rules);
+        let count = parsed.len();
+        let mut sheet = crate::css::StyleSheet::new();
+        for rule in self.base.borrow().iter().cloned().chain(parsed) {
+            sheet.add_rule(rule);
+        }
+        *self.styles.borrow_mut() = crate::css::style::StyleEngine::new(sheet);
         self.mark_dirty();
         count
     }

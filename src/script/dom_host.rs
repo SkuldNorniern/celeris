@@ -100,8 +100,8 @@ const NODE_ID: u32 = 7000;
 const WRAP_NODE: u32 = 7001;
 /// `element.__celerisDeclared(property)`: the value the page declares for it, as CSS text.
 const DECLARED: u32 = 7002;
-/// `document.__celerisAddCss(text)`: adds the rules of CSS text to the page.
-const ADD_CSS: u32 = 7003;
+/// `document.__celerisSetAdoptedCss(text)`: adds the rules of CSS text to the page.
+const SET_ADOPTED_CSS: u32 = 7003;
 
 /// Properties that read and write an attribute of the same meaning.
 const REFLECTED: &[(&str, &str)] = &[
@@ -430,7 +430,7 @@ impl DocumentHost {
         let document = heap.alloc_object();
         methods(heap, document, &[
             (WRAP_NODE, "__celeris_wrap", 1),
-            (ADD_CSS, "__celerisAddCss", 1),
+            (SET_ADOPTED_CSS, "__celerisSetAdoptedCss", 1),
             (GET_BY_ID, "getElementById", 1),
             (CREATE_ELEMENT, "createElement", 1),
             (CREATE_TEXT, "createTextNode", 1),
@@ -727,9 +727,9 @@ impl DocumentHost {
                 let node = if id.is_empty() { None } else { find_id(&self.root.borrow(), &id).map(Node::id) };
                 Ok(self.wrap(node, heap))
             }
-            ADD_CSS => {
+            SET_ADOPTED_CSS => {
                 let text = string_argument(args, 0)?;
-                let added = self.layout.as_ref().map_or(0, |layout| layout.add_css(&text));
+                let added = self.layout.as_ref().map_or(0, |layout| layout.set_adopted_css(&text));
                 Ok(Value::Int(added as i32))
             }
             CREATE_ELEMENT => {

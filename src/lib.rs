@@ -610,7 +610,7 @@ impl Browser {
         drop(prefetch);
         log::info!(target: "browser", "Loaded stylesheet with {} rules", stylesheet.rules().len());
         drop(root);
-        *layout.styles.borrow_mut() = css::style::StyleEngine::new(stylesheet);
+        layout.set_stylesheet(stylesheet);
         layout.mark_dirty();
         self.page = Some(Page {
             root: std::rc::Rc::clone(&shared_dom_root),
@@ -2365,6 +2365,30 @@ mod tests {
         let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
         assert!(lines.contains(&"before blue 1".to_string()), "{lines:?}");
         assert!(lines.contains(&"after green 1 #p { color: green }".to_string()), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn deleting_an_adopted_rule_restores_the_page_style() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(
+            "<html><head><style>p { color: blue }</style></head><body><p id='p'>x</p></body></html>",
+            "https://example.test/",
+        ).await.unwrap();
+        browser.evaluate_script(
+            "var sheet = new CSSStyleSheet(); sheet.replaceSync('#p { color: green }'); document.adoptedStyleSheets = [sheet];\
+             console.log('one ' + getComputedStyle(document.getElementById('p')).color);\
+             sheet.insertRule('#p { color: red }', 1); console.log('two ' + getComputedStyle(document.getElementById('p')).color);\
+             sheet.deleteRule(1); sheet.deleteRule(0); console.log('three ' + getComputedStyle(document.getElementById('p')).color + ' ' + sheet.cssRules.length);",
+            "rebuild.js",
+        ).unwrap();
+        let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(lines.contains(&"one green".to_string()), "{lines:?}");
+        assert!(lines.contains(&"two red".to_string()), "{lines:?}");
+        assert!(lines.contains(&"three blue 0".to_string()), "{lines:?}");
     }
 
     #[tokio::test]

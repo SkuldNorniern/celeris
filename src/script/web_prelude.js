@@ -627,10 +627,9 @@
     get: function () { return this.cssRules; },
     configurable: true, enumerable: true
   });
-  CSSStyleSheet.prototype.__apply = function (text) {
-    if (this.__adopted && typeof document.__celerisAddCss === 'function') {
-      this.__applied += document.__celerisAddCss(text);
-    }
+  // A change to an adopted sheet rebuilds the page's rules from all adopted sheets.
+  CSSStyleSheet.prototype.__changed = function () {
+    if (this.__adopted) syncAdopted();
   };
   CSSStyleSheet.prototype.insertRule = function (text, index) {
     text = String(text);
@@ -639,7 +638,7 @@
       throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided (" + at + ") is larger than the length of the rule list.", 'IndexSizeError');
     }
     this.__rules.splice(at, 0, text);
-    this.__apply(text);
+    this.__changed();
     return at;
   };
   CSSStyleSheet.prototype.addRule = function (selector, style, index) {
@@ -652,11 +651,12 @@
       throw new DOMException("Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided (" + at + ") is larger than the length of the rule list.", 'IndexSizeError');
     }
     this.__rules.splice(at, 1);
+    this.__changed();
   };
   CSSStyleSheet.prototype.removeRule = function (index) { this.deleteRule(index === undefined ? 0 : index); };
   CSSStyleSheet.prototype.replaceSync = function (text) {
     this.__rules = [String(text)];
-    this.__apply(String(text));
+    this.__changed();
   };
   CSSStyleSheet.prototype.replace = function (text) {
     this.replaceSync(text);
@@ -685,19 +685,21 @@
     configurable: true, enumerable: true
   });
   var adoptedSheets = [];
+  function syncAdopted() {
+    var text = adoptedSheets.map(function (sheet) { return sheet.__rules.join('\n'); }).join('\n');
+    if (typeof document.__celerisSetAdoptedCss === 'function') document.__celerisSetAdoptedCss(text);
+  }
   Object.defineProperty(document, 'adoptedStyleSheets', {
     get: function () { return adoptedSheets; },
     set: function (value) {
       var next = Array.prototype.slice.call(value || []);
       for (var i = 0; i < next.length; i++) {
-        var sheet = next[i];
-        if (!(sheet instanceof CSSStyleSheet)) throw new TypeError("Failed to set 'adoptedStyleSheets' on 'Document': Failed to convert value to 'CSSStyleSheet'.");
-        if (!sheet.__adopted) {
-          sheet.__adopted = true;
-          sheet.__rules.forEach(function (text) { sheet.__apply(text); });
-        }
+        if (!(next[i] instanceof CSSStyleSheet)) throw new TypeError("Failed to set 'adoptedStyleSheets' on 'Document': Failed to convert value to 'CSSStyleSheet'.");
       }
+      adoptedSheets.forEach(function (sheet) { sheet.__adopted = false; });
+      next.forEach(function (sheet) { sheet.__adopted = true; });
       adoptedSheets = next;
+      syncAdopted();
     },
     configurable: true, enumerable: true
   });
