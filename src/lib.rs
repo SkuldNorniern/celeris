@@ -2309,6 +2309,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn layout_metrics_read_the_last_layout_and_hit_test_elements() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(
+            "<html><body style='margin:0'><div id='box' style='width:120px;height:40px'>x</div></body></html>",
+            "https://example.test/",
+        ).await.unwrap();
+        browser.evaluate_script(
+            "var b = document.getElementById('box'); var r = b.getBoundingClientRect(); \
+             console.log('metrics ' + b.offsetWidth + ' ' + b.offsetHeight + ' ' + b.clientWidth + ' ' + r.width + ' ' + r.height); \
+             console.log('hit ' + document.elementFromPoint(r.left + 5, r.top + 5).id); \
+             console.log('miss ' + document.elementFromPoint(-5, -5).tagName);",
+            "metrics.js",
+        ).unwrap();
+        let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(lines.contains(&"metrics 120 40 120 120 40".to_string()), "{lines:?}");
+        assert!(lines.contains(&"hit box".to_string()), "{lines:?}");
+        assert!(lines.contains(&"miss HTML".to_string()), "{lines:?}");
+    }
+
+    #[tokio::test]
     async fn reflow_retains_the_page_without_refetching_or_replaying_scripts() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

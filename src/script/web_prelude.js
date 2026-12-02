@@ -1167,6 +1167,74 @@
     }
     return null;
   }
+  // ---- Layout metrics -----------------------------------------------------
+  // Read from the last layout pass (the engine updates it after each layout).
+  // Scrolling does not move the page, so scrollTop and scrollLeft keep what
+  // the page sets, and elementFromPoint takes the last element in document
+  // order that contains the point.
+  (function () {
+    var proto = window.Element.prototype;
+    function metric(name, read) {
+      Object.defineProperty(proto, name, { get: read, configurable: true, enumerable: true });
+    }
+    function box(element) { return element.getBoundingClientRect(); }
+    function parentBox(element) {
+      var parent = element.parentElement || document.body;
+      return parent ? box(parent) : { left: 0, top: 0 };
+    }
+    metric('offsetWidth', function () { return box(this).width; });
+    metric('offsetHeight', function () { return box(this).height; });
+    metric('offsetLeft', function () { return box(this).left - parentBox(this).left; });
+    metric('offsetTop', function () { return box(this).top - parentBox(this).top; });
+    metric('offsetParent', function () { return this.parentElement || null; });
+    metric('clientWidth', function () { return this.offsetWidth; });
+    metric('clientHeight', function () { return this.offsetHeight; });
+    metric('clientLeft', function () { return 0; });
+    metric('clientTop', function () { return 0; });
+    function extent(element, axis) {
+      var own = axis === 'x' ? box(element).width : box(element).height;
+      var start = axis === 'x' ? box(element).left : box(element).top;
+      var end = start + own;
+      var descendants = element.querySelectorAll('*');
+      for (var i = 0; i < descendants.length; i++) {
+        var d = box(descendants[i]);
+        var dEnd = axis === 'x' ? d.left + d.width : d.top + d.height;
+        if (dEnd > end) end = dEnd;
+      }
+      return Math.max(own, end - start);
+    }
+    metric('scrollWidth', function () { return extent(this, 'x'); });
+    metric('scrollHeight', function () { return extent(this, 'y'); });
+    Object.defineProperty(proto, 'scrollTop', {
+      get: function () { return this.__scrollTop || 0; },
+      set: function (value) { this.__scrollTop = Number(value) || 0; },
+      configurable: true, enumerable: true
+    });
+    Object.defineProperty(proto, 'scrollLeft', {
+      get: function () { return this.__scrollLeft || 0; },
+      set: function (value) { this.__scrollLeft = Number(value) || 0; },
+      configurable: true, enumerable: true
+    });
+    proto.getClientRects = function () { return [box(this)]; };
+    document.elementFromPoint = function (x, y) {
+      var all = document.querySelectorAll('*');
+      for (var i = all.length - 1; i >= 0; i--) {
+        var b = box(all[i]);
+        if (x >= b.left && x < b.right && y >= b.top && y < b.bottom) return all[i];
+      }
+      return document.documentElement || null;
+    };
+    document.elementsFromPoint = function (x, y) {
+      var out = [];
+      var all = document.querySelectorAll('*');
+      for (var i = all.length - 1; i >= 0; i--) {
+        var b = box(all[i]);
+        if (x >= b.left && x < b.right && y >= b.top && y < b.bottom) out.push(all[i]);
+      }
+      return out;
+    };
+  })();
+
   window.Element.prototype.attachShadow = function (init) {
     if (!init || (init.mode !== 'open' && init.mode !== 'closed')) {
       throw new TypeError("Failed to execute 'attachShadow': mode must be 'open' or 'closed'");
