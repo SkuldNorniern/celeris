@@ -1297,6 +1297,37 @@ fn inserted_scripts_run_as_classic_scripts_with_globals_and_current_script() {
 }
 
 #[test]
+fn inserted_module_scripts_run_their_graph_and_fire_load() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"setTimeout(function () {
+  var s = document.createElement('script');
+  s.type = 'module';
+  s.id = 'mod-one';
+  s.src = 'data:application/javascript,import { n } from "data:application/javascript,export const n = 6"; console.log("module ran " + (n + 1));';
+  s.onload = function () { console.log('module load ' + s.id); };
+  s.onerror = function () { console.log('module error'); };
+  document.body.appendChild(s);
+}, 30);"##,
+            "module.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut seen = Vec::new();
+    while std::time::Instant::now() < end && !seen.iter().any(|m: &String| m.starts_with("module load")) {
+        engine.pump_due();
+        for (_, m) in rx.try_iter() {
+            seen.push(m);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(seen.contains(&"module ran 7".to_string()), "{seen:?}");
+    assert!(seen.contains(&"module load mod-one".to_string()), "{seen:?}");
+}
+
+#[test]
 fn ordered_inserted_scripts_run_in_insertion_order() {
     let (mut engine, _root, rx) = secure_fixture();
     engine

@@ -453,6 +453,26 @@ mod liora_engine {
             }
             while let Some(script) = self.web.take_dynamic() {
                 handled = true;
+                if let Some(resolved) = &script.module {
+                    // Its dependencies were sent first and are linked already, so this links only this module.
+                    let resolved = resolved
+                        .lines()
+                        .filter_map(|line| line.split_once('\t'))
+                        .map(|(spec, url)| (spec.to_string(), url.to_string()))
+                        .collect();
+                    let module = super::ModuleSource { url: script.url.clone(), source: script.text.clone(), resolved };
+                    let result = self.run_modules(&script.url, vec![module]);
+                    if let Err(error) = &result {
+                        log::warn!(target: "javascript", "{error}");
+                    }
+                    if script.node != 0 {
+                        let done = format!("__celeris_dynamic_done({}, {});", script.node, result.is_ok());
+                        if let Err(error) = self.run_script(&done, "inserted") {
+                            log::warn!(target: "javascript", "{error}");
+                        }
+                    }
+                    continue;
+                }
                 self.set_current_script(Some(script.node));
                 let result = self.run_script(&script.text, &script.url);
                 self.set_current_script(None);

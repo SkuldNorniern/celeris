@@ -1367,6 +1367,11 @@
       if (!entry.async && blocked) continue;
       entry.sent = true;
       if (entry.kind === 'link') __celeris_link_sheet(entry.node, entry.text);
+      else if (entry.kind === 'module') {
+        entry.modules.forEach(function (m, i) {
+          __celeris_dynamic_module(i === entry.modules.length - 1 ? entry.node : 0, m.url, m.text, m.resolved);
+        });
+      }
       else __celeris_dynamic_ready(entry.node, entry.url, entry.text);
     }
     insertedQueue = insertedQueue.filter(function (entry) { return !entry.sent; });
@@ -1394,10 +1399,56 @@
     insertedFire(element, false);
     insertedFlush();
   }
+  // A module graph is collected here, dependencies before dependents, then handed to
+  // the engine one module at a time; the last one carries the element for its event.
+  function moduleFetch(url) {
+    return fetch(url).then(function (response) {
+      if (!response.ok) throw new Error('status ' + response.status);
+      return response.text();
+    });
+  }
+  function moduleCollect(url, text, seen, out) {
+    if (seen[url]) return Promise.resolve();
+    seen[url] = true;
+    var resolved = [];
+    var chain = Promise.resolve();
+    __celeris_module_requests(text).split('\n').filter(Boolean).forEach(function (spec) {
+      var target = new URL(spec, url).href;
+      resolved.push(spec + '\t' + target);
+      chain = chain.then(function () {
+        if (seen[target]) return null;
+        return moduleFetch(target).then(function (body) { return moduleCollect(target, body, seen, out); });
+      });
+    });
+    return chain.then(function () {
+      out.push({ url: url, text: text, resolved: resolved.join('\n') });
+    });
+  }
+  function insertedModule(element) {
+    var src = element.getAttribute('src');
+    var entry = { kind: 'module', node: 0, url: '', text: '', modules: [], ready: false, sent: false, async: element.async !== false };
+    var start;
+    if (src) {
+      entry.url = new URL(src, location.href).href;
+      start = moduleFetch(entry.url);
+    } else {
+      entry.url = document.URL || location.href;
+      start = Promise.resolve(element.textContent || '');
+    }
+    insertedEnqueue(element, entry);
+    start.then(function (text) {
+      return moduleCollect(entry.url, text, {}, entry.modules);
+    }).then(function () {
+      entry.ready = true;
+      insertedFlush();
+    }, function (error) {
+      insertedFailed(element, entry, 'Failed to load module ' + entry.url + ': ' + error);
+    });
+  }
   function insertedScript(element) {
     var type = (element.getAttribute('type') || '').toLowerCase();
     if (type === 'module') {
-      insertedFire(element, false);
+      insertedModule(element);
       return;
     }
     var src = element.getAttribute('src');

@@ -64,6 +64,11 @@ const FETCH_TAKE_BODY: u32 = FIRST + 37;
 const DYNAMIC_READY: u32 = FIRST + 44;
 /// `__celeris_link_sheet(node, text)`: a stylesheet the page inserted has been fetched.
 const LINK_SHEET: u32 = FIRST + 45;
+/// `__celeris_dynamic_module(node, url, text, resolved)`: one module of an inserted module graph,
+/// dependencies first. `node` is the element on the graph's last module, `0` before it.
+const DYNAMIC_MODULE: u32 = FIRST + 46;
+/// `__celeris_module_requests(text)`: the specifiers a module imports, one per line.
+const MODULE_REQUESTS: u32 = FIRST + 47;
 /// Bytes as hex text, and hex text as bytes, natively (no per-byte page loops).
 const HEX_ENCODE: u32 = FIRST + 38;
 const HEX_DECODE: u32 = FIRST + 39;
@@ -109,6 +114,8 @@ pub(super) struct DynamicScript {
     pub node: usize,
     pub url: String,
     pub text: String,
+    /// For a module: its specifiers and their resolved URLs, one `specifier<TAB>url` per line.
+    pub module: Option<String>,
 }
 
 impl WebHost {
@@ -247,6 +254,8 @@ pub(super) fn install(realm: &mut Realm) {
         (UTF8_ENCODE, "__celeris_utf8_encode", 1),
         (DYNAMIC_READY, "__celeris_dynamic_ready", 3),
         (LINK_SHEET, "__celeris_link_sheet", 2),
+        (DYNAMIC_MODULE, "__celeris_dynamic_module", 4),
+        (MODULE_REQUESTS, "__celeris_module_requests", 1),
         (HEX_ENCODE, "__celeris_hex_encode", 1),
         (HEX_DECODE, "__celeris_hex_decode", 1),
         (LATIN1_DECODE, "__celeris_latin1_decode", 1),
@@ -520,10 +529,25 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
                 node: int_arg(args, 0) as usize,
                 url: text(1).unwrap_or_default(),
                 text: text(2).unwrap_or_default(),
+                module: None,
             };
             host.dynamic.borrow_mut().push_back(script);
             Ok(Value::Undefined)
         }
+        DYNAMIC_MODULE => {
+            let script = DynamicScript {
+                node: int_arg(args, 0) as usize,
+                url: text(1).unwrap_or_default(),
+                text: text(2).unwrap_or_default(),
+                module: Some(text(3).unwrap_or_default()),
+            };
+            host.dynamic.borrow_mut().push_back(script);
+            Ok(Value::Undefined)
+        }
+        MODULE_REQUESTS => match liora::realm::Realm::module_requests(&text(0).unwrap_or_default()) {
+            Ok(requests) => Ok(Value::String(requests.join("\n"))),
+            Err(error) => Err(Value::String(format!("SyntaxError: {}", error.to_string()))),
+        },
         LINK_SHEET => {
             host.link_sheets.borrow_mut().push_back((int_arg(args, 0) as usize, text(1).unwrap_or_default()));
             Ok(Value::Undefined)
