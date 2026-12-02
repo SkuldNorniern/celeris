@@ -997,3 +997,30 @@ mq.addEventListener('change', function (e) { console.log('change ' + e.matches +
     engine.set_viewport(400, 600);
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn message_channels_deliver_to_handlers_and_listeners() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var channel = new MessageChannel();
+channel.port1.onmessage = function (event) { console.log('onmessage ' + event.data); };
+channel.port2.addEventListener('message', function (event) { console.log('listener ' + event.data); });
+channel.port2.start();
+channel.port2.postMessage(7);
+channel.port1.postMessage(8);
+Promise.resolve(1).then(function () { console.log('promise'); });
+queueMicrotask(function () { console.log('microtask'); });"##,
+            "channel.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        seen.push(next_log_while_pumping(&mut engine, &rx));
+    }
+    assert_eq!(seen[0], "promise");
+    assert_eq!(seen[1], "microtask");
+    assert!(seen.contains(&"onmessage 7".to_string()), "{seen:?}");
+    assert!(seen.contains(&"listener 8".to_string()), "{seen:?}");
+}
