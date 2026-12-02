@@ -1057,7 +1057,7 @@ impl Browser {
             );
             return false;
         }
-        let script = String::from_utf8_lossy(&response.body);
+        let script = patch_script(&resolved, String::from_utf8_lossy(&response.body));
         log::info!(target: "browser", "Executing external script from {} ({} bytes)", resolved, script.len());
         if let Err(e) = self.script.run_script(&script, &resolved) {
             log::warn!(target: "javascript", "External script error: {}", e);
@@ -1434,6 +1434,26 @@ impl Browser {
             _ => {}
         }
     }
+}
+
+/// Debug hook: `RUNE_SCRIPT_PATCH=<file>` names a file of lines
+/// `url-substring<TAB>find<TAB>replace`. Every external script whose URL
+/// contains the substring has each `find` replaced by `replace` before it runs.
+/// Unset (the default), scripts run unchanged.
+fn patch_script<'a>(url: &str, source: std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
+    let Some(path) = std::env::var_os("RUNE_SCRIPT_PATCH") else { return source };
+    let Ok(rules) = std::fs::read_to_string(path) else { return source };
+    let mut patched = source.into_owned();
+    for line in rules.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(scope), Some(find), Some(replace)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        if !scope.is_empty() && url.contains(scope) && !find.is_empty() {
+            let hits = patched.matches(find).count();
+            log::info!(target: "browser", "script patch: {hits} match(es) of {:?} in {url}", find.chars().take(60).collect::<String>());
+            patched = patched.replace(find, replace);
+        }
+    }
+    std::borrow::Cow::Owned(patched)
 }
 
 enum CssSource {
