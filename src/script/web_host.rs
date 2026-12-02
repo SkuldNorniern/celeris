@@ -60,6 +60,9 @@ const FETCH_BODY: u32 = FIRST + 34;
 const FRAME_SEND: u32 = FIRST + 36;
 const FETCH_SEND: u32 = FIRST + 35;
 const FETCH_TAKE_BODY: u32 = FIRST + 37;
+/// Bytes as hex text, and hex text as bytes, natively (no per-byte page loops).
+const HEX_ENCODE: u32 = FIRST + 38;
+const HEX_DECODE: u32 = FIRST + 39;
 
 /// What the page reaches through the host: its requests to the browser,
 /// waiting for the embedder, and the cookie jar.
@@ -212,6 +215,8 @@ pub(super) fn install(realm: &mut Realm) {
         (COOKIE_GET, "__celeris_cookie_get", 1),
         (COOKIE_SET, "__celeris_cookie_set", 2),
         (UTF8_ENCODE, "__celeris_utf8_encode", 1),
+        (HEX_ENCODE, "__celeris_hex_encode", 1),
+        (HEX_DECODE, "__celeris_hex_decode", 1),
         (UTF8_DECODE, "__celeris_utf8_decode", 3),
         (RANDOM_FILL, "__celeris_random_fill", 1),
         (STORAGE, "__celeris_storage", 5),
@@ -474,6 +479,16 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             Ok(Value::Undefined)
         }
         UTF8_ENCODE => Ok(uint8_array(text(0).unwrap_or_default().into_bytes(), heap)),
+        HEX_ENCODE => {
+            let bytes = bytes_of(args.first(), heap).unwrap_or_default();
+            let text: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            Ok(Value::String(text))
+        }
+        HEX_DECODE => {
+            let text = text(0).unwrap_or_default();
+            let bytes: Vec<u8> = text.as_bytes().chunks(2).filter_map(|pair| std::str::from_utf8(pair).ok().and_then(|h| u8::from_str_radix(h, 16).ok())).collect();
+            Ok(uint8_array(bytes, heap))
+        }
         UTF8_DECODE => {
             let mut bytes = match args.first() {
                 None | Some(Value::Undefined) => Vec::new(),

@@ -6,13 +6,16 @@
     if (target[name] === undefined) target[name] = value;
   }
 
+  // The host converts natively; the loops are only a fallback for a host without it.
   function toHex(bytes) {
+    if (typeof __celeris_hex_encode === 'function') return __celeris_hex_encode(bytes);
     var out = '';
     for (var i = 0; i < bytes.length; i++) out += ('0' + bytes[i].toString(16)).slice(-2);
     return out;
   }
 
   function fromHex(text) {
+    if (typeof __celeris_hex_decode === 'function') return __celeris_hex_decode(text);
     var bytes = new Uint8Array(text.length / 2);
     for (var i = 0; i < bytes.length; i++) bytes[i] = parseInt(text.substr(i * 2, 2), 16);
     return bytes;

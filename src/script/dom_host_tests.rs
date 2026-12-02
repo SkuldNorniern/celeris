@@ -1049,3 +1049,31 @@ Promise.reject(new TypeError('loud'));"##,
     assert!(seen.iter().any(|m| m.starts_with("Uncaught (in promise) TypeError: loud")), "{seen:?}");
     assert!(!seen.iter().any(|m| m.contains("Uncaught (in promise) Error: quiet")), "{seen:?}");
 }
+
+#[test]
+fn a_ten_megabyte_binary_value_round_trips_through_indexed_db() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var req = indexedDB.open('bigbin', 1);
+req.onupgradeneeded = function () { req.result.createObjectStore('s'); };
+req.onsuccess = function () {
+  var db = req.result;
+  var big = new Uint8Array(10 * 1024 * 1024);
+  big[0] = 7; big[big.length - 1] = 9;
+  var w = db.transaction('s', 'readwrite');
+  w.objectStore('s').put(big, 'k');
+  w.oncomplete = function () {
+    var r = db.transaction('s', 'readonly').objectStore('s').get('k');
+    r.onsuccess = function () {
+      var v = r.result;
+      console.log('big ' + v.byteLength + ' ' + v[0] + ' ' + v[v.byteLength - 1]);
+    };
+  };
+};"##,
+            "idb-big.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "big 10485760 7 9");
+}
