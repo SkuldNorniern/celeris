@@ -85,6 +85,8 @@ pub struct DisplayList {
     /// Where DOM elements are, in paint order: the last region under a point is
     /// the element a click there is on.
     hits: Vec<HitRegion>,
+    /// The clip rectangle (x, y, width, height) the regions being added sit in, if any.
+    hit_clip: Option<(f32, f32, f32, f32)>,
 }
 
 /// A region of the page that belongs to one DOM node.
@@ -302,7 +304,7 @@ impl Color {
 
 impl DisplayList {
     pub fn new() -> Self {
-        Self { items: Vec::new(), hits: Vec::new() }
+        Self { items: Vec::new(), hits: Vec::new(), hit_clip: None }
     }
 
     /// The DOM node under `point` (page content coordinates), if any.
@@ -315,7 +317,31 @@ impl DisplayList {
     }
 
     pub fn add_hit(&mut self, node: usize, x: f32, y: f32, width: f32, height: f32) {
+        // A region outside the clip of its ancestors is not on screen, so takes no clicks.
+        let (x, y, width, height) = match self.hit_clip {
+            Some((cx, cy, cw, ch)) => {
+                let (x0, y0) = (x.max(cx), y.max(cy));
+                let (x1, y1) = ((x + width).min(cx + cw), (y + height).min(cy + ch));
+                if x1 <= x0 || y1 <= y0 {
+                    return;
+                }
+                (x0, y0, x1 - x0, y1 - y0)
+            }
+            None => (x, y, width, height),
+        };
         self.hits.push(HitRegion { node, x, y, width, height });
+    }
+
+    /// Sets the clip the next regions are cut to (the intersection with any clip already set).
+    pub fn set_hit_clip(&mut self, x: f32, y: f32, width: f32, height: f32) {
+        self.hit_clip = Some(match self.hit_clip {
+            None => (x, y, width, height),
+            Some((cx, cy, cw, ch)) => {
+                let (x0, y0) = (x.max(cx), y.max(cy));
+                let (x1, y1) = ((x + width).min(cx + cw), (y + height).min(cy + ch));
+                (x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+            }
+        });
     }
 
     pub fn items(&self) -> &[DisplayItem] {

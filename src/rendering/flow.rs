@@ -379,7 +379,9 @@ fn flatten(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
         shift(&mut item, x, y);
         list.add_item(item);
     }
+    let saved_hit_clip = list.hit_clip;
     if let Some([cx, cy, cw, ch]) = frag.clip {
+        list.set_hit_clip(x + cx, y + cy, cw, ch);
         list.add_item(DisplayItem::Clip { x: x + cx, y: y + cy, width: cw, height: ch });
     }
     for item in &frag.items {
@@ -402,6 +404,7 @@ fn flatten(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     if frag.clip.is_some() {
         list.add_item(DisplayItem::Unclip);
     }
+    list.hit_clip = saved_hit_clip;
     for child in &frag.overlays {
         flatten(child, x, y, list);
     }
@@ -1313,7 +1316,7 @@ impl<'a> Context<'a> {
         for &(i, x) in &line.placed {
             match &atoms[i] {
                 Atom::Word { text, style, href, width, owner, .. } => {
-                    if *owner != usize::MAX {
+                    if *owner != usize::MAX && style.visible && !style.no_pointer {
                         frag.regions.push((*owner, [x, baseline - style.font_size, *width, style.font_size * 1.25]));
                     }
                     let joinable = run.as_ref().is_some_and(|(_, rx, rw, rs, rh)| Rc::ptr_eq(rs, style) && rh == href && (rx + rw - x).abs() < 0.5);
@@ -1328,7 +1331,7 @@ impl<'a> Context<'a> {
                     }
                 }
                 Atom::Space { style, width, href, owner, .. } => {
-                    if *owner != usize::MAX {
+                    if *owner != usize::MAX && style.visible && !style.no_pointer {
                         frag.regions.push((*owner, [x, baseline - style.font_size, *width, style.font_size * 1.25]));
                     }
                     let joinable = run.as_ref().is_some_and(|(_, rx, rw, rs, rh)| Rc::ptr_eq(rs, style) && rh == href && (rx + rw - x).abs() < 0.5);
@@ -2580,6 +2583,22 @@ mod tests {
         // The sidebar is in column one of the 1fr row, the body in column two.
         assert_eq!(rect("start").map(|r| (r.0, r.1)), Some((0.0, 0.0)));
         assert_eq!(rect("page").map(|r| r.0), Some(220.0));
+    }
+
+    #[test]
+    fn hidden_and_clipped_content_takes_no_clicks() {
+        let (list, ids) = laid_out(
+            "<html><body style='margin:0'><div id='hidden' style='visibility:hidden;height:30px'><span id='hword'>hidden words</span></div><div id='clip' style='height:20px;overflow:hidden'><div id='tall' style='height:100px'>tall</div></div><div id='shown' style='height:30px'><span id='sword'>shown words</span></div></body></html>",
+            "",
+            400.0,
+        );
+        let hit_at = |id: &str| list.hits().iter().find(|h| h.node == ids[id]).map(|h| (h.x, h.y));
+        // Words inside a visibility:hidden box take no clicks.
+        assert_eq!(hit_at("hword"), None);
+        // A child below an overflow:hidden box's clip is not clickable.
+        assert!(list.hits().iter().all(|h| h.node != ids["tall"] || h.y + h.height <= 50.0 + 0.01));
+        // Visible words still are.
+        assert!(hit_at("sword").is_some());
     }
 
     #[test]
