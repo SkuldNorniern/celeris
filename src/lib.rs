@@ -2365,8 +2365,8 @@ mod tests {
             "cssom.js",
         ).unwrap();
         let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
-        assert!(lines.contains(&"before blue 1".to_string()), "{lines:?}");
-        assert!(lines.contains(&"after green 1 #p { color: green }".to_string()), "{lines:?}");
+        assert!(lines.contains(&"before rgb(0, 0, 255) 1".to_string()), "{lines:?}");
+        assert!(lines.contains(&"after rgb(0, 128, 0) 1 #p { color: green }".to_string()), "{lines:?}");
     }
 
     #[tokio::test]
@@ -2391,7 +2391,7 @@ mod tests {
         ).unwrap();
         let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
         assert!(lines.contains(&"rules 1 p blue".to_string()), "{lines:?}");
-        assert!(lines.contains(&"after red p { color: red }".to_string()), "{lines:?}");
+        assert!(lines.contains(&"after rgb(255, 0, 0) p { color: red }".to_string()), "{lines:?}");
         assert!(lines.contains(&"deleted 0 rgb(0, 0, 0)".to_string()), "{lines:?}");
     }
 
@@ -2414,7 +2414,7 @@ mod tests {
             "runtime-style.js",
         ).unwrap();
         let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
-        assert!(lines.contains(&"added red".to_string()), "{lines:?}");
+        assert!(lines.contains(&"added rgb(255, 0, 0)".to_string()), "{lines:?}");
         assert!(lines.contains(&"removed rgb(0, 0, 0)".to_string()), "{lines:?}");
     }
 
@@ -2437,9 +2437,29 @@ mod tests {
             "rebuild.js",
         ).unwrap();
         let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
-        assert!(lines.contains(&"one green".to_string()), "{lines:?}");
-        assert!(lines.contains(&"two red".to_string()), "{lines:?}");
-        assert!(lines.contains(&"three blue 0".to_string()), "{lines:?}");
+        assert!(lines.contains(&"one rgb(0, 128, 0)".to_string()), "{lines:?}");
+        assert!(lines.contains(&"two rgb(255, 0, 0)".to_string()), "{lines:?}");
+        assert!(lines.contains(&"three rgb(0, 0, 255) 0".to_string()), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn computed_style_resolves_colors_lengths_and_inheritance() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(
+            "<html><head><style>#a { color: red; font-size: 2em; width: 3em }</style></head><body><div id='a'><span id='b'>x</span></div></body></html>",
+            "https://example.test/",
+        ).await.unwrap();
+        browser.evaluate_script(
+            "var a = getComputedStyle(document.getElementById('a')); var b = getComputedStyle(document.getElementById('b'));\
+             console.log('resolved ' + a.color + ' ' + a.fontSize + ' ' + a.width + ' ' + b.color + ' ' + b.fontSize);",
+            "resolved.js",
+        ).unwrap();
+        let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(lines.contains(&"resolved rgb(255, 0, 0) 32px 48px rgb(255, 0, 0) 32px".to_string()), "{lines:?}");
     }
 
     #[tokio::test]
@@ -2459,7 +2479,7 @@ mod tests {
             "computed.js",
         ).unwrap();
         let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
-        assert!(lines.contains(&"cs red inline-block 50px red rgb(0, 0, 0) block".to_string()), "{lines:?}");
+        assert!(lines.contains(&"cs rgb(255, 0, 0) inline-block 50px rgb(255, 0, 0) rgb(0, 0, 0) block".to_string()), "{lines:?}");
     }
 
     #[tokio::test]

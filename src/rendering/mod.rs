@@ -475,6 +475,12 @@ impl LayoutService {
     /// value, `!important` first), in CSS text, laying the page out again first
     /// if it changed. `None` when no rule sets it.
     pub fn declared(&self, node: usize, property: &str) -> Option<String> {
+        self.cascade_value(node, property).map(|value| value.css_text())
+    }
+
+    /// The value the page's rules give an element for a property, `!important`
+    /// first, laying the page out again first if it changed.
+    fn cascade_value(&self, node: usize, property: &str) -> Option<crate::css::values::Value> {
         if self.dirty.get() || self.current.borrow().is_none() {
             self.relayout();
         }
@@ -485,7 +491,29 @@ impl LayoutService {
             .rev()
             .find(|d| d.property == property && d.important)
             .or_else(|| declarations.iter().rev().find(|d| d.property == property))
-            .map(|d| d.value.css_text())
+            .map(|d| d.value.clone())
+    }
+
+    /// The resolved value of a property the page declares for an element, in
+    /// the form `getComputedStyle` reports: named colors as `rgb()`, `em` and
+    /// `rem` lengths in pixels, and `currentcolor` as the element's color.
+    /// `None` when no rule sets the property (or it is `inherit`).
+    pub fn computed_text(&self, node: usize, property: &str) -> Option<String> {
+        use crate::css::values::{Color, Unit, Value};
+        let value = self.cascade_value(node, property)?;
+        let color_property = matches!(property, "color" | "background-color" | "border-color" | "outline-color");
+        Some(match value {
+            Value::Keyword(ref keyword) if keyword.eq_ignore_ascii_case("inherit") => return None,
+            Value::Keyword(ref keyword) if keyword.eq_ignore_ascii_case("currentcolor") && property != "color" => {
+                self.computed_text(node, "color").unwrap_or_else(|| "rgb(0, 0, 0)".to_string())
+            }
+            Value::Keyword(ref keyword) if color_property && Color::from_named(keyword).is_some() => {
+                Value::Color(Color::from_named(keyword)?).css_text()
+            }
+            Value::Length(number, Unit::Em) => format!("{}px", number * 16.0),
+            Value::Length(number, Unit::Rem) => format!("{}px", number * 16.0),
+            other => other.css_text(),
+        })
     }
 
     /// The border box `(x, y, width, height)` of an element in the current

@@ -955,7 +955,7 @@ impl DocumentHost {
             NOTHING => Ok(Value::Undefined),
             DECLARED => {
                 let property = string_argument(args, 0)?;
-                Ok(match self.layout.as_ref().and_then(|layout| layout.declared(id, &property)) {
+                Ok(match self.layout.as_ref().and_then(|layout| layout.computed_text(id, &property)) {
                     Some(text) => Value::String(text),
                     None => Value::Undefined,
                 })

@@ -548,7 +548,7 @@
   // The properties `getComputedStyle` reports. A declared value comes from the
   // page's cascade; an inherited property the element does not declare takes its
   // parent's; anything else falls back to its initial value.
-  var COMPUTED_INHERITED = { color: 1, 'font-size': 1, 'font-family': 1, 'font-weight': 1, 'line-height': 1, visibility: 1, direction: 1, cursor: 1 };
+  var COMPUTED_INHERITED = { color: 1, 'font-size': 1, 'font-family': 1, 'font-weight': 1, 'font-style': 1, 'line-height': 1, 'letter-spacing': 1, 'text-align': 1, 'text-transform': 1, 'white-space': 1, 'word-spacing': 1, 'list-style-type': 1, visibility: 1, direction: 1, cursor: 1 };
   var COMPUTED_INITIAL = {
     display: 'inline', position: 'static', visibility: 'visible', opacity: '1', 'z-index': 'auto',
     'background-color': 'rgba(0, 0, 0, 0)', color: 'rgb(0, 0, 0)', 'font-size': '16px', 'font-family': 'serif',
