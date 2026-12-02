@@ -59,6 +59,7 @@ const FETCH_HEADER: u32 = FIRST + 33;
 const FETCH_BODY: u32 = FIRST + 34;
 const FRAME_SEND: u32 = FIRST + 36;
 const FETCH_SEND: u32 = FIRST + 35;
+const FETCH_TAKE_BODY: u32 = FIRST + 37;
 
 /// What the page reaches through the host: its requests to the browser,
 /// waiting for the embedder, and the cookie jar.
@@ -131,11 +132,6 @@ impl WebHost {
 
 fn type_error(message: &str) -> Value {
     Value::String(format!("TypeError: {message}"))
-}
-
-/// Bytes from their hex text (what the page sends request bodies as).
-fn unhex(text: &str) -> Vec<u8> {
-    text.as_bytes().chunks(2).filter_map(|pair| std::str::from_utf8(pair).ok().and_then(|h| u8::from_str_radix(h, 16).ok())).collect()
 }
 
 /// The bytes behind a typed array, `DataView` or `ArrayBuffer`.
@@ -242,6 +238,7 @@ pub(super) fn install(realm: &mut Realm) {
         (FETCH_START, "__celeris_fetch_start", 4),
         (FETCH_HEADER, "__celeris_fetch_header", 3),
         (FETCH_BODY, "__celeris_fetch_body", 2),
+        (FETCH_TAKE_BODY, "__celeris_fetch_take_body", 1),
         (FETCH_SEND, "__celeris_fetch_send", 1),
         (FRAME_SEND, "__celeris_frame_send", 2),
         (FETCH_POLL, "__celeris_fetch_poll", 0),
@@ -380,7 +377,8 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             Ok(Value::Undefined)
         }
         FETCH_BODY => {
-            host.fetches.borrow_mut().body(int_arg(args, 0), unhex(&text(1).unwrap_or_default()));
+            let body = bytes_of(args.get(1), heap).unwrap_or_default();
+            host.fetches.borrow_mut().body(int_arg(args, 0), body);
             Ok(Value::Undefined)
         }
         FRAME_SEND => {
@@ -392,6 +390,10 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             Ok(Value::Undefined)
         }
         FETCH_POLL => Ok(Value::String(host.fetches.borrow().poll_json())),
+        FETCH_TAKE_BODY => {
+            let bytes = host.fetches.borrow().take_body(int_arg(args, 0));
+            Ok(uint8_array(bytes, heap))
+        }
         ZLIB_CLOSE => {
             host.zlib.borrow_mut().close(int_arg(args, 0));
             Ok(Value::Undefined)

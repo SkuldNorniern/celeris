@@ -937,6 +937,23 @@ fn fetch_answers_with_a_response_whose_body_is_a_stream() {
 }
 
 #[test]
+fn a_ten_megabyte_data_url_body_reaches_the_page_as_bytes() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var size = 10 * 1024 * 1024;
+var url = 'data:application/octet-stream,' + 'a'.repeat(size);
+fetch(url).then(function (response) { return response.arrayBuffer(); }).then(function (buffer) {
+  var view = new Uint8Array(buffer);
+  console.log('bytes ' + buffer.byteLength + ' ' + view[0] + ' ' + view[size - 1]);
+}, function (e) { console.log('fetch failed ' + e); });"##,
+            "big.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "bytes 10485760 97 97");
+}
+
 fn blobs_files_and_form_data_hold_their_bytes() {
     let (mut engine, _root, rx) = secure_fixture();
     engine

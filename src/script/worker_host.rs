@@ -281,13 +281,15 @@ pub struct Fetches {
     tx: Sender<Reported>,
     rx: Receiver<Reported>,
     results: RefCell<Vec<Reported>>,
+    /// Response bodies waiting for the page to take them as bytes.
+    bodies: RefCell<BTreeMap<u32, Vec<u8>>>,
     building: BTreeMap<u32, OutgoingRequest>,
 }
 
 impl Default for Fetches {
     fn default() -> Self {
         let (tx, rx) = channel();
-        Self { next: 0, network: None, tx, rx, results: RefCell::new(Vec::new()), building: BTreeMap::new() }
+        Self { next: 0, network: None, tx, rx, results: RefCell::new(Vec::new()), bodies: RefCell::new(BTreeMap::new()), building: BTreeMap::new() }
     }
 }
 
@@ -354,15 +356,15 @@ impl Fetches {
         let items: Vec<String> = results
             .into_iter()
             .map(|(id, result)| match result {
-                Ok(outcome) => {
-                    let hex: String = outcome.body.iter().map(|b| format!("{b:02x}")).collect();
+                Ok(mut outcome) => {
+                    self.bodies.borrow_mut().insert(id, std::mem::take(&mut outcome.body));
                     let headers: Vec<String> = outcome
                         .headers
                         .iter()
                         .map(|(name, value)| format!("[{},{}]", json_string(name), json_string(value)))
                         .collect();
                     format!(
-                        "{{\"id\":{id},\"status\":{},\"statusText\":{},\"url\":{},\"redirected\":{},\"headers\":[{}],\"body\":\"{hex}\"}}",
+                        "{{\"id\":{id},\"status\":{},\"statusText\":{},\"url\":{},\"redirected\":{},\"headers\":[{}]}}",
                         outcome.status,
                         json_string(&outcome.status_text),
                         json_string(&outcome.url),
@@ -374,6 +376,11 @@ impl Fetches {
             })
             .collect();
         format!("[{}]", items.join(","))
+    }
+
+    /// The response body of a finished request, as bytes; taken once.
+    pub fn take_body(&self, id: u32) -> Vec<u8> {
+        self.bodies.borrow_mut().remove(&id).unwrap_or_default()
     }
 }
 

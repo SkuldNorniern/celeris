@@ -412,10 +412,7 @@
   var waiting = {};
 
   function bytesToResponseData(outcome) {
-    var hex = outcome.body;
-    var out = new Uint8Array(hex.length / 2);
-    for (var i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
-    return out;
+    return __celeris_fetch_take_body(outcome.id);
   }
 
   function networkError(message) {
@@ -444,7 +441,7 @@
         var id = __celeris_fetch_start(request.url, request.method, request.redirect !== 'manual', request.credentials !== 'omit');
         state.id = id;
         headers.forEach(function (value, name) { __celeris_fetch_header(id, name, value); });
-        if (encoded) __celeris_fetch_body(id, bytesToHex(encoded.bytes));
+        if (encoded) __celeris_fetch_body(id, encoded.bytes);
         waiting[id] = {
           url: request.url,
           cross: cross,
