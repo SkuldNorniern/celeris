@@ -446,6 +446,7 @@
         headers.forEach(function (value, name) { __celeris_fetch_header(id, name, value); });
         if (encoded) __celeris_fetch_body(id, bytesToHex(encoded.bytes));
         waiting[id] = {
+          url: request.url,
           cross: cross,
           origin: origin,
           mode: request.mode,
