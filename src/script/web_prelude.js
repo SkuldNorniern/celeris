@@ -1350,6 +1350,41 @@
 
   // Insertion and removal drive the connected and disconnected callbacks.
   var nodeProto = window.Node.prototype;
+  // ---- Scripts inserted after load ------------------------------------------------
+  // A <script src> appended once the page is complete runs as a classic script: its
+  // text is fetched, evaluated as a global script, then `load` (or `error`) fires on the
+  // element, which is how webpack-style loaders wait for chunks. The scripts created
+  // before load are run by the host once the page's scripts have run.
+  function runInsertedScript(element) {
+    var src = element.getAttribute('src');
+    if (!src || element.__celerisRan) return;
+    element.__celerisRan = true;
+    function notify(type, event) {
+      try { element.dispatchEvent(event); } catch (e) { /* listeners are the page's */ }
+      var handler = type === 'load' ? element.onload : element.onerror;
+      if (typeof handler === 'function') handler.call(element, event);
+    }
+    fetch(src).then(function (response) {
+      if (!response.ok) throw new Error('script ' + src + ' returned ' + response.status);
+      return response.text();
+    }).then(function (text) {
+      (new Function(text)).call(window);
+      notify('load', new Event('load'));
+    }, function (error) {
+      console.error('Failed to load script ' + src + ': ' + error);
+      notify('error', new Event('error'));
+    }).catch(function (error) {
+      console.error('Uncaught error in script ' + src + ': ' + error);
+    });
+  }
+  var appendToNode = nodeProto.appendChild;
+  nodeProto.appendChild = function (child) {
+    var result = appendToNode.apply(this, arguments);
+    if (child && child.nodeType === 1 && child.tagName && child.tagName.toUpperCase() === 'SCRIPT' && document.readyState === 'complete') {
+      runInsertedScript(child);
+    }
+    return result;
+  };
   // ---- Tree position ---------------------------------------------------------
   // compareDocumentPosition and friends, for every node kind: a node's chain of
   // ancestors (root first) gives its place in the tree.

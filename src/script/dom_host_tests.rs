@@ -1262,3 +1262,33 @@ Bf().then(function () { console.log('bf resolved'); }, function (x) { console.lo
     }
     assert!(seen.contains(&"bf done 5".to_string()), "{seen:?}");
 }
+
+#[test]
+fn a_script_appended_after_load_runs_and_fires_load() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"setTimeout(function () {
+  console.log('state ' + document.readyState);
+  var s = document.createElement('script');
+  s.src = 'data:application/javascript,console.log("dyn ran")';
+  s.onload = function () { console.log('dyn load'); };
+  document.body.appendChild(s);
+}, 30);"##,
+            "dyn.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut seen = Vec::new();
+    while std::time::Instant::now() < end && !seen.iter().any(|m: &String| m == "dyn load") {
+        engine.pump_due();
+        for (_, m) in rx.try_iter() {
+            seen.push(m);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(seen.contains(&"state complete".to_string()), "{seen:?}");
+    assert!(seen.contains(&"dyn ran".to_string()), "{seen:?}");
+    assert!(seen.contains(&"dyn load".to_string()), "{seen:?}");
+}
