@@ -551,7 +551,7 @@ impl Browser {
                 PageScript::Inline { .. } => None,
             });
             let style_urls = sources.iter().filter_map(|source| match source {
-                CssSource::External(href, _) => Some(href.as_str()),
+                CssSource::External(href, _, _) => Some(href.as_str()),
                 CssSource::Inline(..) => None,
             });
             for reference in script_urls.chain(style_urls) {
@@ -606,11 +606,11 @@ impl Browser {
         debug!(target: "browser", "Found root node with {} children", root.children().len());
 
         // Parse CSS
-        let stylesheet = self.load_stylesheets(&*root, base_uri.as_ref(), &mut prefetch).await;
+        let sheets = self.load_stylesheets(&*root, base_uri.as_ref(), &mut prefetch).await;
         drop(prefetch);
-        log::info!(target: "browser", "Loaded stylesheet with {} rules", stylesheet.rules().len());
+        log::info!(target: "browser", "Loaded stylesheets with {} rules", sheets.iter().map(|s| s.rules.len()).sum::<usize>());
         drop(root);
-        layout.set_stylesheet(stylesheet);
+        layout.set_sheets(sheets);
         layout.mark_dirty();
         self.page = Some(Page {
             root: std::rc::Rc::clone(&shared_dom_root),
@@ -1309,10 +1309,10 @@ impl Browser {
         root: &dom::Node,
         base_uri: Option<&crate::networking::Uri>,
         prefetch: &mut prefetch::Prefetch,
-    ) -> css::StyleSheet {
+    ) -> Vec<rendering::SheetEntry> {
         const CSS_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-        let mut stylesheet = css::StyleSheet::new();
+        let mut entries: Vec<rendering::SheetEntry> = Vec::new();
         let mut css_sources = Vec::new();
         let page_has_shadow = rendering::shadow::has_shadow_root_in(root);
 
@@ -1322,14 +1322,15 @@ impl Browser {
 
         for source in css_sources {
             match source {
-                CssSource::Inline(css, scope) => {
+                CssSource::Inline(css, scope, owner) => {
+                    entries.push(rendering::SheetEntry { owner, key: css.clone(), rules: Vec::new() });
                     log::debug!(target: "browser", "Parsing inline CSS ({} chars)", css.len());
                     let mut parser = css::parser::CssParser::new(css.clone());
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse())) {
                         Ok(parsed) => {
                             log::debug!(target: "browser", "Parsed {} CSS rules from inline styles", parsed.rules().len());
                             for rule in rendering::shadow::stylesheet_rules(parsed.rules(), scope, page_has_shadow) {
-                                stylesheet.add_rule(rule);
+                                if let Some(entry) = entries.last_mut() { entry.rules.push(rule); }
                             }
                         }
                         Err(e) => {
@@ -1338,7 +1339,8 @@ impl Browser {
                         }
                     }
                 }
-                CssSource::External(href, scope) => {
+                CssSource::External(href, scope, owner) => {
+                    entries.push(rendering::SheetEntry { owner, key: href.clone(), rules: Vec::new() });
                     let Some(base) = base_uri else { continue };
                     let resolved = match base.resolve_reference(&href) {
                         Ok(r) => r,
@@ -1374,7 +1376,7 @@ impl Browser {
                         Ok(parsed) => {
                             log::debug!(target: "browser", "Parsed {} CSS rules from {}", parsed.rules().len(), resolved);
                             for rule in rendering::shadow::stylesheet_rules(parsed.rules(), scope, page_has_shadow) {
-                                stylesheet.add_rule(rule);
+                                if let Some(entry) = entries.last_mut() { entry.rules.push(rule); }
                             }
                         }
                         Err(e) => {
@@ -1386,7 +1388,7 @@ impl Browser {
             }
         }
 
-        stylesheet
+        entries
     }
 
     fn collect_css_sources(&self, node: &dom::Node, sources: &mut Vec<CssSource>) {
@@ -1403,7 +1405,7 @@ impl Browser {
                 if tag_name.eq_ignore_ascii_case("style") {
                     if let Some(text_node) = node.children().first() {
                         if let dom::NodeType::Text(css) = text_node.node_type() {
-                            sources.push(CssSource::Inline(css.clone(), scope));
+                            sources.push(CssSource::Inline(css.clone(), scope, node.id()));
                         }
                     }
                 }
@@ -1419,7 +1421,7 @@ impl Browser {
                         });
                     if is_stylesheet {
                         if let Some(href) = attributes.iter().find(|a| a.name.eq_ignore_ascii_case("href")) {
-                            sources.push(CssSource::External(href.value.clone(), scope));
+                            sources.push(CssSource::External(href.value.clone(), scope, node.id()));
                         }
                     }
                 }
@@ -1436,8 +1438,8 @@ impl Browser {
 
 enum CssSource {
     /// Inline CSS, and the shadow root it is scoped to, if any.
-    Inline(String, Option<usize>),
-    External(String, Option<usize>),
+    Inline(String, Option<usize>, usize),
+    External(String, Option<usize>, usize),
 }
 
 #[cfg(test)]
@@ -2365,6 +2367,29 @@ mod tests {
         let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
         assert!(lines.contains(&"before blue 1".to_string()), "{lines:?}");
         assert!(lines.contains(&"after green 1 #p { color: green }".to_string()), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn style_elements_added_and_removed_at_runtime_change_the_page() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(
+            "<html><body><p id='p'>x</p></body></html>",
+            "https://example.test/",
+        ).await.unwrap();
+        browser.evaluate_script(
+            "var style = document.createElement('style'); style.textContent = '#p { color: red }'; document.body.appendChild(style);\
+             console.log('added ' + getComputedStyle(document.getElementById('p')).color);\
+             style.parentNode.removeChild(style);\
+             console.log('removed ' + getComputedStyle(document.getElementById('p')).color);",
+            "runtime-style.js",
+        ).unwrap();
+        let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(lines.contains(&"added red".to_string()), "{lines:?}");
+        assert!(lines.contains(&"removed rgb(0, 0, 0)".to_string()), "{lines:?}");
     }
 
     #[tokio::test]

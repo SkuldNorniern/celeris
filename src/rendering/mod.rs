@@ -304,8 +304,59 @@ pub struct LayoutService {
     current: std::cell::RefCell<Option<DisplayList>>,
     /// The declarations that applied to each element in the last layout.
     cascade: std::cell::RefCell<crate::css::style::Cascade>,
-    /// The page's own rules, before any adopted sheet's.
-    base: std::cell::RefCell<Vec<crate::css::rules::Rule>>,
+    /// The page's own sheets, in document order.
+    sheets: std::cell::RefCell<Vec<SheetEntry>>,
+    /// The rules adopted sheets add, after the page's own.
+    adopted: std::cell::RefCell<Vec<crate::css::rules::Rule>>,
+}
+
+/// One of the page's own stylesheets: the `<style>` or `<link>` element it
+/// came from, the text it is keyed by (the style's text, or the link's href),
+/// and its rules.
+#[derive(Clone)]
+pub struct SheetEntry {
+    pub owner: usize,
+    pub key: String,
+    pub rules: Vec<crate::css::rules::Rule>,
+}
+
+/// Parses CSS text into its rules (none if the parser fails).
+fn parse_css(text: &str) -> Vec<crate::css::rules::Rule> {
+    let mut parser = crate::css::parser::CssParser::new(text.to_string());
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse())) {
+        Ok(parsed) => parsed.rules().to_vec(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The `<style>` elements (keyed by their text) and `<link rel=stylesheet>`
+/// elements (keyed by their href) under `node`, in document order, as
+/// `(element, key, is_style)`.
+fn collect_sheet_nodes(node: &crate::dom::Node, out: &mut Vec<(usize, String, bool)>) {
+    if let crate::dom::NodeType::Element { tag_name, attributes, .. } = node.node_type() {
+        if tag_name.eq_ignore_ascii_case("style") {
+            let text: String = node
+                .children()
+                .iter()
+                .filter_map(|child| match child.node_type() {
+                    crate::dom::NodeType::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            out.push((node.id(), text, true));
+        } else if tag_name.eq_ignore_ascii_case("link") {
+            let stylesheet = attributes.iter().any(|a| {
+                a.name.eq_ignore_ascii_case("rel")
+                    && a.value.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet"))
+            });
+            if let Some(href) = attributes.iter().find(|a| a.name.eq_ignore_ascii_case("href")).filter(|_| stylesheet) {
+                out.push((node.id(), href.value.clone(), false));
+            }
+        }
+    }
+    for child in node.children() {
+        collect_sheet_nodes(child, out);
+    }
 }
 
 impl LayoutService {
@@ -327,35 +378,65 @@ impl LayoutService {
             dirty: std::cell::Cell::new(true),
             current: std::cell::RefCell::new(None),
             cascade: std::cell::RefCell::new(Default::default()),
-            base: std::cell::RefCell::new(Vec::new()),
+            sheets: std::cell::RefCell::new(Vec::new()),
+            adopted: std::cell::RefCell::new(Vec::new()),
         })
     }
 
-    /// Sets the page's own stylesheet (from its `<style>` and `<link>` elements).
-    /// Adopted sheets apply after it.
-    pub fn set_stylesheet(&self, sheet: crate::css::StyleSheet) {
-        *self.base.borrow_mut() = sheet.rules().to_vec();
+    /// Sets the page's own sheets (its `<style>` and `<link>` elements, in
+    /// document order). Adopted sheets apply after them.
+    pub fn set_sheets(&self, sheets: Vec<SheetEntry>) {
+        *self.sheets.borrow_mut() = sheets;
+        self.rebuild_styles();
+    }
+
+    /// Replaces the rules adopted sheets add (the CSS text of every adopted
+    /// sheet, in order). Returns how many rules the adopted CSS has.
+    pub fn set_adopted_css(&self, text: &str) -> usize {
+        let parsed = parse_css(text);
+        let count = parsed.len();
+        *self.adopted.borrow_mut() = parsed;
+        self.rebuild_styles();
+        count
+    }
+
+    /// Rebuilds the page's rules from its sheets in order, then the adopted rules.
+    fn rebuild_styles(&self) {
+        let mut sheet = crate::css::StyleSheet::new();
+        for entry in self.sheets.borrow().iter() {
+            for rule in &entry.rules {
+                sheet.add_rule(rule.clone());
+            }
+        }
+        for rule in self.adopted.borrow().iter() {
+            sheet.add_rule(rule.clone());
+        }
         *self.styles.borrow_mut() = crate::css::style::StyleEngine::new(sheet);
         self.mark_dirty();
     }
 
-    /// Replaces the rules adopted sheets add: the page's stylesheet is rebuilt
-    /// from its own rules followed by these (CSS text of every adopted sheet,
-    /// in order). Returns how many rules the adopted CSS has.
-    pub fn set_adopted_css(&self, text: &str) -> usize {
-        let mut parser = crate::css::parser::CssParser::new(text.to_string());
-        let parsed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse())) {
-            Ok(parsed) => parsed.rules().to_vec(),
-            Err(_) => Vec::new(),
-        };
-        let count = parsed.len();
-        let mut sheet = crate::css::StyleSheet::new();
-        for rule in self.base.borrow().iter().cloned().chain(parsed) {
-            sheet.add_rule(rule);
+    /// Brings the sheets up to date with the DOM: `<style>` elements inserted
+    /// or changed since the last layout are parsed, removed ones are dropped,
+    /// and `<link>` sheets keep what was loaded for them. The rules are rebuilt
+    /// in document order only when a sheet changed.
+    fn refresh_sheets(&self) {
+        let mut found = Vec::new();
+        collect_sheet_nodes(&self.root.borrow(), &mut found);
+        let previous = std::mem::take(&mut *self.sheets.borrow_mut());
+        let mut next = Vec::new();
+        for (owner, key, is_style) in found {
+            match previous.iter().position(|entry| entry.owner == owner && entry.key == key) {
+                Some(index) => next.push(previous[index].clone()),
+                None if is_style => next.push(SheetEntry { owner, rules: parse_css(&key), key }),
+                None => {}
+            }
         }
-        *self.styles.borrow_mut() = crate::css::style::StyleEngine::new(sheet);
-        self.mark_dirty();
-        count
+        let changed = next.len() != previous.len()
+            || next.iter().zip(previous.iter()).any(|(a, b)| a.owner != b.owner || a.key != b.key);
+        *self.sheets.borrow_mut() = next;
+        if changed {
+            self.rebuild_styles();
+        }
     }
 
     /// Records that the page changed, so the next geometry read lays it out again.
@@ -375,6 +456,7 @@ impl LayoutService {
 
     /// Lays the page out now and keeps the result for geometry reads.
     pub fn relayout(&self) -> DisplayList {
+        self.refresh_sheets();
         let (list, cascade) = {
             let root = self.root.borrow();
             let styles = self.styles.borrow();
