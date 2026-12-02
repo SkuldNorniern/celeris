@@ -2268,6 +2268,44 @@ mod tests {
         assert!(checked(&browser, checkboxes[1]));
     }
 
+    #[cfg(feature = "liora")]
+    #[tokio::test]
+    async fn a_ten_megabyte_network_body_reaches_the_page_as_bytes() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request);
+            let body = vec![b'a'; 10 * 1024 * 1024];
+            write!(stream, "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            stream.write_all(&body).unwrap();
+        });
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let page = format!(
+            "<html><body><script>fetch('http://{address}/big').then(function (r) {{ return r.arrayBuffer(); }}).then(function (b) {{ var v = new Uint8Array(b); console.log('bytes ' + b.byteLength + ' ' + v[0] + ' ' + v[v.length - 1]); }}, function (e) {{ console.log('fetch failed ' + e); }});</script></body></html>"
+        );
+        browser.load_html(&page, &format!("http://{address}/")).await.unwrap();
+        let mut line = String::new();
+        for _ in 0..2000 {
+            browser.pump();
+            if let Ok((level, message)) = rx.try_recv() {
+                if level == "log" && (message.starts_with("bytes") || message.starts_with("fetch failed")) {
+                    line = message;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        server.join().unwrap();
+        assert_eq!(line, "bytes 10485760 97 97");
+    }
+
     #[tokio::test]
     async fn reflow_retains_the_page_without_refetching_or_replaying_scripts() {
         use std::io::{Read, Write};
