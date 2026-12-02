@@ -20,6 +20,7 @@ mod web_host;
 mod indexed_db_host;
 mod worker_host;
 mod watchdog;
+pub(crate) mod profile;
 mod zlib_host;
 pub(crate) mod dom_tree;
 
@@ -325,15 +326,25 @@ mod liora_engine {
 
     impl HostHooks for ConsoleHost {
         fn call(&self, binding: u32, this: &Value, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
-            if binding >= super::web_host::FIRST {
-                return super::web_host::call(&self.web, binding, args, heap);
+            let started = super::profile::enabled().then(std::time::Instant::now);
+            let result = if binding >= super::web_host::FIRST {
+                super::web_host::call(&self.web, binding, args, heap)
+            } else {
+                self.document.as_ref().ok_or_else(|| Value::String("TypeError: document is unavailable".into()))?
+                    .call(binding, this, args, heap)
+            };
+            if let Some(started) = started {
+                super::profile::record(binding, started.elapsed());
+                super::profile::report_if_due(super::profile::label);
             }
-            self.document.as_ref().ok_or_else(|| Value::String("TypeError: document is unavailable".into()))?
-                .call(binding, this, args, heap)
+            result
         }
 
         fn print(&self, args: &[&str]) {
             let message = args.join(" ");
+            if super::profile::enabled() {
+                super::profile::record(super::profile::CONSOLE, std::time::Duration::ZERO);
+            }
             log::info!(target: "console", "{}", message);
             if let Some(console) = &self.console {
                 let _ = console.send(("log".to_string(), message));
@@ -538,7 +549,15 @@ mod liora_engine {
             self.watch.end();
             let took = started.elapsed();
             if source.len() >= LARGE_SCRIPT {
-                log::info!(target: "javascript", "ran {origin} ({} KB) in {} ms", source.len() / 1024, took.as_millis());
+                // Under profiling, parsing alone is timed too (the script is parsed a second time for this).
+                let parse = if super::profile::enabled() {
+                    let parsing = std::time::Instant::now();
+                    let _ = liora::frontend::Parser::new(source).parse();
+                    parsing.elapsed().as_millis()
+                } else {
+                    0
+                };
+                log::info!(target: "javascript", "ran {origin} ({} KB) in {} ms, parse alone {} ms", source.len() / 1024, took.as_millis(), parse);
             }
             self.dispatch_rejections();
             result

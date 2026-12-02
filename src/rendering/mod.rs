@@ -469,6 +469,9 @@ impl LayoutService {
 
     /// Records that the page changed, so the next geometry read lays it out again.
     pub fn mark_dirty(&self) {
+        if crate::script::profile::enabled() {
+            crate::script::profile::record(crate::script::profile::DIRTY, std::time::Duration::ZERO);
+        }
         self.dirty.set(true);
     }
 
@@ -484,6 +487,15 @@ impl LayoutService {
 
     /// Lays the page out now and keeps the result for geometry reads.
     pub fn relayout(&self) -> DisplayList {
+        let started = crate::script::profile::enabled().then(std::time::Instant::now);
+        let list = self.relayout_now();
+        if let Some(started) = started {
+            crate::script::profile::record(crate::script::profile::LAYOUT, started.elapsed());
+        }
+        list
+    }
+
+    fn relayout_now(&self) -> DisplayList {
         self.refresh_sheets();
         let (list, cascade) = {
             let root = self.root.borrow();
