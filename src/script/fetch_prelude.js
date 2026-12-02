@@ -4,9 +4,7 @@
 // the CORS response headers, and reports the outcome in page terms.
 (function () {
   function bytesToHex(bytes) {
-    var out = '';
-    for (var i = 0; i < bytes.length; i++) out += ('0' + bytes[i].toString(16)).slice(-2);
-    return out;
+    return __celeris_hex_encode(bytes);
   }
 
   function bytesOf(value) {
@@ -185,13 +183,12 @@
     this.__read(blob, function (bytes) { return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength); });
   };
   FileReader.prototype.readAsBinaryString = function (blob) {
-    this.__read(blob, function (bytes) { return Array.prototype.map.call(bytes, function (b) { return String.fromCharCode(b); }).join(''); });
+    this.__read(blob, function (bytes) { return __celeris_latin1_encode(bytes); });
   };
   FileReader.prototype.readAsDataURL = function (blob) {
     this.__read(blob, function (bytes) {
       var type = blob.type || 'application/octet-stream';
-      var binary = Array.prototype.map.call(bytes, function (b) { return String.fromCharCode(b); }).join('');
-      return 'data:' + type + ';base64,' + btoa(binary);
+      return 'data:' + type + ';base64,' + __celeris_base64_encode(bytes);
     });
   };
   FileReader.prototype.abort = function () {

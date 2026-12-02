@@ -1095,3 +1095,24 @@ console.log('big ' + enc.length + ' ' + back.length + ' ' + back.charCodeAt(1234
     assert_eq!(next_log_while_pumping(&mut engine, &rx), "b64 AQID 3");
     assert_eq!(next_log_while_pumping(&mut engine, &rx), "big 13981016 10485760 200");
 }
+
+#[test]
+fn a_ten_megabyte_blob_reads_as_data_url_and_binary_string() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var blob = new Blob([new Uint8Array(10 * 1024 * 1024).fill(65)], { type: 'text/plain' });
+var fr = new FileReader();
+fr.onload = function () {
+  var url = fr.result;
+  var fr2 = new FileReader();
+  fr2.onload = function () { console.log('blob ' + url.slice(0, 22) + ' ' + url.length + ' ' + fr2.result.length + ' ' + fr2.result.charCodeAt(5)); };
+  fr2.readAsBinaryString(blob);
+};
+fr.readAsDataURL(blob);"##,
+            "blob-big.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "blob data:text/plain;base64 13981039 10485760 65");
+}
