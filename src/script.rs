@@ -303,6 +303,8 @@ mod liora_engine {
     /// Time one pump may spend running tasks; the rest waits for the next tick.
     const TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
     /// A task that runs longer than this is reported (the watchdog).
+    /// Scripts at least this long have their parse-and-run time logged.
+    const LARGE_SCRIPT: usize = 100 * 1024;
     const LONG_TASK: std::time::Duration = std::time::Duration::from_millis(200);
 
     /// A realm whose global object is also `window`, `self` and friends.
@@ -499,6 +501,7 @@ mod liora_engine {
             };
             // A realm runs page code on the interpreter only. Every script runs under the
             // watchdog, so a runaway one is cancelled and named by its origin.
+            let started = std::time::Instant::now();
             self.watch.begin();
             // Named, so an error thrown by this script's code can be traced to its URL.
             let result = self
@@ -511,6 +514,10 @@ mod liora_engine {
                 }
             }
             self.watch.end();
+            let took = started.elapsed();
+            if source.len() >= LARGE_SCRIPT {
+                log::info!(target: "javascript", "ran {origin} ({} KB) in {} ms", source.len() / 1024, took.as_millis());
+            }
             self.dispatch_rejections();
             result
         }
