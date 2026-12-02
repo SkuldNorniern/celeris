@@ -1116,3 +1116,40 @@ fr.readAsDataURL(blob);"##,
     engine.dom_content_loaded().unwrap();
     assert_eq!(next_log_while_pumping(&mut engine, &rx), "blob data:text/plain;base64 13981039 10485760 65");
 }
+
+#[test]
+fn compare_document_position_covers_every_node_kind() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var host = document.getElementById('root');
+var a = document.createElement('p'), b = document.createElement('span'), t = document.createTextNode('x'), c = document.createComment('c');
+host.appendChild(a); a.appendChild(b); host.appendChild(t); host.appendChild(c);
+var lone = document.createElement('div');
+console.log('pos doc-root ' + document.compareDocumentPosition(host));
+console.log('pos a-b ' + a.compareDocumentPosition(b) + ' b-a ' + b.compareDocumentPosition(a));
+console.log('pos a-t ' + a.compareDocumentPosition(t) + ' t-c ' + t.compareDocumentPosition(c));
+console.log('pos lone ' + (lone.compareDocumentPosition(a) & 1) + ' ' + (a.compareDocumentPosition(lone) & 1));
+console.log('pos text-self ' + t.compareDocumentPosition(t));
+console.log('contains ' + host.contains(b) + ' ' + b.contains(host) + ' ' + host.contains(host));
+console.log('root ' + (b.getRootNode() === document) + ' ' + (lone.getRootNode() === lone));
+console.log('equal ' + a.isEqualNode(a.cloneNode(true)) + ' ' + a.isEqualNode(b) + ' ' + t.isEqualNode(document.createTextNode('x')));
+console.log('same ' + a.isSameNode(a) + ' ' + a.isSameNode(b));"##,
+            "tree.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..9 {
+        seen.push(next_log_while_pumping(&mut engine, &rx));
+    }
+    assert!(seen.contains(&"pos doc-root 20".to_string()), "{seen:?}");
+    assert!(seen.contains(&"pos a-b 20 b-a 10".to_string()), "{seen:?}");
+    assert!(seen.contains(&"pos a-t 4 t-c 4".to_string()), "{seen:?}");
+    assert!(seen.contains(&"pos lone 1 1".to_string()), "{seen:?}");
+    assert!(seen.contains(&"pos text-self 0".to_string()), "{seen:?}");
+    assert!(seen.contains(&"contains true false true".to_string()), "{seen:?}");
+    assert!(seen.contains(&"root true true".to_string()), "{seen:?}");
+    assert!(seen.contains(&"equal true false true".to_string()), "{seen:?}");
+    assert!(seen.contains(&"same true false".to_string()), "{seen:?}");
+}

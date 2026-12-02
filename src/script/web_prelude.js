@@ -1350,6 +1350,75 @@
 
   // Insertion and removal drive the connected and disconnected callbacks.
   var nodeProto = window.Node.prototype;
+  // ---- Tree position ---------------------------------------------------------
+  // compareDocumentPosition and friends, for every node kind: a node's chain of
+  // ancestors (root first) gives its place in the tree.
+  var POSITION = { DISCONNECTED: 1, PRECEDING: 2, FOLLOWING: 4, CONTAINS: 8, CONTAINED_BY: 16, IMPLEMENTATION_SPECIFIC: 32 };
+  var treeIds = new WeakMap();
+  var treeCounter = 0;
+  function ancestorChain(node) {
+    var chain = [];
+    for (var n = node; n; n = n.parentNode) chain.unshift(n);
+    return chain;
+  }
+  function indexIn(parent, child) {
+    var kids = parent.childNodes;
+    for (var i = 0; i < kids.length; i++) if (kids[i] === child) return i;
+    return -1;
+  }
+  nodeProto.compareDocumentPosition = function (other) {
+    if (other === this) return 0;
+    if (other === null || typeof other !== 'object' || typeof other.nodeType !== 'number') {
+      throw new TypeError("Failed to execute 'compareDocumentPosition' on 'Node': parameter 1 is not of type 'Node'.");
+    }
+    var mine = ancestorChain(this), theirs = ancestorChain(other);
+    if (mine[0] !== theirs[0]) {
+      // Different trees: an arbitrary but consistent order, by when each root was first seen.
+      var rootOf = function (n) { if (!treeIds.has(n)) treeIds.set(n, ++treeCounter); return treeIds.get(n); };
+      var before = rootOf(mine[0]) < rootOf(theirs[0]);
+      return POSITION.DISCONNECTED | POSITION.IMPLEMENTATION_SPECIFIC | (before ? POSITION.FOLLOWING : POSITION.PRECEDING);
+    }
+    var shared = 0;
+    while (shared < mine.length && shared < theirs.length && mine[shared] === theirs[shared]) shared++;
+    if (shared === mine.length) return POSITION.CONTAINED_BY | POSITION.FOLLOWING; // other is a descendant of this
+    if (shared === theirs.length) return POSITION.CONTAINS | POSITION.PRECEDING; // other is an ancestor of this
+    var parent = mine[shared - 1];
+    return indexIn(parent, mine[shared]) < indexIn(parent, theirs[shared]) ? POSITION.FOLLOWING : POSITION.PRECEDING;
+  };
+  if (typeof nodeProto.contains !== 'function') nodeProto.contains = function (other) {
+    if (other === null || other === undefined) return false;
+    for (var n = other; n; n = n.parentNode) if (n === this) return true;
+    return false;
+  };
+  nodeProto.isSameNode = function (other) { return other === this; };
+  nodeProto.getRootNode = function () {
+    var n = this;
+    while (n.parentNode) n = n.parentNode;
+    return n;
+  };
+  nodeProto.isEqualNode = function (other) {
+    if (!other || other.nodeType !== this.nodeType || other.nodeName !== this.nodeName) return false;
+    if (this.nodeValue !== other.nodeValue) return false;
+    if (this.nodeType === 1) {
+      var a = this.attributes, b = other.attributes;
+      if (a.length !== b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (other.getAttribute(a[i].name) !== a[i].value) return false;
+      }
+    }
+    var kids = this.childNodes, theirKids = other.childNodes;
+    if (kids.length !== theirKids.length) return false;
+    for (var k = 0; k < kids.length; k++) {
+      if (!kids[k].isEqualNode(theirKids[k])) return false;
+    }
+    return true;
+  };
+  window.Node.DOCUMENT_POSITION_DISCONNECTED = POSITION.DISCONNECTED;
+  window.Node.DOCUMENT_POSITION_PRECEDING = POSITION.PRECEDING;
+  window.Node.DOCUMENT_POSITION_FOLLOWING = POSITION.FOLLOWING;
+  window.Node.DOCUMENT_POSITION_CONTAINS = POSITION.CONTAINS;
+  window.Node.DOCUMENT_POSITION_CONTAINED_BY = POSITION.CONTAINED_BY;
+  window.Node.DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = POSITION.IMPLEMENTATION_SPECIFIC;
   ['appendChild', 'insertBefore', 'replaceChild'].forEach(function (method) {
     var native = nodeProto[method];
     if (typeof native !== 'function') return;
