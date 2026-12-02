@@ -19,6 +19,7 @@ mod dom_host;
 mod web_host;
 mod indexed_db_host;
 mod worker_host;
+mod watchdog;
 mod zlib_host;
 pub(crate) mod dom_tree;
 
@@ -227,6 +228,7 @@ mod liora_engine {
         viewport: (u32, u32),
         web: Rc<WebHost>,
         in_frame: bool,
+        watch: std::sync::Arc<super::watchdog::Watch>,
     }
 
     impl Default for LioraEngine {
@@ -240,6 +242,7 @@ mod liora_engine {
                 url: "about:blank".to_string(),
                 viewport: (1280, 800),
                 web: Rc::new(WebHost::default()),
+                watch: std::sync::Arc::new(super::watchdog::Watch::default()),
             }
         }
     }
@@ -366,11 +369,35 @@ mod liora_engine {
             ran
         }
 
+        /// Logs where a cancelled task stopped, and the registration site it came from.
+        fn report_cancel(&self, origin: &str) {
+            let point = self
+                .realm
+                .last_interrupt()
+                .map(|p| format!("{}:{} (depth {}) in `{}`: {}", p.line, p.column, p.depth, p.function_head, p.snippet))
+                .unwrap_or_default();
+            let task = match self.realm.get_global("__celeris_last_task") {
+                Value::String(text) => text,
+                _ => String::new(),
+            };
+            log::warn!(target: "javascript", "cancelled a {origin} task at {point}; registered at {task}");
+        }
+
         /// Runs `source` as one task, warning when it takes longer than `LONG_TASK`.
         fn run_timed(&mut self, source: &str, origin: &str) -> std::time::Duration {
             let started = std::time::Instant::now();
-            if let Err(error) = self.run_script(source, origin) {
+            self.watch.begin();
+            let result = self.run_script(source, origin);
+            self.watch.end();
+            if let Err(error) = &result {
                 log::warn!(target: "javascript", "{error}");
+                if error.contains("cancel") {
+                    self.report_cancel(origin);
+                }
+            }
+            // A task the watchdog cancelled must not cancel the next one; the embedder's stop stays.
+            if !self.watch.stopped() {
+                self.watch.flag.store(false, std::sync::atomic::Ordering::SeqCst);
             }
             let took = started.elapsed();
             if took > LONG_TASK {
@@ -386,7 +413,11 @@ mod liora_engine {
 
     impl ScriptEngine for LioraEngine {
         fn set_interrupt_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
-            self.realm.set_interrupt_flag(flag.clone());
+            // The realm sees the watchdog's flag, which also follows this embedder flag.
+            self.watch.set_embedder(flag.clone());
+            // The interrupt state follows the embedder's: a stop cleared by the embedder ends.
+            self.watch.flag.store(self.watch.stopped(), std::sync::atomic::Ordering::SeqCst);
+            self.realm.set_interrupt_flag(Some(self.watch.flag.clone()));
             self.interrupt = flag;
         }
 
@@ -394,10 +425,14 @@ mod liora_engine {
             self.document = None;
             self.web.take_requests();
             self.realm = page_realm();
-            self.realm.set_interrupt_flag(self.interrupt.clone());
+            self.realm.set_interrupt_flag(Some(self.watch.flag.clone()));
         }
 
         fn run_script(&mut self, source: &str, origin: &str) -> Result<(), String> {
+            // A stop the embedder asked for applies at once, not at the watchdog's next poll.
+            if self.watch.stopped() {
+                self.watch.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             let host = ConsoleHost {
                 console: self.console.clone(),
                 web: Rc::clone(&self.web),

@@ -1705,6 +1705,23 @@ mod tests {
         assert!(pumps > 1, "the tasks should not all fit in one pump: {pumps} pump(s)");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_runaway_task_is_cancelled_and_the_next_one_runs() {
+        let html = "<html><body><script>setTimeout(function () { while (true) {} }, 5500); setTimeout(function () { console.log('next ran'); }, 6000);</script></body></html>";
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(html, "https://example.test/page").await.unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut ran = false;
+        while std::time::Instant::now() < end && !ran {
+            browser.pump();
+            ran = rx.try_iter().any(|(_, m)| m == "next ran");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ran, "the runaway task was not cancelled, so the next task never ran");
+    }
+
     #[tokio::test]
     async fn scripts_inserted_by_scripts_run_and_fire_load() {
         let base = serve_slow_scripts(std::time::Duration::ZERO);
