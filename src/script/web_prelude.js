@@ -545,30 +545,162 @@
   function camel(name) {
     return name.replace(/-([a-z])/g, function (_, c) { return c.toUpperCase(); });
   }
+  // The properties `getComputedStyle` reports. A declared value comes from the
+  // page's cascade; an inherited property the element does not declare takes its
+  // parent's; anything else falls back to its initial value.
+  var COMPUTED_INHERITED = { color: 1, 'font-size': 1, 'font-family': 1, 'font-weight': 1, 'line-height': 1, visibility: 1, direction: 1, cursor: 1 };
+  var COMPUTED_INITIAL = {
+    display: 'inline', position: 'static', visibility: 'visible', opacity: '1', 'z-index': 'auto',
+    'background-color': 'rgba(0, 0, 0, 0)', color: 'rgb(0, 0, 0)', 'font-size': '16px', 'font-family': 'serif',
+    'font-weight': '400', 'line-height': 'normal', overflow: 'visible', 'overflow-x': 'visible', 'overflow-y': 'visible',
+    transform: 'none', transition: 'all 0s ease 0s 1 normal none running', animation: 'none', direction: 'ltr',
+    'box-sizing': 'content-box', 'pointer-events': 'auto', cursor: 'auto', float: 'none', clear: 'none',
+    top: 'auto', left: 'auto', right: 'auto', bottom: 'auto', width: 'auto', height: 'auto',
+    'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px',
+    'padding-top': '0px', 'padding-bottom': '0px', 'padding-left': '0px', 'padding-right': '0px'
+  };
+  var COMPUTED_KEYS = Object.keys(COMPUTED_INITIAL);
+  function declaredValue(element, property) {
+    if (!element || typeof element.__celerisDeclared !== 'function') return undefined;
+    var value = element.__celerisDeclared(property);
+    return value === undefined || value === '' ? undefined : value;
+  }
+  function computedValue(element, property) {
+    var node = element;
+    while (node && node.nodeType === 1) {
+      var value = declaredValue(node, property);
+      if (value !== undefined) return value;
+      if (!COMPUTED_INHERITED[property]) break;
+      node = node.parentElement;
+    }
+    if (element && (property === 'width' || property === 'height') && element.getBoundingClientRect) {
+      var rect = element.getBoundingClientRect();
+      return (property === 'width' ? rect.width : rect.height) + 'px';
+    }
+    if (element && property === 'display' && element.tagName && /^(div|p|section|article|header|footer|nav|main|ul|ol|li|h[1-6]|table|form|body|html)$/i.test(element.tagName)) return 'block';
+    return COMPUTED_INITIAL[property] !== undefined ? COMPUTED_INITIAL[property] : '';
+  }
   window.getComputedStyle = function (element) {
-    var inline = element && element.style;
     var style = {
       getPropertyValue: function (name) {
         name = String(name);
-        if (name.indexOf('--') === 0) return '';
-        var value = inline ? inline[camel(name)] : '';
-        if (value) return value;
-        if (name === 'display') return element && /^(span|a|b|i|em|strong|img|label|input|button|select|textarea)$/i.test(element.tagName || '') ? 'inline' : 'block';
-        if (name === 'visibility') return 'visible';
-        if (name === 'position') return 'static';
-        if (name === 'opacity') return '1';
-        return '';
+        if (name.indexOf('--') === 0) {
+          var custom = declaredValue(element, name);
+          return custom === undefined ? '' : custom;
+        }
+        var inline = element && element.style ? element.style[camel(name)] : '';
+        if (inline) return inline;
+        return computedValue(element, name);
       }
     };
-    ['display', 'visibility', 'position', 'opacity', 'width', 'height', 'color', 'backgroundColor', 'fontSize', 'fontFamily',
-      'overflow', 'overflowX', 'overflowY', 'transform', 'transition', 'animation', 'zIndex', 'direction', 'boxSizing',
-      'paddingTop', 'paddingBottom', 'paddingLeft', 'paddingRight', 'marginTop', 'marginBottom', 'marginLeft', 'marginRight',
-      'lineHeight', 'top', 'left', 'right', 'bottom', 'pointerEvents', 'cursor'].forEach(function (key) {
-      var dashed = key.replace(/[A-Z]/g, function (c) { return '-' + c.toLowerCase(); });
-      style[key] = style.getPropertyValue(dashed);
+    COMPUTED_KEYS.forEach(function (dashed) {
+      style[camel(dashed)] = style.getPropertyValue(dashed);
     });
     return style;
   };
+
+  // ---- CSSOM ---------------------------------------------------------------------
+  // A sheet keeps the CSS text it was given as its rules. Rules reach the page
+  // when a sheet is adopted (`adoptedStyleSheets`) or when its rules are inserted
+  // into an adopted sheet. Removing a rule (`deleteRule`) changes only the sheet,
+  // not what the page already applies.
+  function CSSStyleSheet(options) {
+    if (!(this instanceof CSSStyleSheet)) throw new TypeError("Failed to construct 'CSSStyleSheet': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+    this.__rules = [];
+    this.__adopted = false;
+    this.__applied = 0;
+    this.disabled = false;
+    this.ownerNode = null;
+    this.title = null;
+    this.media = { mediaText: '' };
+    this.type = 'text/css';
+    this.href = null;
+    this.parentStyleSheet = null;
+  }
+  Object.defineProperty(CSSStyleSheet.prototype, 'cssRules', {
+    get: function () {
+      return this.__rules.map(function (text) { return { cssText: text, type: 1 }; });
+    },
+    configurable: true, enumerable: true
+  });
+  Object.defineProperty(CSSStyleSheet.prototype, 'rules', {
+    get: function () { return this.cssRules; },
+    configurable: true, enumerable: true
+  });
+  CSSStyleSheet.prototype.__apply = function (text) {
+    if (this.__adopted && typeof document.__celerisAddCss === 'function') {
+      this.__applied += document.__celerisAddCss(text);
+    }
+  };
+  CSSStyleSheet.prototype.insertRule = function (text, index) {
+    text = String(text);
+    var at = index === undefined ? this.__rules.length : Number(index) || 0;
+    if (at < 0 || at > this.__rules.length) {
+      throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided (" + at + ") is larger than the length of the rule list.", 'IndexSizeError');
+    }
+    this.__rules.splice(at, 0, text);
+    this.__apply(text);
+    return at;
+  };
+  CSSStyleSheet.prototype.addRule = function (selector, style, index) {
+    var text = String(selector) + ' { ' + (style === undefined ? '' : String(style)) + ' }';
+    return this.insertRule(text, index === undefined ? this.__rules.length : index);
+  };
+  CSSStyleSheet.prototype.deleteRule = function (index) {
+    var at = Number(index) || 0;
+    if (at < 0 || at >= this.__rules.length) {
+      throw new DOMException("Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided (" + at + ") is larger than the length of the rule list.", 'IndexSizeError');
+    }
+    this.__rules.splice(at, 1);
+  };
+  CSSStyleSheet.prototype.removeRule = function (index) { this.deleteRule(index === undefined ? 0 : index); };
+  CSSStyleSheet.prototype.replaceSync = function (text) {
+    this.__rules = [String(text)];
+    this.__apply(String(text));
+  };
+  CSSStyleSheet.prototype.replace = function (text) {
+    this.replaceSync(text);
+    return Promise.resolve(this);
+  };
+  window.CSSStyleSheet = CSSStyleSheet;
+
+  // A `<style>` element's sheet: its text is its one rule block.
+  var styleSheetsOf = new WeakMap();
+  Object.defineProperty(document, 'styleSheets', {
+    get: function () {
+      var styles = document.querySelectorAll('style');
+      var sheets = [];
+      for (var i = 0; i < styles.length; i++) {
+        var sheet = styleSheetsOf.get(styles[i]);
+        if (!sheet) {
+          sheet = new CSSStyleSheet();
+          sheet.ownerNode = styles[i];
+          sheet.__rules = [styles[i].textContent || ''];
+          styleSheetsOf.set(styles[i], sheet);
+        }
+        sheets.push(sheet);
+      }
+      return sheets;
+    },
+    configurable: true, enumerable: true
+  });
+  var adoptedSheets = [];
+  Object.defineProperty(document, 'adoptedStyleSheets', {
+    get: function () { return adoptedSheets; },
+    set: function (value) {
+      var next = Array.prototype.slice.call(value || []);
+      for (var i = 0; i < next.length; i++) {
+        var sheet = next[i];
+        if (!(sheet instanceof CSSStyleSheet)) throw new TypeError("Failed to set 'adoptedStyleSheets' on 'Document': Failed to convert value to 'CSSStyleSheet'.");
+        if (!sheet.__adopted) {
+          sheet.__adopted = true;
+          sheet.__rules.forEach(function (text) { sheet.__apply(text); });
+        }
+      }
+      adoptedSheets = next;
+    },
+    configurable: true, enumerable: true
+  });
 
   // ---- WebSocket -----------------------------------------------------------------
   // The socket runs on its own thread in the engine; these events reach the

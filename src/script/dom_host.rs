@@ -98,6 +98,10 @@ const STYLE_SET: u32 = 6000;
 const NODE_ID: u32 = 7000;
 /// `document.__celeris_wrap(node)`: the wrapper object of a node, for pointer events.
 const WRAP_NODE: u32 = 7001;
+/// `element.__celerisDeclared(property)`: the value the page declares for it, as CSS text.
+const DECLARED: u32 = 7002;
+/// `document.__celerisAddCss(text)`: adds the rules of CSS text to the page.
+const ADD_CSS: u32 = 7003;
 
 /// Properties that read and write an attribute of the same meaning.
 const REFLECTED: &[(&str, &str)] = &[
@@ -383,6 +387,7 @@ impl DocumentHost {
             (NOTHING, "blur", 0),
             (NOTHING, "scrollIntoView", 0),
             (RECT, "getBoundingClientRect", 0),
+            (DECLARED, "__celerisDeclared", 1),
         ]);
         accessors(heap, element_proto, &[
             ("innerText", TEXT_GET, Some(TEXT_SET)),
@@ -425,6 +430,7 @@ impl DocumentHost {
         let document = heap.alloc_object();
         methods(heap, document, &[
             (WRAP_NODE, "__celeris_wrap", 1),
+            (ADD_CSS, "__celerisAddCss", 1),
             (GET_BY_ID, "getElementById", 1),
             (CREATE_ELEMENT, "createElement", 1),
             (CREATE_TEXT, "createTextNode", 1),
@@ -721,6 +727,11 @@ impl DocumentHost {
                 let node = if id.is_empty() { None } else { find_id(&self.root.borrow(), &id).map(Node::id) };
                 Ok(self.wrap(node, heap))
             }
+            ADD_CSS => {
+                let text = string_argument(args, 0)?;
+                let added = self.layout.as_ref().map_or(0, |layout| layout.add_css(&text));
+                Ok(Value::Int(added as i32))
+            }
             CREATE_ELEMENT => {
                 let tag = string_argument(args, 0)?.to_ascii_lowercase();
                 if tag.is_empty() || !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':') {
@@ -935,6 +946,13 @@ impl DocumentHost {
             }
             HAS_CHILD_NODES => Ok(Value::Bool(self.with_forest(|forest| forest.get_ref(id).is_some_and(|n| !n.children().is_empty())))),
             NOTHING => Ok(Value::Undefined),
+            DECLARED => {
+                let property = string_argument(args, 0)?;
+                Ok(match self.layout.as_ref().and_then(|layout| layout.declared(id, &property)) {
+                    Some(text) => Value::String(text),
+                    None => Value::Undefined,
+                })
+            }
             RECT => {
                 let [x, y, width, height] = self.layout.as_ref().and_then(|layout| layout.element_box(id)).unwrap_or([0.0; 4]);
                 let rect = heap.alloc_object();

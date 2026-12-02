@@ -263,7 +263,7 @@ impl Renderer {
         frames: &flow::Frames,
     ) -> DisplayList {
         let viewport = (self.layout_engine.viewport_width(), self.layout_engine.viewport_height());
-        layout_page(root, styles, images, frames, self.layout_engine.measure(), viewport)
+        layout_page(root, styles, images, frames, self.layout_engine.measure(), viewport).0
     }
 
     /// The text measure layout uses, shared so a layout service can lay out with it too.
@@ -280,13 +280,14 @@ pub fn layout_page(
     frames: &flow::Frames,
     measure: &dyn TextMeasure,
     (width, height): (u32, u32),
-) -> DisplayList {
+) -> (DisplayList, crate::css::style::Cascade) {
     let viewport = computed::Viewport { width: width as f32, height: height as f32 };
     let media = crate::css::style::Media { width: viewport.width, height: viewport.height };
     let composed = shadow::compose(root);
     let root: &crate::dom::Node = &composed;
     let cascade = styles.cascade(root, &media);
-    flow::layout(root, &cascade, measure, viewport, images, frames)
+    let list = flow::layout(root, &cascade, measure, viewport, images, frames);
+    (list, cascade)
 }
 
 /// A page's layout, shared by the browser and the page's script host. Geometry
@@ -301,6 +302,8 @@ pub struct LayoutService {
     viewport: std::cell::Cell<(u32, u32)>,
     dirty: std::cell::Cell<bool>,
     current: std::cell::RefCell<Option<DisplayList>>,
+    /// The declarations that applied to each element in the last layout.
+    cascade: std::cell::RefCell<crate::css::style::Cascade>,
 }
 
 impl LayoutService {
@@ -321,7 +324,23 @@ impl LayoutService {
             viewport: std::cell::Cell::new(viewport),
             dirty: std::cell::Cell::new(true),
             current: std::cell::RefCell::new(None),
+            cascade: std::cell::RefCell::new(Default::default()),
         })
+    }
+
+    /// Parses CSS text and adds its rules to the page, after the rules it has.
+    /// Returns how many rules were added.
+    pub fn add_css(&self, text: &str) -> usize {
+        let mut parser = crate::css::parser::CssParser::new(text.to_string());
+        let parsed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse())) {
+            Ok(parsed) => parsed,
+            Err(_) => return 0,
+        };
+        let rules = parsed.rules().to_vec();
+        let count = rules.len();
+        self.styles.borrow_mut().add_rules(rules);
+        self.mark_dirty();
+        count
     }
 
     /// Records that the page changed, so the next geometry read lays it out again.
@@ -341,7 +360,7 @@ impl LayoutService {
 
     /// Lays the page out now and keeps the result for geometry reads.
     pub fn relayout(&self) -> DisplayList {
-        let list = {
+        let (list, cascade) = {
             let root = self.root.borrow();
             let styles = self.styles.borrow();
             let images = self.images.borrow();
@@ -351,7 +370,25 @@ impl LayoutService {
         };
         self.dirty.set(false);
         *self.current.borrow_mut() = Some(list.clone());
+        *self.cascade.borrow_mut() = cascade;
         list
+    }
+
+    /// The value of a property the page declares for an element (its cascaded
+    /// value, `!important` first), in CSS text, laying the page out again first
+    /// if it changed. `None` when no rule sets it.
+    pub fn declared(&self, node: usize, property: &str) -> Option<String> {
+        if self.dirty.get() || self.current.borrow().is_none() {
+            self.relayout();
+        }
+        let cascade = self.cascade.borrow();
+        let declarations = cascade.get(&node)?;
+        declarations
+            .iter()
+            .rev()
+            .find(|d| d.property == property && d.important)
+            .or_else(|| declarations.iter().rev().find(|d| d.property == property))
+            .map(|d| d.value.css_text())
     }
 
     /// The border box `(x, y, width, height)` of an element in the current

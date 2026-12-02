@@ -2346,6 +2346,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adopted_sheets_apply_inserted_rules_to_the_page() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(
+            "<html><head><style>p { color: blue }</style></head><body><p id='p'>x</p></body></html>",
+            "https://example.test/",
+        ).await.unwrap();
+        browser.evaluate_script(
+            "console.log('before ' + getComputedStyle(document.getElementById('p')).color + ' ' + document.styleSheets.length);\
+             var sheet = new CSSStyleSheet(); sheet.insertRule('#p { color: green }', 0); document.adoptedStyleSheets = [sheet];\
+             console.log('after ' + getComputedStyle(document.getElementById('p')).color + ' ' + sheet.cssRules.length + ' ' + sheet.cssRules[0].cssText);",
+            "cssom.js",
+        ).unwrap();
+        let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(lines.contains(&"before blue 1".to_string()), "{lines:?}");
+        assert!(lines.contains(&"after green 1 #p { color: green }".to_string()), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn computed_style_reports_declared_and_inherited_values() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(
+            "<html><head><style>#a { color: red; display: inline-block; width: 50px }</style></head><body><div id='a'><span id='b'>x</span></div><div id='c'>y</div></body></html>",
+            "https://example.test/",
+        ).await.unwrap();
+        browser.evaluate_script(
+            "var a = getComputedStyle(document.getElementById('a')); var b = getComputedStyle(document.getElementById('b')); var c = getComputedStyle(document.getElementById('c')); \
+             console.log('cs ' + a.color + ' ' + a.display + ' ' + a.width + ' ' + b.color + ' ' + c.color + ' ' + c.display);",
+            "computed.js",
+        ).unwrap();
+        let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(lines.contains(&"cs red inline-block 50px red rgb(0, 0, 0) block".to_string()), "{lines:?}");
+    }
+
+    #[tokio::test]
     async fn geometry_reads_after_a_mutation_see_the_new_layout() {
         let mut browser = super::Browser::new(super::BrowserConfig {
             headless: true, debug: false, enable_javascript: true,

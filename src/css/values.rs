@@ -109,6 +109,23 @@ impl Unit {
     }
 }
 
+impl Value {
+    /// The value as CSS text, the way `getComputedStyle` reports a declared value.
+    pub fn css_text(&self) -> String {
+        match self {
+            Value::Keyword(text) => text.clone(),
+            Value::Length(number, unit) => format!("{}{}", number, unit.to_string()),
+            Value::Color(color) if color.a == 255 => format!("rgb({}, {}, {})", color.r, color.g, color.b),
+            Value::Color(color) => format!("rgba({}, {}, {}, {})", color.r, color.g, color.b, f32::from(color.a) / 255.0),
+            Value::Multiple(values) => values.iter().map(Value::css_text).collect::<Vec<_>>().join(" "),
+            Value::Function(name, args) => format!("{}({})", name, args.iter().map(Value::css_text).collect::<Vec<_>>().join(", ")),
+            Value::Variable(name) => format!("var({name})"),
+            Value::String(text) => format!("\"{text}\""),
+            Value::None => String::new(),
+        }
+    }
+}
+
 impl Default for Unit {
     fn default() -> Self {
         Unit::Px
