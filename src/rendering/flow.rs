@@ -900,6 +900,15 @@ impl<'a> Context<'a> {
             }
             // Adjacent vertical margins collapse into the larger.
             let top = laid.margin[0];
+            // An empty block (no height, content or decoration) has no box of its own:
+            // its top and bottom margins collapse together and with its neighbours'.
+            if laid.frag.h == 0.0 && laid.frag.children.is_empty() && laid.frag.items.is_empty() && laid.frag.decoration.is_empty() {
+                laid.frag.x = x + laid.margin[3];
+                laid.frag.y = y + cursor + previous_margin.max(top);
+                previous_margin = previous_margin.max(top).max(laid.margin[2]);
+                frag.children.push(laid.frag);
+                continue;
+            }
             let gap = if cursor == 0.0 && previous_margin == 0.0 { top } else { previous_margin.max(top) };
             let outer_w = laid.frag.w + laid.margin[1] + laid.margin[3];
             let mut left = laid.margin[3];
@@ -2543,6 +2552,18 @@ mod tests {
         let rect = |id: &str| list.hits().iter().find(|h| h.node == ids[id]).map(|h| (h.x, h.y, h.width, h.height));
         assert_eq!(rect("notice").map(|r| r.3), Some(0.0));
         assert!(rect("start").unwrap().0 < 16.0, "{:?}", rect("start"));
+    }
+
+    #[test]
+    fn an_empty_block_collapses_its_own_margins() {
+        let (list, ids) = laid_out(
+            "<html><body style='margin:0'><div id='wrap'><div id='empty' style='margin:24px 0'></div><div id='after' style='height:10px'>x</div></div></body></html>",
+            "",
+            600.0,
+        );
+        let rect = |id: &str| list.hits().iter().find(|h| h.node == ids[id]).map(|h| (h.y, h.height));
+        // Top and bottom margins of 24 collapse to one 24: the text starts at y 24, not 48.
+        assert_eq!(rect("after").map(|r| r.0), Some(24.0));
     }
 
     #[test]
