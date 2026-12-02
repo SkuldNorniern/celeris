@@ -2333,6 +2333,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hidden_and_pointer_inert_elements_still_have_boxes() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(
+            "<html><body style='margin:0'><p id='hidden' style='visibility:hidden;height:30px'>a</p><p id='inert' style='pointer-events:none;height:20px'>b</p><p id='gone' style='display:none;height:50px'>c</p></body></html>",
+            "https://example.test/",
+        ).await.unwrap();
+        browser.evaluate_script(
+            "console.log('boxes ' + document.getElementById('hidden').offsetHeight + ' ' + document.getElementById('inert').offsetHeight + ' ' + document.getElementById('gone').offsetHeight);",
+            "boxes.js",
+        ).unwrap();
+        let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(lines.contains(&"boxes 30 20 0".to_string()), "{lines:?}");
+    }
+
+    #[tokio::test]
     async fn reflow_retains_the_page_without_refetching_or_replaying_scripts() {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

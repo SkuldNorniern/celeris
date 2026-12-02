@@ -265,6 +265,8 @@ struct FloatBox {
 /// A laid-out box. Coordinates are relative to the parent's border box.
 #[derive(Default, Clone)]
 struct Frag {
+    /// The element whose border box this fragment is, for geometry queries.
+    element: Option<usize>,
     x: f32,
     y: f32,
     w: f32,
@@ -392,8 +394,10 @@ fn flatten(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     if let Some(href) = &frag.href {
         list.add_item(DisplayItem::Link { href: href.clone(), x, y, width: frag.w, height: frag.h });
     }
+    if let Some(element) = frag.element {
+        list.add_box(element, x, y, frag.w, frag.h);
+    }
     if let Some(node) = frag.node {
-        list.add_box(node, x, y, frag.w, frag.h);
         list.add_hit(node, x, y, frag.w, frag.h);
     }
     for (node, [rx, ry, rw, rh]) in &frag.regions {
@@ -498,6 +502,8 @@ impl<'a> Context<'a> {
     /// percentages), `avail` the room for the margin box.
     fn layout_box(&self, node: &Node, style: &Style, cb: f32, avail: f32, sizing: Sizing, in_line: bool) -> Laid {
         let mut laid = self.layout_box_contents(node, style, cb, avail, sizing, in_line);
+        // Every rendered element has a box, whether or not it takes pointer input.
+        laid.frag.element = Some(node.id());
         if style.visible && !style.no_pointer {
             laid.frag.node = Some(node.id());
         }
