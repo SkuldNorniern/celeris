@@ -1024,3 +1024,28 @@ queueMicrotask(function () { console.log('microtask'); });"##,
     assert!(seen.contains(&"onmessage 7".to_string()), "{seen:?}");
     assert!(seen.contains(&"listener 8".to_string()), "{seen:?}");
 }
+
+#[test]
+fn unhandled_rejections_fire_an_event_and_report_the_uncaught_ones() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"window.addEventListener('unhandledrejection', function (event) {
+  console.log('event ' + event.reason.message + ' ' + event.cancelable);
+  if (event.reason.message === 'quiet') event.preventDefault();
+});
+Promise.reject(new Error('quiet'));
+Promise.reject(new TypeError('loud'));"##,
+            "rejections.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        seen.push(next_log_while_pumping(&mut engine, &rx));
+    }
+    assert!(seen.contains(&"event quiet true".to_string()), "{seen:?}");
+    assert!(seen.contains(&"event loud true".to_string()), "{seen:?}");
+    assert!(seen.iter().any(|m| m.starts_with("Uncaught (in promise) TypeError: loud")), "{seen:?}");
+    assert!(!seen.iter().any(|m| m.contains("Uncaught (in promise) Error: quiet")), "{seen:?}");
+}

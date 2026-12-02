@@ -171,6 +171,30 @@
     }
     return id;
   }
+  // Called by the host after a task for each promise whose rejection state
+  // changed: an unhandled rejection is cancelable and, if not prevented, is
+  // reported as uncaught; a later handler fires rejectionhandled.
+  window.__celeris_dispatch_rejection = function (handled) {
+    var promise = window.__celeris_rejection_promise;
+    var reason = window.__celeris_rejection_reason;
+    window.__celeris_rejection_promise = undefined;
+    window.__celeris_rejection_reason = undefined;
+    var event = new Event(handled ? 'rejectionhandled' : 'unhandledrejection', { cancelable: !handled });
+    event.promise = promise;
+    event.reason = reason;
+    window.dispatchEvent(event);
+    if (!handled && !event.defaultPrevented) {
+      var name = '';
+      var message = String(reason);
+      var stack = '';
+      if (reason !== null && typeof reason === 'object') {
+        name = reason.name !== undefined ? String(reason.name) : '';
+        message = reason.message !== undefined ? String(reason.message) : String(reason);
+        stack = reason.stack !== undefined ? String(reason.stack) : '';
+      }
+      console.error('Uncaught (in promise) ' + name + ': ' + message + (stack ? '\n' + stack : ''));
+    }
+  };
   window.__celeris_post_message_task = function (callback) {
     var id = addTimer(callback, 0, [], false);
     for (var i = 0; i < timers.length; i++) if (timers[i].id === id) timers[i].message = true;

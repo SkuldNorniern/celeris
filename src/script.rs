@@ -367,6 +367,35 @@ mod liora_engine {
             ran
         }
 
+        /// Fires `unhandledrejection` and `rejectionhandled` for the promises whose
+        /// state changed during the last task. Runs a few rounds, since a handler
+        /// can reject more promises.
+        fn dispatch_rejections(&mut self) {
+            for _ in 0..8 {
+                let events = self.realm.take_rejection_events();
+                if events.is_empty() {
+                    return;
+                }
+                let host = ConsoleHost {
+                    console: self.console.clone(),
+                    web: Rc::clone(&self.web),
+                    document: self.document.clone(),
+                };
+                for event in events {
+                    let (promise, reason, handled) = match event {
+                        liora::runtime::RejectionEvent::Unhandled { promise, reason } => (promise, reason, false),
+                        liora::runtime::RejectionEvent::Handled { promise } => (promise, Value::Undefined, true),
+                    };
+                    self.realm.set_global("__celeris_rejection_promise", promise);
+                    self.realm.set_global("__celeris_rejection_reason", reason);
+                    let source = format!("__celeris_dispatch_rejection({handled});");
+                    if let Err(e) = self.realm.run_script(&host, &source) {
+                        log::warn!(target: "javascript", "rejection dispatch failed: {}", plain(&e.to_string()));
+                    }
+                }
+            }
+        }
+
         /// Logs where a cancelled task stopped, and the registration site it came from.
         fn report_cancel(&self, origin: &str) {
             let point = self
@@ -439,6 +468,7 @@ mod liora_engine {
                 }
             }
             self.watch.end();
+            self.dispatch_rejections();
             result
         }
 
