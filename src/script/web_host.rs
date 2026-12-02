@@ -60,6 +60,10 @@ const FETCH_BODY: u32 = FIRST + 34;
 const FRAME_SEND: u32 = FIRST + 36;
 const FETCH_SEND: u32 = FIRST + 35;
 const FETCH_TAKE_BODY: u32 = FIRST + 37;
+/// `__celeris_dynamic_ready(node, url, text)`: a script the page inserted is ready to run.
+const DYNAMIC_READY: u32 = FIRST + 44;
+/// `__celeris_link_sheet(node, text)`: a stylesheet the page inserted has been fetched.
+const LINK_SHEET: u32 = FIRST + 45;
 /// Bytes as hex text, and hex text as bytes, natively (no per-byte page loops).
 const HEX_ENCODE: u32 = FIRST + 38;
 const HEX_DECODE: u32 = FIRST + 39;
@@ -93,9 +97,31 @@ pub(super) struct WebHost {
     workers: RefCell<Hub>,
     /// The link to the page, when this engine is a dedicated worker's.
     worker_link: RefCell<Option<WorkerLink>>,
+    /// Scripts the page inserted after load, fetched and ready to run, in run order.
+    dynamic: RefCell<std::collections::VecDeque<DynamicScript>>,
+    /// Stylesheets the page inserted after load (`<link rel=stylesheet>`), fetched: (element, text).
+    link_sheets: RefCell<std::collections::VecDeque<(usize, String)>>,
+}
+
+/// A classic script inserted into the page after load: the element it came from
+/// (`0` for none), its URL and its source text.
+pub(super) struct DynamicScript {
+    pub node: usize,
+    pub url: String,
+    pub text: String,
 }
 
 impl WebHost {
+    /// The next script to run, in the order the page inserted them.
+    pub(super) fn take_dynamic(&self) -> Option<DynamicScript> {
+        self.dynamic.borrow_mut().pop_front()
+    }
+
+    /// The stylesheets inserted since the last call.
+    pub(super) fn take_link_sheets(&self) -> Vec<(usize, String)> {
+        self.link_sheets.borrow_mut().drain(..).collect()
+    }
+
     pub(super) fn take_requests(&self) -> Vec<PageRequest> {
         std::mem::take(&mut self.requests.borrow_mut())
     }
@@ -219,6 +245,8 @@ pub(super) fn install(realm: &mut Realm) {
         (COOKIE_GET, "__celeris_cookie_get", 1),
         (COOKIE_SET, "__celeris_cookie_set", 2),
         (UTF8_ENCODE, "__celeris_utf8_encode", 1),
+        (DYNAMIC_READY, "__celeris_dynamic_ready", 3),
+        (LINK_SHEET, "__celeris_link_sheet", 2),
         (HEX_ENCODE, "__celeris_hex_encode", 1),
         (HEX_DECODE, "__celeris_hex_decode", 1),
         (LATIN1_DECODE, "__celeris_latin1_decode", 1),
@@ -487,6 +515,19 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             Ok(Value::Undefined)
         }
         UTF8_ENCODE => Ok(uint8_array(text(0).unwrap_or_default().into_bytes(), heap)),
+        DYNAMIC_READY => {
+            let script = DynamicScript {
+                node: int_arg(args, 0) as usize,
+                url: text(1).unwrap_or_default(),
+                text: text(2).unwrap_or_default(),
+            };
+            host.dynamic.borrow_mut().push_back(script);
+            Ok(Value::Undefined)
+        }
+        LINK_SHEET => {
+            host.link_sheets.borrow_mut().push_back((int_arg(args, 0) as usize, text(1).unwrap_or_default()));
+            Ok(Value::Undefined)
+        }
         HEX_ENCODE => {
             let bytes = bytes_of(args.first(), heap).unwrap_or_default();
             let text: String = bytes.iter().map(|b| format!("{b:02x}")).collect();

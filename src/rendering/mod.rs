@@ -306,6 +306,8 @@ pub struct LayoutService {
     cascade: std::cell::RefCell<crate::css::style::Cascade>,
     /// The page's own sheets, in document order.
     sheets: std::cell::RefCell<Vec<SheetEntry>>,
+    /// The text of the stylesheet links inserted after load, by element.
+    link_texts: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     /// The rules adopted sheets add, after the page's own.
     adopted: std::cell::RefCell<Vec<crate::css::rules::Rule>>,
 }
@@ -379,6 +381,7 @@ impl LayoutService {
             current: std::cell::RefCell::new(None),
             cascade: std::cell::RefCell::new(Default::default()),
             sheets: std::cell::RefCell::new(Vec::new()),
+            link_texts: std::cell::RefCell::new(std::collections::HashMap::new()),
             adopted: std::cell::RefCell::new(Vec::new()),
         })
     }
@@ -428,7 +431,11 @@ impl LayoutService {
             match previous.iter().position(|entry| entry.owner == owner && entry.key == key) {
                 Some(index) => next.push(previous[index].clone()),
                 None if is_style => next.push(SheetEntry { owner, rules: parse_css(&key), key }),
-                None => {}
+                // A stylesheet link whose text arrived (inserted after load): its rules.
+                None => {
+                    let rules = self.link_texts.borrow().get(&owner).map(|text| parse_css(text)).unwrap_or_default();
+                    next.push(SheetEntry { owner, rules, key });
+                }
             }
         }
         let changed = next.len() != previous.len()
@@ -436,6 +443,27 @@ impl LayoutService {
         *self.sheets.borrow_mut() = next;
         if changed {
             self.rebuild_styles();
+        }
+    }
+
+    /// Applies a stylesheet link the page inserted after load, once its text is fetched.
+    pub fn set_link_sheet(&self, node: usize, text: &str) {
+        self.link_texts.borrow_mut().insert(node, text.to_string());
+        let rules = parse_css(text);
+        let existed = {
+            let mut sheets = self.sheets.borrow_mut();
+            match sheets.iter_mut().find(|entry| entry.owner == node) {
+                Some(entry) => {
+                    entry.rules = rules;
+                    true
+                }
+                None => false,
+            }
+        };
+        if existed {
+            self.rebuild_styles();
+        } else {
+            self.refresh_sheets();
         }
     }
 

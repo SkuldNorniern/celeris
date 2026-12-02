@@ -1264,6 +1264,70 @@ Bf().then(function () { console.log('bf resolved'); }, function (x) { console.lo
 }
 
 #[test]
+fn inserted_scripts_run_as_classic_scripts_with_globals_and_current_script() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"setTimeout(function () {
+  var s = document.createElement('script');
+  s.id = 'dyn-one';
+  s.src = 'data:application/javascript,var insertedGlobal = 7; console.log("cur " + (document.currentScript && document.currentScript.id));';
+  s.onload = function () { console.log('onload ' + (typeof insertedGlobal !== 'undefined' ? insertedGlobal : 'missing') + ' ' + (window.insertedGlobal === 7)); };
+  document.body.appendChild(s);
+  var inline = document.createElement('script');
+  inline.textContent = 'console.log("inline ran")';
+  document.body.appendChild(inline);
+}, 30);"##,
+            "inserted.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut seen = Vec::new();
+    while std::time::Instant::now() < end && !seen.iter().any(|m: &String| m.starts_with("onload")) {
+        engine.pump_due();
+        for (_, m) in rx.try_iter() {
+            seen.push(m);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(seen.contains(&"cur dyn-one".to_string()), "{seen:?}");
+    assert!(seen.contains(&"inline ran".to_string()), "{seen:?}");
+    assert!(seen.contains(&"onload 7 true".to_string()), "{seen:?}");
+}
+
+#[test]
+fn ordered_inserted_scripts_run_in_insertion_order() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"setTimeout(function () {
+  var a = document.createElement('script');
+  a.src = 'data:application/javascript,console.log("first")';
+  a.async = false;
+  var b = document.createElement('script');
+  b.src = 'data:application/javascript,console.log("second")';
+  b.async = false;
+  document.body.appendChild(a);
+  document.body.appendChild(b);
+}, 30);"##,
+            "ordered.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut seen = Vec::new();
+    while std::time::Instant::now() < end && seen.len() < 2 {
+        engine.pump_due();
+        for (_, m) in rx.try_iter() {
+            seen.push(m);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(seen, vec!["first".to_string(), "second".to_string()]);
+}
+
+#[test]
 fn a_script_appended_after_load_runs_and_fires_load() {
     let (mut engine, _root, rx) = secure_fixture();
     engine

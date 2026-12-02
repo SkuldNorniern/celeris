@@ -1350,41 +1350,116 @@
 
   // Insertion and removal drive the connected and disconnected callbacks.
   var nodeProto = window.Node.prototype;
-  // ---- Scripts inserted after load ------------------------------------------------
-  // A <script src> appended once the page is complete runs as a classic script: its
-  // text is fetched, evaluated as a global script, then `load` (or `error`) fires on the
-  // element, which is how webpack-style loaders wait for chunks. The scripts created
-  // before load are run by the host once the page's scripts have run.
-  function runInsertedScript(element) {
-    var src = element.getAttribute('src');
-    if (!src || element.__celerisRan) return;
-    element.__celerisRan = true;
-    function notify(type, event) {
-      try { element.dispatchEvent(event); } catch (e) { /* listeners are the page's */ }
-      var handler = type === 'load' ? element.onload : element.onerror;
-      if (typeof handler === 'function') handler.call(element, event);
+  // ---- Scripts and stylesheets inserted after load ---------------------------------
+  // Once the page is complete, a classic script or stylesheet link the page inserts
+  // is fetched here, then handed to the engine in insertion order (an element with
+  // async = false waits for the ones before it). The engine runs a script as a classic
+  // script of its own URL with document.currentScript set, then reports back so its
+  // load or error event fires. Module scripts are not run: they fire error.
+  var insertedQueue = [];
+  var insertedWaiting = {};
+  function insertedFlush() {
+    var blocked = false;
+    for (var i = 0; i < insertedQueue.length; i++) {
+      var entry = insertedQueue[i];
+      if (entry.sent) continue;
+      if (!entry.ready) { if (!entry.async) blocked = true; continue; }
+      if (!entry.async && blocked) continue;
+      entry.sent = true;
+      if (entry.kind === 'link') __celeris_link_sheet(entry.node, entry.text);
+      else __celeris_dynamic_ready(entry.node, entry.url, entry.text);
     }
-    fetch(src).then(function (response) {
-      if (!response.ok) throw new Error('script ' + src + ' returned ' + response.status);
+    insertedQueue = insertedQueue.filter(function (entry) { return !entry.sent; });
+  }
+  window.__celeris_dynamic_done = function (node, ok) {
+    var element = insertedWaiting[node];
+    delete insertedWaiting[node];
+    if (element) insertedFire(element, ok);
+  };
+  function insertedFire(element, ok) {
+    var event = new Event(ok ? 'load' : 'error');
+    try { element.dispatchEvent(event); } catch (e) { /* the page's listeners */ }
+  }
+  function insertedEnqueue(element, entry) {
+    entry.node = element.__celeris_node();
+    insertedWaiting[entry.node] = element;
+    insertedQueue.push(entry);
+    return entry;
+  }
+  function insertedFailed(element, entry, message) {
+    console.error(message);
+    entry.sent = true;
+    entry.ready = true;
+    delete insertedWaiting[entry.node];
+    insertedFire(element, false);
+    insertedFlush();
+  }
+  function insertedScript(element) {
+    var type = (element.getAttribute('type') || '').toLowerCase();
+    if (type === 'module') {
+      insertedFire(element, false);
+      return;
+    }
+    var src = element.getAttribute('src');
+    var entry = { kind: 'script', node: 0, url: '', text: '', ready: false, sent: false, async: element.async !== false };
+    if (!src) {
+      entry.url = document.URL || location.href;
+      entry.text = element.textContent || '';
+      entry.ready = true;
+      insertedEnqueue(element, entry);
+      insertedFlush();
+      return;
+    }
+    entry.url = new URL(src, location.href).href;
+    insertedEnqueue(element, entry);
+    fetch(entry.url).then(function (response) {
+      if (!response.ok) throw new Error('status ' + response.status);
       return response.text();
     }).then(function (text) {
-      (new Function(text)).call(window);
-      notify('load', new Event('load'));
+      entry.text = text;
+      entry.ready = true;
+      insertedFlush();
     }, function (error) {
-      console.error('Failed to load script ' + src + ': ' + error);
-      notify('error', new Event('error'));
-    }).catch(function (error) {
-      console.error('Uncaught error in script ' + src + ': ' + error);
+      insertedFailed(element, entry, 'Failed to load script ' + entry.url + ': ' + error);
     });
+  }
+  function insertedLink(element) {
+    var rel = (element.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+    var href = element.getAttribute('href');
+    if (!href || rel.indexOf('stylesheet') < 0) return;
+    var entry = { kind: 'link', node: 0, url: '', text: '', ready: false, sent: false, async: true };
+    entry.url = new URL(href, location.href).href;
+    insertedEnqueue(element, entry);
+    fetch(entry.url).then(function (response) {
+      if (!response.ok) throw new Error('status ' + response.status);
+      return response.text();
+    }).then(function (text) {
+      entry.text = text;
+      entry.ready = true;
+      insertedFlush();
+    }, function (error) {
+      insertedFailed(element, entry, 'Failed to load stylesheet ' + entry.url + ': ' + error);
+    });
+  }
+  function insertedNode(child) {
+    if (!child || child.nodeType !== 1 || document.readyState !== 'complete') return;
+    var tag = child.tagName ? child.tagName.toUpperCase() : '';
+    if (tag === 'SCRIPT') insertedScript(child);
+    else if (tag === 'LINK') insertedLink(child);
   }
   var appendToNode = nodeProto.appendChild;
   nodeProto.appendChild = function (child) {
     var result = appendToNode.apply(this, arguments);
-    if (child && child.nodeType === 1 && child.tagName && child.tagName.toUpperCase() === 'SCRIPT' && document.readyState === 'complete') {
-      runInsertedScript(child);
-    }
+    insertedNode(child);
     return result;
   };
+  var insertBeforeNode = nodeProto.insertBefore;
+  nodeProto.insertBefore = function (child) {
+    var result = insertBeforeNode.apply(this, arguments);
+    insertedNode(child);
+    return result;
+  };
+
   // ---- Tree position ---------------------------------------------------------
   // compareDocumentPosition and friends, for every node kind: a node's chain of
   // ancestors (root first) gives its place in the tree.

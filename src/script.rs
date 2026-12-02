@@ -433,6 +433,39 @@ mod liora_engine {
         }
     }
 
+    impl LioraEngine {
+        /// Runs the scripts the page inserted after load, in order, as classic scripts
+        /// (their own URL, `document.currentScript` set), then fires each element's
+        /// `load` or `error`. Applies the stylesheet links it inserted. Reports whether
+        /// anything was handled.
+        fn flush_inserted(&mut self) -> bool {
+            let mut handled = false;
+            for (node, text) in self.web.take_link_sheets() {
+                handled = true;
+                if let Some(layout) = &self.layout {
+                    layout.set_link_sheet(node, &text);
+                }
+                if let Err(error) = self.run_script(&format!("__celeris_dynamic_done({node}, true);"), "inserted") {
+                    log::warn!(target: "javascript", "{error}");
+                }
+            }
+            while let Some(script) = self.web.take_dynamic() {
+                handled = true;
+                self.set_current_script(Some(script.node));
+                let result = self.run_script(&script.text, &script.url);
+                self.set_current_script(None);
+                if let Err(error) = &result {
+                    log::warn!(target: "javascript", "{error}");
+                }
+                let done = format!("__celeris_dynamic_done({}, {});", script.node, result.is_ok());
+                if let Err(error) = self.run_script(&done, "inserted") {
+                    log::warn!(target: "javascript", "{error}");
+                }
+            }
+            handled
+        }
+    }
+
     impl ScriptEngine for LioraEngine {
         fn set_interrupt_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
             // The realm sees the watchdog's flag, which also follows this embedder flag.
@@ -625,7 +658,8 @@ mod liora_engine {
             let sockets = self.run_script("__celeris_ws_ran = __celeris_ws_dispatch();", "websocket").is_ok() && self.realm.get_global("__celeris_ws_ran") == Value::Bool(true);
             let workers = self.web.workers_pending() && self.run_script("__celeris_worker_dispatch_events();", "worker").is_ok();
             let fetched = self.web.fetches_pending() && self.run_script("__celeris_fetch_dispatch();", "fetch").is_ok();
-            timers || sockets || workers || fetched
+            let inserted = self.flush_inserted();
+            timers || sockets || workers || fetched || inserted
         }
 
         fn set_console_sender(&mut self, sender: ConsoleSender) {

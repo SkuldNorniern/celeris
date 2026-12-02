@@ -2483,6 +2483,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stylesheet_links_inserted_after_load_apply_to_the_page() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html("<html><body></body></html>", "https://example.test/").await.unwrap();
+        browser.evaluate_script(
+            "setTimeout(function () { var p = document.createElement('p'); p.id = 'lk'; document.body.appendChild(p); var link = document.createElement('link'); link.rel = 'stylesheet'; link.href = 'data:text/css,%23lk%20%7B%20color%3A%20red%20%7D'; link.onload = function () { console.log('link load ' + getComputedStyle(document.getElementById('lk')).color); }; document.body.appendChild(link); }, 30);",
+            "link.js",
+        ).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let mut seen: Vec<String> = Vec::new();
+        while std::time::Instant::now() < end && !seen.iter().any(|m| m.starts_with("link load")) {
+            browser.pump();
+            for (_, m) in rx.try_iter() {
+                seen.push(m);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(seen.contains(&"link load rgb(255, 0, 0)".to_string()), "{seen:?}");
+    }
+
+    #[tokio::test]
     async fn computed_style_reports_declared_and_inherited_values() {
         let mut browser = super::Browser::new(super::BrowserConfig {
             headless: true, debug: false, enable_javascript: true,
