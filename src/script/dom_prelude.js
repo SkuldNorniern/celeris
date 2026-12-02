@@ -152,11 +152,22 @@
     return dispatchEvent.call(target, event);
   };
 
+  // Where a task was registered: the first frames of the stack at the call (for the watchdog).
+  function callSite() {
+    try {
+      var stack = String(new Error().stack || '').split('\n');
+      return stack.slice(2, 4).join(' | ');
+    } catch (error) {
+      return '';
+    }
+  }
+  window.__celeris_last_task = '';
+
   function addTimer(callback, delay, args, repeat) {
     var id = nextTimer++;
     if (typeof callback === 'function') {
       var wait = Number(delay) || 0;
-      timers.push({ id: id, callback: callback, delay: wait, period: wait, due: Date.now() + wait, args: args, repeat: repeat, order: id });
+      timers.push({ id: id, callback: callback, delay: wait, period: wait, due: Date.now() + wait, args: args, repeat: repeat, order: id, site: callSite() });
     }
     return id;
   }
@@ -208,7 +219,8 @@
     if (best < 0) return false;
     var next = timers.splice(best, 1)[0];
     // An interval runs again one period later, under the same id, until cleared.
-    if (next.repeat) timers.push({ id: next.id, callback: next.callback, delay: Infinity, period: next.period, due: now + next.period, args: next.args, repeat: true, order: nextTimer++ });
+    if (next.repeat) timers.push({ id: next.id, callback: next.callback, delay: Infinity, period: next.period, due: now + next.period, args: next.args, repeat: true, order: nextTimer++, site: next.site });
+    window.__celeris_last_task = 'timer ' + next.site + ' :: ' + (next.callback.name || 'anonymous');
     try { next.callback.apply(window, next.args); } catch (error) { report(error); }
     return true;
   };
@@ -224,7 +236,8 @@
     if (best < 0) return false;
     var next = timers.splice(best, 1)[0];
     // Load-time drains see an interval once; its later runs come by the clock.
-    if (next.repeat) timers.push({ id: next.id, callback: next.callback, delay: Infinity, period: next.period, due: Date.now() + next.period, args: next.args, repeat: true, order: nextTimer++ });
+    if (next.repeat) timers.push({ id: next.id, callback: next.callback, delay: Infinity, period: next.period, due: Date.now() + next.period, args: next.args, repeat: true, order: nextTimer++, site: next.site });
+    window.__celeris_last_task = 'timer ' + next.site + ' :: ' + (next.callback.name || 'anonymous');
     try { next.callback.apply(window, next.args); } catch (error) { report(error); }
     return true;
   };

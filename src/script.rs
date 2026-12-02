@@ -374,7 +374,11 @@ mod liora_engine {
             }
             let took = started.elapsed();
             if took > LONG_TASK {
-                log::warn!(target: "javascript", "a {origin} task ran for {} ms", took.as_millis());
+                let last = match self.realm.get_global("__celeris_last_task") {
+                    Value::String(text) => text,
+                    _ => String::new(),
+                };
+                log::warn!(target: "javascript", "a {origin} task ran for {} ms: {}", took.as_millis(), last);
             }
             took
         }
