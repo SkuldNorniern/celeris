@@ -467,9 +467,10 @@ mod liora_engine {
             // A realm runs page code on the interpreter only. Every script runs under the
             // watchdog, so a runaway one is cancelled and named by its origin.
             self.watch.begin();
+            // Named, so an error thrown by this script's code can be traced to its URL.
             let result = self
                 .realm
-                .run_script(&host, source)
+                .run_script_named(&host, origin, source)
                 .map_err(|e| format!("{}: {}", origin, plain(&e.to_string())));
             if let Err(error) = &result {
                 if error.contains("cancel") {

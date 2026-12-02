@@ -95,7 +95,7 @@
   function report(error) {
     var isError = error !== null && typeof error === 'object' && 'message' in error;
     var text = isError ? (error.name || 'Error') + ': ' + error.message : typeof error + ' ' + String(error);
-    var frames = error && typeof error.stack === 'string' ? error.stack.split('\n').slice(1, 4).join(' | ') : '';
+    var frames = error && typeof error.stack === 'string' ? error.stack.split('\n').slice(1).join(' | ') : '';
     console.error('Uncaught ' + text + (frames ? ' [' + frames + ']' : ' [no stack]'));
   }
 
