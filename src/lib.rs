@@ -1013,7 +1013,7 @@ impl Browser {
         if response.body.len() > MAX_EXTERNAL_SCRIPT_BYTES {
             return Err(format!("module too large ({} bytes)", response.body.len()));
         }
-        Ok(String::from_utf8_lossy(&response.body).into_owned())
+        Ok(patch_script(url, String::from_utf8_lossy(&response.body)).into_owned())
     }
 
     async fn run_external_script(
