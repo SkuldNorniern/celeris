@@ -1153,3 +1153,112 @@ console.log('same ' + a.isSameNode(a) + ' ' + a.isSameNode(b));"##,
     assert!(seen.contains(&"equal true false true".to_string()), "{seen:?}");
     assert!(seen.contains(&"same true false".to_string()), "{seen:?}");
 }
+
+#[test]
+fn promises_returned_from_then_callbacks_are_adopted() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"Promise.resolve().then(function () {
+  return new Promise(function (res) { setTimeout(function () { res(5); }, 0); });
+}).then(function (v) { console.log('timer-adopt ' + v); });
+Promise.resolve().then(function () {
+  return fetch('data:application/octet-stream,abc').then(function (r) { return r.arrayBuffer(); });
+}).then(function (b) { console.log('fetch-adopt ' + b.byteLength); });
+Promise.resolve().then(function () {
+  return Promise.resolve().then(function () { return 7; });
+}).then(function (v) { console.log('nested-adopt ' + v); });
+(async function () { var v = await new Promise(function (res) { setTimeout(function () { res(9); }, 0); }); console.log('await-timer ' + v); })();"##,
+            "adopt.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        seen.push(next_log_while_pumping(&mut engine, &rx));
+    }
+    assert!(seen.contains(&"timer-adopt 5".to_string()), "{seen:?}");
+    assert!(seen.contains(&"fetch-adopt 3".to_string()), "{seen:?}");
+    assert!(seen.contains(&"nested-adopt 7".to_string()), "{seen:?}");
+    assert!(seen.contains(&"await-timer 9".to_string()), "{seen:?}");
+}
+
+#[test]
+fn await_then_return_inside_a_try_in_a_loop_completes() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"(async function () {
+  var n = 0;
+  for (;;) try { await Promise.resolve().then(function () { return new Promise(function (r) { setTimeout(function () { r(3); }, 0); }); }); return 'loop-done ' + n; } catch (e) { n++; }
+})().then(function (v) { console.log(v); }, function (e) { console.log('failed ' + e); });
+(async function () { var x = await Promise.resolve().then(function () { return 4; }); console.log('plain-await ' + x); })();"##,
+            "loop.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        seen.push(next_log_while_pumping(&mut engine, &rx));
+    }
+    assert!(seen.contains(&"loop-done 0".to_string()), "{seen:?}");
+    assert!(seen.contains(&"plain-await 4".to_string()), "{seen:?}");
+}
+
+#[test]
+fn awaited_immediately_invoked_async_function_expression_runs() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"(async function () {
+  var ran = 0;
+  await async function () { ran = 1; await Promise.resolve(); ran = 2; return 'x'; }();
+  console.log('after-iife ' + ran);
+})();
+(async function () {
+  var v = await (async function () { return 'y'; })();
+  console.log('await-iife ' + v);
+})();"##,
+            "iife.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        seen.push(next_log_while_pumping(&mut engine, &rx));
+    }
+    assert!(seen.contains(&"after-iife 2".to_string()), "{seen:?}");
+    assert!(seen.contains(&"await-iife y".to_string()), "{seen:?}");
+}
+
+#[test]
+fn a_lazily_initialised_promise_getter_runs_its_async_body() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"var Bf = function () {
+  let e = window._bfPromise ?? null;
+  if (null != e) return e;
+  { var t; let e = (async () => {
+      var e;
+      await async function () {
+        let a = 3, s = a;
+        for (;;) try { await Promise.resolve().then(function () { return 1; }); console.log('bf import ok'); return; } catch (x) { if (--s === 0) throw x; }
+      }(), e = await Promise.resolve(5);
+      window._bfValue = e;
+      console.log('bf done ' + e);
+    })();
+    return t = e, window._bfPromise = t, e;
+  }
+};
+Bf().then(function () { console.log('bf resolved'); }, function (x) { console.log('bf rejected ' + x); });"##,
+            "bf.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        seen.push(next_log_while_pumping(&mut engine, &rx));
+    }
+    assert!(seen.contains(&"bf done 5".to_string()), "{seen:?}");
+}
