@@ -386,18 +386,8 @@ mod liora_engine {
         /// Runs `source` as one task, warning when it takes longer than `LONG_TASK`.
         fn run_timed(&mut self, source: &str, origin: &str) -> std::time::Duration {
             let started = std::time::Instant::now();
-            self.watch.begin();
-            let result = self.run_script(source, origin);
-            self.watch.end();
-            if let Err(error) = &result {
+            if let Err(error) = self.run_script(source, origin) {
                 log::warn!(target: "javascript", "{error}");
-                if error.contains("cancel") {
-                    self.report_cancel(origin);
-                }
-            }
-            // A task the watchdog cancelled must not cancel the next one; the embedder's stop stays.
-            if !self.watch.stopped() {
-                self.watch.flag.store(false, std::sync::atomic::Ordering::SeqCst);
             }
             let took = started.elapsed();
             if took > LONG_TASK {
@@ -438,10 +428,20 @@ mod liora_engine {
                 web: Rc::clone(&self.web),
                 document: self.document.clone(),
             };
-            // A realm runs page code on the interpreter only.
-            self.realm
+            // A realm runs page code on the interpreter only. Every script runs under the
+            // watchdog, so a runaway one is cancelled and named by its origin.
+            self.watch.begin();
+            let result = self
+                .realm
                 .run_script(&host, source)
-                .map_err(|e| format!("{}: {}", origin, plain(&e.to_string())))
+                .map_err(|e| format!("{}: {}", origin, plain(&e.to_string())));
+            if let Err(error) = &result {
+                if error.contains("cancel") {
+                    self.report_cancel(origin);
+                }
+            }
+            self.watch.end();
+            result
         }
 
         fn module_requests(&mut self, source: &str) -> Option<Result<Vec<String>, String>> {

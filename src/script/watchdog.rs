@@ -22,6 +22,8 @@ pub struct Watch {
     running_since: AtomicU64,
     /// Whether the helper thread was started.
     spawned: AtomicBool,
+    /// How many runs are in progress (a task may run a script inside another).
+    depth: AtomicU64,
     epoch: Instant,
 }
 
@@ -32,6 +34,7 @@ impl Default for Watch {
             embedder: Mutex::new(None),
             running_since: AtomicU64::new(0),
             spawned: AtomicBool::new(false),
+            depth: AtomicU64::new(0),
             epoch: Instant::now(),
         }
     }
@@ -55,18 +58,26 @@ impl Watch {
         self.epoch.elapsed().as_micros() as u64 + 1
     }
 
-    /// Marks a task as started. The first call starts the helper thread.
+    /// Marks a run as started. The outermost run starts the clock and, the first time, the helper thread.
     pub fn begin(self: &Arc<Self>) {
-        self.running_since.store(self.now(), Ordering::SeqCst);
+        if self.depth.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.running_since.store(self.now(), Ordering::SeqCst);
+        }
         if !self.spawned.swap(true, Ordering::SeqCst) {
             let weak = Arc::downgrade(self);
             let _ = std::thread::Builder::new().name("celeris-watchdog".into()).spawn(move || run(weak));
         }
     }
 
-    /// Marks the task as finished.
+    /// Marks a run as finished. When the outermost run ends, the clock stops, and a cancellation
+    /// that was not the embedder's stop is cleared for the next run.
     pub fn end(&self) {
-        self.running_since.store(0, Ordering::SeqCst);
+        if self.depth.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.running_since.store(0, Ordering::SeqCst);
+            if !self.stopped() {
+                self.flag.store(false, Ordering::SeqCst);
+            }
+        }
     }
 
     /// Whether the running task has exceeded [`HARD_LIMIT`].
