@@ -1441,6 +1441,15 @@ impl Browser {
 /// contains the substring has each `find` replaced by `replace` before it runs.
 /// Unset (the default), scripts run unchanged.
 fn patch_script<'a>(url: &str, source: std::borrow::Cow<'a, str>) -> std::borrow::Cow<'a, str> {
+    // Debug: `RUNE_SCRIPT_DUMP=<dir>` writes each external script as it arrived, named after its URL.
+    if let Some(dir) = std::env::var_os("RUNE_SCRIPT_DUMP") {
+        let name: String = url.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).take(180).collect();
+        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}")), source.as_bytes());
+        if let Ok(mut index) = std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("index.txt")) {
+            use std::io::Write;
+            let _ = writeln!(index, "{name}	{url}");
+        }
+    }
     let Some(path) = std::env::var_os("RUNE_SCRIPT_PATCH") else { return source };
     let Ok(rules) = std::fs::read_to_string(path) else { return source };
     let mut patched = source.into_owned();

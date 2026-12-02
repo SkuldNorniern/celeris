@@ -474,7 +474,9 @@ mod liora_engine {
                     continue;
                 }
                 self.set_current_script(Some(script.node));
-                let result = self.run_script(&script.text, &script.url);
+                // Inserted scripts take the same debug patch and dump hook as load-time ones.
+                let text = crate::patch_script(&script.url, std::borrow::Cow::Borrowed(script.text.as_str())).into_owned();
+                let result = self.run_script(&text, &script.url);
                 self.set_current_script(None);
                 if let Err(error) = &result {
                     log::warn!(target: "javascript", "{error}");
