@@ -511,6 +511,7 @@
       var entry = waiting[results[i].id];
       delete waiting[results[i].id];
       if (!entry) continue;
+      window.__celeris_last_task = 'fetch ' + entry.url;
       try {
         settle(entry, results[i]);
       } catch (error) {
