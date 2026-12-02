@@ -167,6 +167,9 @@ pub(super) struct DocumentHost {
     class_lists: RefCell<HashMap<usize, usize>>,
     style_of: RefCell<HashMap<usize, usize>>,
     class_list_of: RefCell<HashMap<usize, usize>>,
+    /// Each element's border box from the last layout: (x, y, width, height),
+    /// union over its fragments.
+    layout: RefCell<HashMap<usize, [f32; 4]>>,
     /// `<script>` elements made by `createElement`: they run once inserted.
     created_scripts: RefCell<Vec<usize>>,
 }
@@ -282,6 +285,24 @@ fn accessors(heap: &mut Heap, object: usize, list: &[(&str, u32, Option<u32>)]) 
 }
 
 impl DocumentHost {
+    /// Replaces the element boxes of the last layout, taking each element's union.
+    pub(super) fn set_layout(&self, boxes: &[(usize, [f32; 4])]) {
+        let mut layout = self.layout.borrow_mut();
+        layout.clear();
+        for (node, [x, y, width, height]) in boxes {
+            layout
+                .entry(*node)
+                .and_modify(|[ex, ey, ew, eh]| {
+                    let (right, bottom) = ((*ex + *ew).max(x + width), (*ey + *eh).max(y + height));
+                    *ex = ex.min(*x);
+                    *ey = ey.min(*y);
+                    *ew = right - *ex;
+                    *eh = bottom - *ey;
+                })
+                .or_insert([*x, *y, *width, *height]);
+        }
+    }
+
     pub(super) fn install(realm: &mut Realm, root: Rc<RefCell<Node>>, base_url: &str) -> Self {
         let heap = realm.heap_mut();
         // EventTarget <- Node <- CharacterData <- Text / Comment,
@@ -541,6 +562,7 @@ impl DocumentHost {
             class_lists: RefCell::new(HashMap::new()),
             style_of: RefCell::new(HashMap::new()),
             class_list_of: RefCell::new(HashMap::new()),
+            layout: RefCell::new(HashMap::new()),
             created_scripts: RefCell::new(Vec::new()),
         }
     }
@@ -919,9 +941,14 @@ impl DocumentHost {
             HAS_CHILD_NODES => Ok(Value::Bool(self.with_forest(|forest| forest.get_ref(id).is_some_and(|n| !n.children().is_empty())))),
             NOTHING => Ok(Value::Undefined),
             RECT => {
+                let [x, y, width, height] = self.layout.borrow().get(&id).copied().unwrap_or([0.0; 4]);
                 let rect = heap.alloc_object();
-                for key in ["x", "y", "top", "left", "right", "bottom", "width", "height"] {
-                    heap.set_prop(rect, key, Value::Int(0));
+                let values = [
+                    ("x", x), ("y", y), ("top", y), ("left", x),
+                    ("right", x + width), ("bottom", y + height), ("width", width), ("height", height),
+                ];
+                for (key, value) in values {
+                    heap.set_prop(rect, key, Value::Number(f64::from(value)));
                 }
                 Ok(Value::Object(rect))
             }

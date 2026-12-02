@@ -393,6 +393,7 @@ fn flatten(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
         list.add_item(DisplayItem::Link { href: href.clone(), x, y, width: frag.w, height: frag.h });
     }
     if let Some(node) = frag.node {
+        list.add_box(node, x, y, frag.w, frag.h);
         list.add_hit(node, x, y, frag.w, frag.h);
     }
     for (node, [rx, ry, rw, rh]) in &frag.regions {

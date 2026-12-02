@@ -127,6 +127,10 @@ pub trait ScriptEngine {
     /// Makes the document visible to scripts, where the engine supports it.
     fn bind_document(&mut self, _document: Rc<RefCell<dom::Node>>) {}
 
+    /// Gives the page's DOM the element boxes of the latest layout, which its
+    /// geometry reads (`getBoundingClientRect` and the offset and client metrics).
+    fn set_layout(&mut self, _boxes: &[(usize, [f32; 4])]) {}
+
     /// Fires `DOMContentLoaded`, where the engine supports events.
     fn dom_content_loaded(&mut self) -> Result<(), String> {
         Ok(())
@@ -436,6 +440,12 @@ mod liora_engine {
             self.watch.flag.store(self.watch.stopped(), std::sync::atomic::Ordering::SeqCst);
             self.realm.set_interrupt_flag(Some(self.watch.flag.clone()));
             self.interrupt = flag;
+        }
+
+        fn set_layout(&mut self, boxes: &[(usize, [f32; 4])]) {
+            if let Some(document) = &self.document {
+                document.set_layout(boxes);
+            }
         }
 
         fn begin_page(&mut self) {

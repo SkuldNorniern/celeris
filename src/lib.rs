@@ -170,7 +170,9 @@ impl Browser {
     pub fn reflow(&mut self) -> Option<rendering::DisplayList> {
         let page = self.page.as_ref()?;
         let root = page.root.borrow();
-        Some(self.renderer.layout_document(&root, &page.styles, &page.images, &page.frames))
+        let list = self.renderer.layout_document(&root, &page.styles, &page.images, &page.frames);
+        self.script.set_layout(list.element_boxes());
+        Some(list)
     }
 
     /// A click at `(x, y)` in page content coordinates (the page's scroll offset

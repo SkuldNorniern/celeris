@@ -87,6 +87,9 @@ pub struct DisplayList {
     hits: Vec<HitRegion>,
     /// The clip rectangle (x, y, width, height) the regions being added sit in, if any.
     hit_clip: Option<(f32, f32, f32, f32)>,
+    /// The border boxes of the DOM elements laid out, in paint order, one per
+    /// line or fragment an element occupies (unclipped).
+    boxes: Vec<(usize, [f32; 4])>,
 }
 
 /// A region of the page that belongs to one DOM node.
@@ -304,7 +307,17 @@ impl Color {
 
 impl DisplayList {
     pub fn new() -> Self {
-        Self { items: Vec::new(), hits: Vec::new(), hit_clip: None }
+        Self { items: Vec::new(), hits: Vec::new(), hit_clip: None, boxes: Vec::new() }
+    }
+
+    /// Records the border box of a DOM element at `(x, y, width, height)`.
+    pub fn add_box(&mut self, node: usize, x: f32, y: f32, width: f32, height: f32) {
+        self.boxes.push((node, [x, y, width, height]));
+    }
+
+    /// The element boxes laid out, in paint order.
+    pub fn element_boxes(&self) -> &[(usize, [f32; 4])] {
+        &self.boxes
     }
 
     /// The DOM node under `point` (page content coordinates), if any.
