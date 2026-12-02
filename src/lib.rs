@@ -2346,6 +2346,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn geometry_reads_after_a_mutation_see_the_new_layout() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(
+            "<html><body style='margin:0'><div id='box'><div style='height:30px'></div></div></body></html>",
+            "https://example.test/",
+        ).await.unwrap();
+        browser.evaluate_script(
+            "var b = document.getElementById('box'); var before = b.offsetHeight; \
+             var p = document.createElement('div'); p.style.height = '25px'; b.appendChild(p); \
+             console.log('flush ' + before + ' ' + b.offsetHeight);",
+            "flush.js",
+        ).unwrap();
+        let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(lines.contains(&"flush 30 55".to_string()), "{lines:?}");
+    }
+
+    #[tokio::test]
     async fn hidden_and_pointer_inert_elements_still_have_boxes() {
         let mut browser = super::Browser::new(super::BrowserConfig {
             headless: true, debug: false, enable_javascript: true,
