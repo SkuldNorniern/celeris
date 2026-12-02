@@ -1077,3 +1077,21 @@ req.onsuccess = function () {
     engine.dom_content_loaded().unwrap();
     assert_eq!(next_log_while_pumping(&mut engine, &rx), "big 10485760 7 9");
 }
+
+#[test]
+fn base64_and_latin1_convert_natively_and_round_trip_ten_megabytes() {
+    let (mut engine, _root, rx) = secure_fixture();
+    engine
+        .run_script(
+            r##"console.log('b64 ' + btoa('\u0001\u0002\u0003') + ' ' + atob('AQID').charCodeAt(2));
+var text = String.fromCharCode(200).repeat(10 * 1024 * 1024);
+var enc = btoa(text);
+var back = atob(enc);
+console.log('big ' + enc.length + ' ' + back.length + ' ' + back.charCodeAt(12345));"##,
+            "b64.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "b64 AQID 3");
+    assert_eq!(next_log_while_pumping(&mut engine, &rx), "big 13981016 10485760 200");
+}

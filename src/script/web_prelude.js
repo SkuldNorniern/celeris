@@ -828,15 +828,11 @@
 
   var webSockets = {};
   function bytesToBuffer(latin1) {
-    var view = new Uint8Array(latin1.length);
-    for (var i = 0; i < latin1.length; i++) view[i] = latin1.charCodeAt(i);
-    return view.buffer;
+    return __celeris_latin1_decode(latin1).buffer;
   }
   function bufferToLatin1(data) {
     var view = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    var out = '';
-    for (var i = 0; i < view.length; i += 8192) out += String.fromCharCode.apply(null, Array.prototype.slice.call(view, i, i + 8192));
-    return out;
+    return __celeris_latin1_encode(view);
   }
   function dispatchToSocket(socket, event) {
     event.target = socket;
@@ -992,29 +988,15 @@
   }
   define(window, 'btoa', function (text) {
     text = String(text);
-    var out = '';
-    for (var i = 0; i < text.length; i += 3) {
-      var a = text.charCodeAt(i), b = text.charCodeAt(i + 1), c = text.charCodeAt(i + 2);
-      if (a > 255 || b > 255 || c > 255) throw invalidCharacter('btoa');
-      var n = (a << 16) | ((b || 0) << 8) | (c || 0);
-      out += B64.charAt(n >> 18 & 63) + B64.charAt(n >> 12 & 63) +
-        (i + 1 < text.length ? B64.charAt(n >> 6 & 63) : '=') + (i + 2 < text.length ? B64.charAt(n & 63) : '=');
-    }
-    return out;
+    if (/[^\x00-\xff]/.test(text)) throw invalidCharacter('btoa');
+    return __celeris_base64_encode(__celeris_latin1_decode(text));
   });
   define(window, 'atob', function (text) {
     // Forgiving base64: ASCII whitespace is dropped, padding optional.
     text = String(text).replace(/[\t\n\f\r ]/g, '');
     if (text.length % 4 === 0) text = text.replace(/==?$/, '');
     if (text.length % 4 === 1 || /[^A-Za-z0-9+/]/.test(text)) throw invalidCharacter('atob');
-    var out = '';
-    var bits = 0, value = 0;
-    for (var i = 0; i < text.length; i++) {
-      value = (value << 6) | B64.indexOf(text.charAt(i));
-      bits += 6;
-      if (bits >= 8) { bits -= 8; out += String.fromCharCode((value >> bits) & 255); }
-    }
-    return out;
+    return __celeris_latin1_encode(__celeris_base64_decode(text));
   });
 
   // UTF-8 is the only encoding: the host converts.

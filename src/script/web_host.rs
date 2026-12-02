@@ -63,6 +63,10 @@ const FETCH_TAKE_BODY: u32 = FIRST + 37;
 /// Bytes as hex text, and hex text as bytes, natively (no per-byte page loops).
 const HEX_ENCODE: u32 = FIRST + 38;
 const HEX_DECODE: u32 = FIRST + 39;
+const LATIN1_DECODE: u32 = FIRST + 40;
+const LATIN1_ENCODE: u32 = FIRST + 41;
+const BASE64_ENCODE: u32 = FIRST + 42;
+const BASE64_DECODE: u32 = FIRST + 43;
 
 /// What the page reaches through the host: its requests to the browser,
 /// waiting for the embedder, and the cookie jar.
@@ -217,6 +221,10 @@ pub(super) fn install(realm: &mut Realm) {
         (UTF8_ENCODE, "__celeris_utf8_encode", 1),
         (HEX_ENCODE, "__celeris_hex_encode", 1),
         (HEX_DECODE, "__celeris_hex_decode", 1),
+        (LATIN1_DECODE, "__celeris_latin1_decode", 1),
+        (LATIN1_ENCODE, "__celeris_latin1_encode", 1),
+        (BASE64_ENCODE, "__celeris_base64_encode", 1),
+        (BASE64_DECODE, "__celeris_base64_decode", 1),
         (UTF8_DECODE, "__celeris_utf8_decode", 3),
         (RANDOM_FILL, "__celeris_random_fill", 1),
         (STORAGE, "__celeris_storage", 5),
@@ -484,6 +492,23 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             let text: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
             Ok(Value::String(text))
         }
+        LATIN1_DECODE => {
+            let text = text(0).unwrap_or_default();
+            let bytes: Vec<u8> = text.chars().map(|c| (c as u32 & 0xff) as u8).collect();
+            Ok(uint8_array(bytes, heap))
+        }
+        LATIN1_ENCODE => {
+            let bytes = bytes_of(args.first(), heap).unwrap_or_default();
+            Ok(Value::String(bytes.iter().map(|&b| b as char).collect()))
+        }
+        BASE64_ENCODE => {
+            let bytes = bytes_of(args.first(), heap).unwrap_or_default();
+            Ok(Value::String(base64_encode(&bytes)))
+        }
+        BASE64_DECODE => {
+            let text = text(0).unwrap_or_default();
+            Ok(uint8_array(base64_decode(&text), heap))
+        }
         HEX_DECODE => {
             let text = text(0).unwrap_or_default();
             let bytes: Vec<u8> = text.as_bytes().chunks(2).filter_map(|pair| std::str::from_utf8(pair).ok().and_then(|h| u8::from_str_radix(h, 16).ok())).collect();
@@ -584,4 +609,36 @@ fn record(url: &Url, heap: &mut Heap) -> Value {
         heap.set_prop(object, key, Value::String(value));
     }
     Value::Object(object)
+}
+
+const BASE64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 with padding.
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
+        out.push(BASE64_ALPHABET[(n >> 18 & 63) as usize] as char);
+        out.push(BASE64_ALPHABET[(n >> 12 & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { BASE64_ALPHABET[(n >> 6 & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { BASE64_ALPHABET[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Decodes base64 text whose characters the page has already checked: bits
+/// accumulate six at a time and whole bytes are emitted.
+fn base64_decode(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut bits, mut value) = (0u32, 0u32);
+    for c in text.bytes() {
+        let Some(index) = BASE64_ALPHABET.iter().position(|&a| a == c) else { continue };
+        value = (value << 6) | index as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((value >> bits) & 255) as u8);
+        }
+    }
+    out
 }
