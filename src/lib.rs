@@ -2370,6 +2370,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn style_element_rules_edit_through_the_cssom_and_the_page_follows() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(
+            "<html><head><style id='s'>p { color: blue }</style></head><body><p id='p'>x</p></body></html>",
+            "https://example.test/",
+        ).await.unwrap();
+        browser.evaluate_script(
+            "var sheet = document.styleSheets[0]; var rule = sheet.cssRules[0];\
+             console.log('rules ' + sheet.cssRules.length + ' ' + rule.selectorText + ' ' + rule.style.getPropertyValue('color'));\
+             rule.style.setProperty('color', 'red');\
+             console.log('after ' + getComputedStyle(document.getElementById('p')).color + ' ' + document.getElementById('s').textContent);\
+             sheet.deleteRule(0);\
+             console.log('deleted ' + sheet.cssRules.length + ' ' + getComputedStyle(document.getElementById('p')).color);",
+            "cssom-model.js",
+        ).unwrap();
+        let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(lines.contains(&"rules 1 p blue".to_string()), "{lines:?}");
+        assert!(lines.contains(&"after red p { color: red }".to_string()), "{lines:?}");
+        assert!(lines.contains(&"deleted 0 rgb(0, 0, 0)".to_string()), "{lines:?}");
+    }
+
+    #[tokio::test]
     async fn style_elements_added_and_removed_at_runtime_change_the_page() {
         let mut browser = super::Browser::new(super::BrowserConfig {
             headless: true, debug: false, enable_javascript: true,

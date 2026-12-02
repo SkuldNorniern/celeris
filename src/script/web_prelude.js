@@ -600,15 +600,112 @@
   };
 
   // ---- CSSOM ---------------------------------------------------------------------
-  // A sheet keeps the CSS text it was given as its rules. Rules reach the page
-  // when a sheet is adopted (`adoptedStyleSheets`) or when its rules are inserted
-  // into an adopted sheet. Removing a rule (`deleteRule`) changes only the sheet,
-  // not what the page already applies.
+  // A sheet's rules are a model the engine parses from its text. Edits change the
+  // model, and the sheet's text is written back from it: an adopted sheet rebuilds
+  // the page's rules, and a <style> element's text is updated (the page follows).
+  function parseCss(text) {
+    if (typeof document.__celerisParseCss !== 'function') return [];
+    try { return JSON.parse(document.__celerisParseCss(String(text))); } catch (e) { return []; }
+  }
+  function declarationsText(declarations) {
+    return declarations.map(function (d) { return d[0] + ': ' + d[1]; }).join('; ');
+  }
+  function ruleText(rule) {
+    if (rule.type === 4) return '@media ' + rule.conditionText + ' { ' + rule.cssRules.map(ruleText).join(' ') + ' }';
+    if (rule.type === 12) return '@supports ' + rule.conditionText + ' { ' + rule.cssRules.map(ruleText).join(' ') + ' }';
+    if (rule.type === 1) return rule.selectorText + ' { ' + declarationsText(rule.declarations) + ' }';
+    return '';
+  }
+  function modelText(model) { return model.map(ruleText).join('\n'); }
+  function parseDeclarations(text) {
+    var parsed = parseCss('a { ' + String(text) + ' }');
+    return parsed.length && parsed[0].type === 1 ? parsed[0].declarations : [];
+  }
+
+  function CSSStyleDeclaration(rule, sheet) {
+    this.__rule = rule;
+    this.__sheet = sheet;
+  }
+  Object.defineProperty(CSSStyleDeclaration.prototype, 'cssText', {
+    get: function () { return declarationsText(this.__rule.declarations); },
+    set: function (text) { this.__rule.declarations = parseDeclarations(text); this.__sheet.__commit(); },
+    configurable: true, enumerable: true
+  });
+  Object.defineProperty(CSSStyleDeclaration.prototype, 'length', {
+    get: function () { return this.__rule.declarations.length; },
+    configurable: true, enumerable: true
+  });
+  CSSStyleDeclaration.prototype.item = function (index) {
+    var d = this.__rule.declarations[index];
+    return d ? d[0] : '';
+  };
+  CSSStyleDeclaration.prototype.getPropertyValue = function (name) {
+    var wanted = String(name).toLowerCase();
+    for (var i = 0; i < this.__rule.declarations.length; i++) {
+      if (this.__rule.declarations[i][0].toLowerCase() === wanted) return this.__rule.declarations[i][1];
+    }
+    return '';
+  };
+  CSSStyleDeclaration.prototype.setProperty = function (name, value) {
+    var wanted = String(name).toLowerCase();
+    var declarations = this.__rule.declarations.filter(function (d) { return d[0].toLowerCase() !== wanted; });
+    if (String(value) !== '') declarations.push([wanted, String(value)]);
+    this.__rule.declarations = declarations;
+    this.__sheet.__commit();
+  };
+  CSSStyleDeclaration.prototype.removeProperty = function (name) {
+    var old = this.getPropertyValue(name);
+    var wanted = String(name).toLowerCase();
+    this.__rule.declarations = this.__rule.declarations.filter(function (d) { return d[0].toLowerCase() !== wanted; });
+    this.__sheet.__commit();
+    return old;
+  };
+  window.CSSStyleDeclaration = CSSStyleDeclaration;
+
+  function CSSStyleRule(rule, sheet) {
+    this.__rule = rule;
+    this.__sheet = sheet;
+    this.style = new CSSStyleDeclaration(rule, sheet);
+  }
+  CSSStyleRule.prototype.type = 1;
+  Object.defineProperty(CSSStyleRule.prototype, 'selectorText', {
+    get: function () { return this.__rule.selectorText; },
+    set: function (text) { this.__rule.selectorText = String(text); this.__sheet.__commit(); },
+    configurable: true, enumerable: true
+  });
+  Object.defineProperty(CSSStyleRule.prototype, 'cssText', {
+    get: function () { return ruleText(this.__rule); },
+    configurable: true, enumerable: true
+  });
+  window.CSSStyleRule = CSSStyleRule;
+
+  function CSSMediaRule(rule, sheet) {
+    this.__rule = rule;
+    this.__sheet = sheet;
+    this.cssRules = rule.cssRules.map(function (inner) { return wrapRule(inner, sheet); });
+  }
+  CSSMediaRule.prototype.type = 4;
+  Object.defineProperty(CSSMediaRule.prototype, 'conditionText', {
+    get: function () { return this.__rule.conditionText; },
+    configurable: true, enumerable: true
+  });
+  Object.defineProperty(CSSMediaRule.prototype, 'cssText', {
+    get: function () { return ruleText(this.__rule); },
+    configurable: true, enumerable: true
+  });
+  window.CSSMediaRule = CSSMediaRule;
+
+  function wrapRule(rule, sheet) {
+    if (rule.type === 1) return new CSSStyleRule(rule, sheet);
+    if (rule.type === 4 || rule.type === 12) return new CSSMediaRule(rule, sheet);
+    return { type: 0, cssText: '' };
+  }
+
   function CSSStyleSheet(options) {
     if (!(this instanceof CSSStyleSheet)) throw new TypeError("Failed to construct 'CSSStyleSheet': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
-    this.__rules = [];
+    this.__text = '';
+    this.__cache = null;
     this.__adopted = false;
-    this.__applied = 0;
     this.disabled = false;
     this.ownerNode = null;
     this.title = null;
@@ -617,9 +714,28 @@
     this.href = null;
     this.parentStyleSheet = null;
   }
+  // The sheet's text: a <style> element's own text, or what the sheet was given.
+  CSSStyleSheet.prototype.__source = function () {
+    return this.ownerNode ? (this.ownerNode.textContent || '') : this.__text;
+  };
+  CSSStyleSheet.prototype.__model = function () {
+    var text = this.__source();
+    if (!this.__cache || this.__cache.text !== text) this.__cache = { text: text, model: parseCss(text) };
+    return this.__cache.model;
+  };
+  // Writes the model back as the sheet's text, and lets the page follow it.
+  CSSStyleSheet.prototype.__commit = function () {
+    var model = this.__model();
+    var text = modelText(model);
+    if (this.ownerNode) this.ownerNode.textContent = text;
+    else this.__text = text;
+    this.__cache = { text: text, model: model };
+    if (this.__adopted) syncAdopted();
+  };
   Object.defineProperty(CSSStyleSheet.prototype, 'cssRules', {
     get: function () {
-      return this.__rules.map(function (text) { return { cssText: text, type: 1 }; });
+      var sheet = this;
+      return this.__model().map(function (rule) { return wrapRule(rule, sheet); });
     },
     configurable: true, enumerable: true
   });
@@ -627,36 +743,38 @@
     get: function () { return this.cssRules; },
     configurable: true, enumerable: true
   });
-  // A change to an adopted sheet rebuilds the page's rules from all adopted sheets.
-  CSSStyleSheet.prototype.__changed = function () {
-    if (this.__adopted) syncAdopted();
-  };
   CSSStyleSheet.prototype.insertRule = function (text, index) {
-    text = String(text);
-    var at = index === undefined ? this.__rules.length : Number(index) || 0;
-    if (at < 0 || at > this.__rules.length) {
+    var model = this.__model();
+    var at = index === undefined ? model.length : Number(index) || 0;
+    if (at < 0 || at > model.length) {
       throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided (" + at + ") is larger than the length of the rule list.", 'IndexSizeError');
     }
-    this.__rules.splice(at, 0, text);
-    this.__changed();
+    var parsed = parseCss(text);
+    if (parsed.length === 0) throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to parse the rule '" + text + "'.", 'SyntaxError');
+    model.splice(at, 0, parsed[0]);
+    this.__commit();
     return at;
   };
   CSSStyleSheet.prototype.addRule = function (selector, style, index) {
+    var model = this.__model();
     var text = String(selector) + ' { ' + (style === undefined ? '' : String(style)) + ' }';
-    return this.insertRule(text, index === undefined ? this.__rules.length : index);
+    return this.insertRule(text, index === undefined ? model.length : index);
   };
   CSSStyleSheet.prototype.deleteRule = function (index) {
+    var model = this.__model();
     var at = Number(index) || 0;
-    if (at < 0 || at >= this.__rules.length) {
+    if (at < 0 || at >= model.length) {
       throw new DOMException("Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided (" + at + ") is larger than the length of the rule list.", 'IndexSizeError');
     }
-    this.__rules.splice(at, 1);
-    this.__changed();
+    model.splice(at, 1);
+    this.__commit();
   };
   CSSStyleSheet.prototype.removeRule = function (index) { this.deleteRule(index === undefined ? 0 : index); };
   CSSStyleSheet.prototype.replaceSync = function (text) {
-    this.__rules = [String(text)];
-    this.__changed();
+    if (this.ownerNode) this.ownerNode.textContent = String(text);
+    else this.__text = String(text);
+    this.__cache = null;
+    if (this.__adopted) syncAdopted();
   };
   CSSStyleSheet.prototype.replace = function (text) {
     this.replaceSync(text);
@@ -664,7 +782,7 @@
   };
   window.CSSStyleSheet = CSSStyleSheet;
 
-  // A `<style>` element's sheet: its text is its one rule block.
+  // A <style> element's sheet, kept per element.
   var styleSheetsOf = new WeakMap();
   Object.defineProperty(document, 'styleSheets', {
     get: function () {
@@ -675,7 +793,6 @@
         if (!sheet) {
           sheet = new CSSStyleSheet();
           sheet.ownerNode = styles[i];
-          sheet.__rules = [styles[i].textContent || ''];
           styleSheetsOf.set(styles[i], sheet);
         }
         sheets.push(sheet);
@@ -685,8 +802,9 @@
     configurable: true, enumerable: true
   });
   var adoptedSheets = [];
+  // The page's adopted rules are the adopted sheets' text, in order.
   function syncAdopted() {
-    var text = adoptedSheets.map(function (sheet) { return sheet.__rules.join('\n'); }).join('\n');
+    var text = adoptedSheets.map(function (sheet) { return sheet.__source(); }).join('\n');
     if (typeof document.__celerisSetAdoptedCss === 'function') document.__celerisSetAdoptedCss(text);
   }
   Object.defineProperty(document, 'adoptedStyleSheets', {

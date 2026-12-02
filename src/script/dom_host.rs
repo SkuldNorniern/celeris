@@ -102,6 +102,8 @@ const WRAP_NODE: u32 = 7001;
 const DECLARED: u32 = 7002;
 /// `document.__celerisSetAdoptedCss(text)`: adds the rules of CSS text to the page.
 const SET_ADOPTED_CSS: u32 = 7003;
+/// `document.__celerisParseCss(text)`: the rules of CSS text as JSON, for the CSSOM.
+const PARSE_CSS: u32 = 7004;
 
 /// Properties that read and write an attribute of the same meaning.
 const REFLECTED: &[(&str, &str)] = &[
@@ -431,6 +433,7 @@ impl DocumentHost {
         methods(heap, document, &[
             (WRAP_NODE, "__celeris_wrap", 1),
             (SET_ADOPTED_CSS, "__celerisSetAdoptedCss", 1),
+            (PARSE_CSS, "__celerisParseCss", 1),
             (GET_BY_ID, "getElementById", 1),
             (CREATE_ELEMENT, "createElement", 1),
             (CREATE_TEXT, "createTextNode", 1),
@@ -726,6 +729,10 @@ impl DocumentHost {
                 // An empty id attribute does not give an element an ID.
                 let node = if id.is_empty() { None } else { find_id(&self.root.borrow(), &id).map(Node::id) };
                 Ok(self.wrap(node, heap))
+            }
+            PARSE_CSS => {
+                let text = string_argument(args, 0)?;
+                Ok(Value::String(crate::css::rules::rules_json(&crate::rendering::parse_css(&text))))
             }
             SET_ADOPTED_CSS => {
                 let text = string_argument(args, 0)?;

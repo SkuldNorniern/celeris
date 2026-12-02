@@ -49,3 +49,26 @@ impl Selector {
         Specificity(ids, classes, types)
     }
 }
+
+impl Selector {
+    /// The selector as CSS text, with single spaces between its parts.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for component in &self.components {
+            match component {
+                SelectorComponent::Type(name) => out.push_str(name),
+                SelectorComponent::Id(name) => out.push_str(&format!("#{name}")),
+                SelectorComponent::Class(name) => out.push_str(&format!(".{name}")),
+                SelectorComponent::Universal => out.push('*'),
+                SelectorComponent::Descendant => out.push(' '),
+                SelectorComponent::Child => out.push_str(" > "),
+                SelectorComponent::Adjacent => out.push_str(" + "),
+                SelectorComponent::Sibling => out.push_str(" ~ "),
+                SelectorComponent::PseudoClass(name) | SelectorComponent::PseudoElement(name) => out.push_str(name),
+                SelectorComponent::Attribute(name, Some(value)) => out.push_str(&format!("[{name}={value}]")),
+                SelectorComponent::Attribute(name, None) => out.push_str(&format!("[{name}]")),
+            }
+        }
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+}

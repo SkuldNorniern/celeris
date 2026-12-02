@@ -321,7 +321,7 @@ pub struct SheetEntry {
 }
 
 /// Parses CSS text into its rules (none if the parser fails).
-fn parse_css(text: &str) -> Vec<crate::css::rules::Rule> {
+pub(crate) fn parse_css(text: &str) -> Vec<crate::css::rules::Rule> {
     let mut parser = crate::css::parser::CssParser::new(text.to_string());
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse())) {
         Ok(parsed) => parsed.rules().to_vec(),

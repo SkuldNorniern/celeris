@@ -155,3 +155,51 @@ impl Default for Declaration {
 
 
 
+
+/// The rules as JSON for the page's CSSOM: each is `{"type", "selectorText",
+/// "declarations": [[name, value]...]}` for a style rule, or `{"type",
+/// "conditionText", "cssRules"}` for `@media` and `@supports`; other rules are
+/// `{"type": 0}`.
+pub fn rules_json(rules: &[Rule]) -> String {
+    let items: Vec<String> = rules.iter().map(rule_json).collect();
+    format!("[{}]", items.join(","))
+}
+
+fn rule_json(rule: &Rule) -> String {
+    match rule {
+        Rule::StyleRule { selectors, declarations } => {
+            let selector = selectors.iter().map(crate::css::selector::Selector::text).collect::<Vec<_>>().join(", ");
+            let declarations: Vec<String> = declarations
+                .iter()
+                .map(|d| format!("[{},{}]", json_text(&d.property), json_text(&d.value.css_text())))
+                .collect();
+            format!("{{\"type\":1,\"selectorText\":{},\"declarations\":[{}]}}", json_text(&selector), declarations.join(","))
+        }
+        Rule::AtRule(AtRule::Media { condition, rules }) => nested_json(4, condition, rules),
+        Rule::AtRule(AtRule::Supports { condition, rules }) => nested_json(12, condition, rules),
+        _ => "{\"type\":0}".to_string(),
+    }
+}
+
+fn nested_json(kind: u32, condition: &str, rules: &[Box<Rule>]) -> String {
+    let inner: Vec<String> = rules.iter().map(|rule| rule_json(rule)).collect();
+    format!("{{\"type\":{kind},\"conditionText\":{},\"cssRules\":[{}]}}", json_text(condition), inner.join(","))
+}
+
+/// A JSON string literal.
+fn json_text(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\u{5c}' => out.push_str("\\\\"),
+            '\n' => out.push_str("\n"),
+            '\r' => out.push_str("\r"),
+            '\t' => out.push_str("\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
