@@ -192,6 +192,10 @@ impl LayoutEngine {
         self.measure.as_ref()
     }
 
+    pub fn measure_handle(&self) -> std::sync::Arc<dyn super::TextMeasure> {
+        std::sync::Arc::clone(&self.measure)
+    }
+
     pub fn set_text_measure(&mut self, measure: std::sync::Arc<dyn super::TextMeasure>) {
         self.measure = measure;
     }

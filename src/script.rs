@@ -127,9 +127,8 @@ pub trait ScriptEngine {
     /// Makes the document visible to scripts, where the engine supports it.
     fn bind_document(&mut self, _document: Rc<RefCell<dom::Node>>) {}
 
-    /// Gives the page's DOM the element boxes of the latest layout, which its
-    /// geometry reads (`getBoundingClientRect` and the offset and client metrics).
-    fn set_layout(&mut self, _boxes: &[(usize, [f32; 4])]) {}
+    /// The page's layout, which its geometry reads lay out on demand.
+    fn set_layout_service(&mut self, _layout: Rc<crate::rendering::LayoutService>) {}
 
     /// Fires `DOMContentLoaded`, where the engine supports events.
     fn dom_content_loaded(&mut self) -> Result<(), String> {
@@ -227,6 +226,7 @@ mod liora_engine {
         console: Option<ConsoleSender>,
         realm: Realm,
         document: Option<Rc<DocumentHost>>,
+        layout: Option<Rc<crate::rendering::LayoutService>>,
         interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         url: String,
         viewport: (u32, u32),
@@ -242,6 +242,7 @@ mod liora_engine {
                 in_frame: false,
                 realm: page_realm(),
                 document: None,
+                layout: None,
                 interrupt: None,
                 url: "about:blank".to_string(),
                 viewport: (1280, 800),
@@ -442,10 +443,8 @@ mod liora_engine {
             self.interrupt = flag;
         }
 
-        fn set_layout(&mut self, boxes: &[(usize, [f32; 4])]) {
-            if let Some(document) = &self.document {
-                document.set_layout(boxes);
-            }
+        fn set_layout_service(&mut self, layout: Rc<crate::rendering::LayoutService>) {
+            self.layout = Some(layout);
         }
 
         fn begin_page(&mut self) {
@@ -565,7 +564,7 @@ mod liora_engine {
         }
 
         fn bind_document(&mut self, document: Rc<RefCell<dom::Node>>) {
-            self.document = Some(Rc::new(DocumentHost::install(&mut self.realm, document, &self.url)));
+            self.document = Some(Rc::new(DocumentHost::install(&mut self.realm, document, &self.url, self.layout.clone())));
             super::web_host::install(&mut self.realm);
             let hints = crate::networking::client_hints();
             let environment = [

@@ -262,25 +262,121 @@ impl Renderer {
         images: &flow::ImageSizes,
         frames: &flow::Frames,
     ) -> DisplayList {
-        let viewport = computed::Viewport {
-            width: self.layout_engine.viewport_width() as f32,
-            height: self.layout_engine.viewport_height() as f32,
+        let viewport = (self.layout_engine.viewport_width(), self.layout_engine.viewport_height());
+        layout_page(root, styles, images, frames, self.layout_engine.measure(), viewport)
+    }
+
+    /// The text measure layout uses, shared so a layout service can lay out with it too.
+    pub fn measure_handle(&self) -> Arc<dyn TextMeasure> {
+        self.layout_engine.measure_handle()
+    }
+}
+
+/// Lays out a page's document for a viewport of `(width, height)` pixels.
+pub fn layout_page(
+    root: &crate::dom::Node,
+    styles: &crate::css::style::StyleEngine,
+    images: &flow::ImageSizes,
+    frames: &flow::Frames,
+    measure: &dyn TextMeasure,
+    (width, height): (u32, u32),
+) -> DisplayList {
+    let viewport = computed::Viewport { width: width as f32, height: height as f32 };
+    let media = crate::css::style::Media { width: viewport.width, height: viewport.height };
+    let composed = shadow::compose(root);
+    let root: &crate::dom::Node = &composed;
+    let cascade = styles.cascade(root, &media);
+    flow::layout(root, &cascade, measure, viewport, images, frames)
+}
+
+/// A page's layout, shared by the browser and the page's script host. Geometry
+/// reads lay the page out again first when the page changed since the last
+/// layout, so a script that mutates and then measures sees the new geometry.
+pub struct LayoutService {
+    pub root: std::rc::Rc<std::cell::RefCell<crate::dom::Node>>,
+    pub styles: std::cell::RefCell<crate::css::style::StyleEngine>,
+    pub images: std::cell::RefCell<flow::ImageSizes>,
+    pub frames: std::cell::RefCell<flow::Frames>,
+    measure: std::cell::RefCell<Arc<dyn TextMeasure>>,
+    viewport: std::cell::Cell<(u32, u32)>,
+    dirty: std::cell::Cell<bool>,
+    current: std::cell::RefCell<Option<DisplayList>>,
+}
+
+impl LayoutService {
+    pub fn new(
+        root: std::rc::Rc<std::cell::RefCell<crate::dom::Node>>,
+        styles: crate::css::style::StyleEngine,
+        images: flow::ImageSizes,
+        frames: flow::Frames,
+        measure: Arc<dyn TextMeasure>,
+        viewport: (u32, u32),
+    ) -> std::rc::Rc<Self> {
+        std::rc::Rc::new(Self {
+            root,
+            styles: std::cell::RefCell::new(styles),
+            images: std::cell::RefCell::new(images),
+            frames: std::cell::RefCell::new(frames),
+            measure: std::cell::RefCell::new(measure),
+            viewport: std::cell::Cell::new(viewport),
+            dirty: std::cell::Cell::new(true),
+            current: std::cell::RefCell::new(None),
+        })
+    }
+
+    /// Records that the page changed, so the next geometry read lays it out again.
+    pub fn mark_dirty(&self) {
+        self.dirty.set(true);
+    }
+
+    pub fn set_viewport(&self, width: u32, height: u32) {
+        self.viewport.set((width, height));
+        self.mark_dirty();
+    }
+
+    pub fn set_measure(&self, measure: Arc<dyn TextMeasure>) {
+        *self.measure.borrow_mut() = measure;
+        self.mark_dirty();
+    }
+
+    /// Lays the page out now and keeps the result for geometry reads.
+    pub fn relayout(&self) -> DisplayList {
+        let list = {
+            let root = self.root.borrow();
+            let styles = self.styles.borrow();
+            let images = self.images.borrow();
+            let frames = self.frames.borrow();
+            let measure = self.measure.borrow().clone();
+            layout_page(&root, &styles, &images, &frames, measure.as_ref(), self.viewport.get())
         };
-        let media = crate::css::style::Media { width: viewport.width, height: viewport.height };
-        let started = std::time::Instant::now();
-        let composed = shadow::compose(root);
-        let root: &crate::dom::Node = &composed;
-        let cascade = styles.cascade(root, &media);
-        let styled = started.elapsed();
-        let list = flow::layout(root, &cascade, self.layout_engine.measure(), viewport, images, frames);
-        log::debug!(
-            "style {:.1} ms ({} styles, {} threads), layout {:.1} ms",
-            styled.as_secs_f64() * 1000.0,
-            cascade.len(),
-            crate::parallel::threads(),
-            (started.elapsed() - styled).as_secs_f64() * 1000.0
-        );
+        self.dirty.set(false);
+        *self.current.borrow_mut() = Some(list.clone());
         list
+    }
+
+    /// The border box `(x, y, width, height)` of an element in the current
+    /// layout, laid out again first if the page changed. Elements with several
+    /// fragments give their union.
+    pub fn element_box(&self, node: usize) -> Option<[f32; 4]> {
+        if self.dirty.get() || self.current.borrow().is_none() {
+            self.relayout();
+        }
+        let current = self.current.borrow();
+        let mut found: Option<[f32; 4]> = None;
+        for (element, [x, y, width, height]) in current.as_ref()?.element_boxes() {
+            if *element != node {
+                continue;
+            }
+            found = Some(match found {
+                None => [*x, *y, *width, *height],
+                Some([ex, ey, ew, eh]) => {
+                    let (left, top) = (ex.min(*x), ey.min(*y));
+                    let (right, bottom) = ((ex + ew).max(x + width), (ey + eh).max(y + height));
+                    [left, top, right - left, bottom - top]
+                }
+            });
+        }
+        found
     }
 }
 

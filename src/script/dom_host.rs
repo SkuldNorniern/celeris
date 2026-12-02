@@ -167,9 +167,8 @@ pub(super) struct DocumentHost {
     class_lists: RefCell<HashMap<usize, usize>>,
     style_of: RefCell<HashMap<usize, usize>>,
     class_list_of: RefCell<HashMap<usize, usize>>,
-    /// Each element's border box from the last layout: (x, y, width, height),
-    /// union over its fragments.
-    layout: RefCell<HashMap<usize, [f32; 4]>>,
+    /// The page's layout: element geometry is read through it, and DOM changes mark it dirty.
+    layout: Option<Rc<crate::rendering::LayoutService>>,
     /// `<script>` elements made by `createElement`: they run once inserted.
     created_scripts: RefCell<Vec<usize>>,
 }
@@ -285,25 +284,12 @@ fn accessors(heap: &mut Heap, object: usize, list: &[(&str, u32, Option<u32>)]) 
 }
 
 impl DocumentHost {
-    /// Replaces the element boxes of the last layout, taking each element's union.
-    pub(super) fn set_layout(&self, boxes: &[(usize, [f32; 4])]) {
-        let mut layout = self.layout.borrow_mut();
-        layout.clear();
-        for (node, [x, y, width, height]) in boxes {
-            layout
-                .entry(*node)
-                .and_modify(|[ex, ey, ew, eh]| {
-                    let (right, bottom) = ((*ex + *ew).max(x + width), (*ey + *eh).max(y + height));
-                    *ex = ex.min(*x);
-                    *ey = ey.min(*y);
-                    *ew = right - *ex;
-                    *eh = bottom - *ey;
-                })
-                .or_insert([*x, *y, *width, *height]);
-        }
-    }
-
-    pub(super) fn install(realm: &mut Realm, root: Rc<RefCell<Node>>, base_url: &str) -> Self {
+    pub(super) fn install(
+        realm: &mut Realm,
+        root: Rc<RefCell<Node>>,
+        base_url: &str,
+        layout: Option<Rc<crate::rendering::LayoutService>>,
+    ) -> Self {
         let heap = realm.heap_mut();
         // EventTarget <- Node <- CharacterData <- Text / Comment,
         //                     <- Element <- HTMLElement / SVGElement,
@@ -562,12 +548,17 @@ impl DocumentHost {
             class_lists: RefCell::new(HashMap::new()),
             style_of: RefCell::new(HashMap::new()),
             class_list_of: RefCell::new(HashMap::new()),
-            layout: RefCell::new(HashMap::new()),
+            layout,
             created_scripts: RefCell::new(Vec::new()),
         }
     }
 
     fn with_forest<R>(&self, work: impl FnOnce(&mut Forest<'_>) -> R) -> R {
+        // Reads through the forest mark the layout dirty too: they are not told
+        // apart yet, so a query before a measurement lays the page out again.
+        if let Some(layout) = &self.layout {
+            layout.mark_dirty();
+        }
         let mut root = self.root.borrow_mut();
         let mut detached = self.detached.borrow_mut();
         work(&mut Forest { root: &mut root, detached: &mut detached })
@@ -941,7 +932,7 @@ impl DocumentHost {
             HAS_CHILD_NODES => Ok(Value::Bool(self.with_forest(|forest| forest.get_ref(id).is_some_and(|n| !n.children().is_empty())))),
             NOTHING => Ok(Value::Undefined),
             RECT => {
-                let [x, y, width, height] = self.layout.borrow().get(&id).copied().unwrap_or([0.0; 4]);
+                let [x, y, width, height] = self.layout.as_ref().and_then(|layout| layout.element_box(id)).unwrap_or([0.0; 4]);
                 let rect = heap.alloc_object();
                 let values = [
                     ("x", x), ("y", y), ("top", y), ("left", x),

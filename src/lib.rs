@@ -94,11 +94,8 @@ struct Page {
     root: std::rc::Rc<std::cell::RefCell<dom::Node>>,
     /// Navigations started by the user's form submissions.
     requests: Vec<PageRequest>,
-    styles: css::style::StyleEngine,
-    /// The page's images that have loaded.
-    images: rendering::flow::ImageSizes,
-    /// Its iframes' documents, laid out.
-    frames: rendering::flow::Frames,
+    /// The styles, images and iframes the layout reads, shared with the script host.
+    layout: std::rc::Rc<rendering::LayoutService>,
     /// The browsers running those documents, by iframe node: they keep their
     /// timers and scripts going, and their changes repaint the frame.
     child_frames: std::collections::HashMap<usize, Browser>,
@@ -157,6 +154,9 @@ impl Browser {
         self.viewport = (width, height);
         self.renderer.set_viewport_size(width, height);
         self.script.set_viewport(width, height);
+        if let Some(page) = self.page.as_ref() {
+            page.layout.set_viewport(width, height);
+        }
     }
 
     /// Stops page bytecode at interpreter checkpoints when the host sets the
@@ -169,10 +169,7 @@ impl Browser {
     /// re-running scripts. Returns None before a page has loaded.
     pub fn reflow(&mut self) -> Option<rendering::DisplayList> {
         let page = self.page.as_ref()?;
-        let root = page.root.borrow();
-        let list = self.renderer.layout_document(&root, &page.styles, &page.images, &page.frames);
-        self.script.set_layout(list.element_boxes());
-        Some(list)
+        Some(page.layout.relayout())
     }
 
     /// A click at `(x, y)` in page content coordinates (the page's scroll offset
@@ -199,7 +196,7 @@ impl Browser {
             let reflowed = child.reflow();
             if let Some(page) = self.page.as_mut() {
                 if let Some(list) = reflowed {
-                    page.frames.insert(node, std::sync::Arc::new(list));
+                    page.layout.frames.borrow_mut().insert(node, std::sync::Arc::new(list));
                 }
                 page.child_frames.insert(node, child);
             }
@@ -247,7 +244,7 @@ impl Browser {
                 }
             }
             for (node, list) in repainted.iter() {
-                page.frames.insert(*node, list.clone());
+                page.layout.frames.borrow_mut().insert(*node, list.clone());
             }
         }
         ran |= !repainted.is_empty();
@@ -273,10 +270,10 @@ impl Browser {
         let mut sources = Vec::new();
         collect_image_sources(&page.root.borrow(), &mut sources);
         let mut seen = std::collections::HashSet::new();
-        sources.retain(|s| !page.images.contains_key(s) && seen.insert(s.clone()));
+        sources.retain(|s| !page.layout.images.borrow().contains_key(s) && seen.insert(s.clone()));
         sources.truncate(MAX_IMAGES);
         // Mask images come from the stylesheets, after the document's own images.
-        sources.extend(page.styles.mask_urls().into_iter().filter(|s| !page.images.contains_key(s) && seen.insert(s.clone())).take(MAX_IMAGES));
+        sources.extend(page.layout.styles.borrow().mask_urls().into_iter().filter(|s| !page.layout.images.borrow().contains_key(s) && seen.insert(s.clone())).take(MAX_IMAGES));
         if sources.is_empty() {
             return false;
         }
@@ -309,7 +306,7 @@ impl Browser {
         let mut any = false;
         for (source, data) in found {
             if let Some((width, height)) = image::probe(&data) {
-                page.images.insert(source, rendering::flow::LoadedImage { width: width as f32, height: height as f32, data });
+                page.layout.images.borrow_mut().insert(source, rendering::flow::LoadedImage { width: width as f32, height: height as f32, data });
                 any = true;
             }
         }
@@ -320,6 +317,9 @@ impl Browser {
     /// layout guesses widths from character counts.
     pub fn set_text_measure(&mut self, measure: std::sync::Arc<dyn rendering::TextMeasure>) {
         self.measure = Some(std::sync::Arc::clone(&measure));
+        if let Some(page) = self.page.as_ref() {
+            page.layout.set_measure(std::sync::Arc::clone(&measure));
+        }
         self.renderer.set_text_measure(measure);
     }
 
@@ -561,6 +561,18 @@ impl Browser {
             }
         }
 
+        // The layout is shared with the script host from the start, so a script
+        // that measures while the page loads gets geometry. Its styles are set
+        // once the page's stylesheets have loaded.
+        let layout = rendering::LayoutService::new(
+            std::rc::Rc::clone(&shared_dom_root),
+            css::style::StyleEngine::new(Default::default()),
+            rendering::flow::ImageSizes::new(),
+            rendering::flow::Frames::new(),
+            self.renderer.measure_handle(),
+            self.viewport,
+        );
+        self.script.set_layout_service(std::rc::Rc::clone(&layout));
         if self.config.enable_javascript {
             self.script.begin_page();
             self.script.set_page(url, self.viewport);
@@ -598,13 +610,13 @@ impl Browser {
         drop(prefetch);
         log::info!(target: "browser", "Loaded stylesheet with {} rules", stylesheet.rules().len());
         drop(root);
+        *layout.styles.borrow_mut() = css::style::StyleEngine::new(stylesheet);
+        layout.mark_dirty();
         self.page = Some(Page {
             root: std::rc::Rc::clone(&shared_dom_root),
-            styles: css::style::StyleEngine::new(stylesheet),
-            images: rendering::flow::ImageSizes::new(),
             base_url: url.to_string(),
             requests: Vec::new(),
-            frames: rendering::flow::Frames::new(),
+            layout,
             child_frames: std::collections::HashMap::new(),
         });
         self.load_frames().await;
@@ -864,7 +876,8 @@ impl Browser {
             }
         }
         if let Some(page) = self.page.as_mut() {
-            page.frames = frames;
+            *page.layout.frames.borrow_mut() = frames;
+            page.layout.mark_dirty();
             page.child_frames = children;
         }
     }
