@@ -554,14 +554,18 @@ impl DocumentHost {
     }
 
     fn with_forest<R>(&self, work: impl FnOnce(&mut Forest<'_>) -> R) -> R {
-        // Reads through the forest mark the layout dirty too: they are not told
-        // apart yet, so a query before a measurement lays the page out again.
-        if let Some(layout) = &self.layout {
-            layout.mark_dirty();
-        }
         let mut root = self.root.borrow_mut();
         let mut detached = self.detached.borrow_mut();
-        work(&mut Forest { root: &mut root, detached: &mut detached })
+        let mut forest = Forest { root: &mut root, detached: &mut detached, mutated: false };
+        let result = work(&mut forest);
+        // Only a forest that handed out a node for mutation can change the layout;
+        // queries leave a clean layout alone.
+        if forest.mutated
+            && let Some(layout) = &self.layout
+        {
+            layout.mark_dirty();
+        }
+        result
     }
 
     /// Whether the tree's root is the document node itself rather than

@@ -13,10 +13,13 @@ pub(super) const FRAGMENT: &str = "#document-fragment";
 pub(super) struct Forest<'a> {
     pub root: &'a mut Node,
     pub detached: &'a mut Vec<Node>,
+    /// Set once the forest hands out a node for mutation: the page may have changed.
+    pub mutated: bool,
 }
 
 impl Forest<'_> {
     pub fn get(&mut self, id: usize) -> Option<&mut Node> {
+        self.mutated = true;
         if let Some(node) = find(self.root, id) {
             return Some(node);
         }
@@ -359,7 +362,7 @@ mod tests {
         let div = element("div");
         let div_id = div.id();
         detached.push(div);
-        let mut forest = Forest { root: &mut root, detached: &mut detached };
+        let mut forest = Forest { root: &mut root, detached: &mut detached, mutated: false };
         forest.insert(body_id, div_id, Some(p_id)).unwrap();
         assert_eq!(forest.parent_of(div_id), Some((body_id, 0)));
         assert_eq!(forest.insert(div_id, body_id, None), Err("HierarchyRequestError"));
