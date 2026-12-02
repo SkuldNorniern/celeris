@@ -2325,7 +2325,7 @@ mod tests {
         let (list, _) = browser.load_url(&format!("http://{address}/")).await.unwrap();
         server.join().unwrap();
         let messages: Vec<_> = rx.try_iter().collect();
-        assert!(messages.iter().any(|(level, message)| level == "error" && message.contains("inline script") && (message.contains("execution cancelled") || message.contains("instruction limit exceeded"))));
+        assert!(messages.iter().any(|(level, message)| level == "error" && message.contains("inline script") && message.contains("execution cancelled")));
         assert!(messages.iter().any(|(level, message)| level == "log" && message == "continued"));
         assert!(list.items().iter().any(|item| matches!(item,
             crate::rendering::DisplayItem::Text { content, color, style, .. }
