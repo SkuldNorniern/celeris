@@ -676,8 +676,18 @@ fn length(value: &Value, font: f32, viewport: Viewport) -> Option<Len> {
                 }
             }
             "clamp" => {
+                // clamp(min, preferred, max) is max(min, min(preferred, max)).
                 let values: Vec<Len> = args.iter().filter_map(|a| length(a, font, viewport)).collect();
-                *values.get(1).or(values.first())?
+                let [low, preferred, high] = match values.as_slice() {
+                    [a, b, c] => [*a, *b, *c],
+                    _ => return values.get(1).copied().or(values.first().copied()),
+                };
+                match (low.resolve(0.0), preferred.resolve(0.0), high.resolve(0.0)) {
+                    (Some(low), Some(preferred), Some(high)) => {
+                        Len::px(preferred.min(high).max(low))
+                    }
+                    _ => preferred,
+                }
             }
             _ => return None,
         },
@@ -2067,6 +2077,22 @@ mod tests {
         assert_eq!(s.line_px(), 48.0);
         assert_eq!(s.families, ["Georgia", "serif"]);
         assert_eq!(s.width.resolve(200.0), Some(90.0));
+    }
+
+    #[test]
+    fn clamp_keeps_its_preferred_value_between_the_bounds() {
+        let width_of = |value: &str| {
+            style_of(
+                &format!(".box {{ width: {value} }}"),
+                "<html><body><div class='box' id='t'>x</div></body></html>",
+            )
+            .width
+        };
+        assert_eq!(width_of("clamp(50px, 20px, 120px)"), Len::px(50.0), "below the minimum");
+        assert_eq!(width_of("clamp(50px, 80px, 120px)"), Len::px(80.0), "within the bounds");
+        assert_eq!(width_of("clamp(50px, 400px, 120px)"), Len::px(120.0), "above the maximum");
+        let vw = width_of("clamp(10px, 50vw, 300px)").resolve(0.0).unwrap();
+        assert!((10.0..=300.0).contains(&vw), "a vw preferred value stays within its bounds: {vw}");
     }
 
     #[test]
