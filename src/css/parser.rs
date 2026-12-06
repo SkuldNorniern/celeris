@@ -135,6 +135,26 @@ mod regression_tests {
     }
 
     #[test]
+    fn large_sheets_keep_every_rule_and_vendor_keyframes_parse() {
+        let many: String = (0..12_000).map(|i| format!(".r{i} {{ color: red }}\n")).collect();
+        let sheet = CssParser::new(many).parse();
+        assert_eq!(sheet.rules().len(), 12_000, "no rule cap drops rules past 10000");
+        let sheet = CssParser::new("@-webkit-keyframes spin { to { opacity: 1 } }".into()).parse();
+        assert!(matches!(sheet.rules().first(), Some(Rule::AtRule(super::super::AtRule::Keyframes { .. }))));
+    }
+
+    #[test]
+    fn attribute_case_flag_compares_ignoring_case() {
+        let dom = crate::html::parser::Parser::new("<p data-x='ABC' id='a'></p><p data-x='ABD' id='b'></p>".into()).parse();
+        let sheet = CssParser::new("[data-x=abc i] { color: red }".into()).parse();
+        let styled = crate::css::style::StyleEngine::new(sheet).apply_styles(dom.root().expect("root"));
+        let first = styled.child(styled.node.children()[0].clone());
+        let second = styled.child(styled.node.children()[1].clone());
+        assert!(first.get_style("color").is_some(), "ABC matches abc with the i flag");
+        assert!(second.get_style("color").is_none(), "ABD does not");
+    }
+
+    #[test]
     fn keyframes_with_percentage_and_list_selectors_parse() {
         let sheet = CssParser::new("@keyframes spin { 0%, 50% { opacity: 0 } to { opacity: 1 } }".into()).parse();
         assert_eq!(sheet.rules().len(), 1);
@@ -164,8 +184,7 @@ impl CssParser {
     pub fn parse(&mut self) -> StyleSheet {
         let mut stylesheet = StyleSheet::new();
         let mut skipped = 0;
-        const MAX_RULES: usize = 10000;
-        while !self.eof() && stylesheet.rules().len() < MAX_RULES {
+        while !self.eof() {
             self.consume_whitespace();
             if self.eof() { break; }
             let start = self.position;
@@ -204,9 +223,6 @@ impl CssParser {
         }
         if skipped > 0 {
             log::warn!(target: "css", "Skipped {} unsupported or malformed rules; continued parsing", skipped);
-        }
-        if !self.eof() {
-            log::warn!(target: "css", "Reached maximum rule limit ({})", MAX_RULES);
         }
         stylesheet
     }
@@ -378,7 +394,7 @@ impl CssParser {
 
         match rule_type.to_lowercase().as_str() {
             "media" => self.parse_media_rule(),
-            "keyframes" => self.parse_keyframes_rule(),
+            "keyframes" | "-webkit-keyframes" | "-moz-keyframes" => self.parse_keyframes_rule(),
             "font-face" => self.parse_font_face_rule(),
             "import" => self.parse_import_rule(),
             "layer" => self.parse_layer_rule(),
@@ -814,6 +830,16 @@ impl CssParser {
                     };
 
                     self.consume_whitespace();
+                    // `[attr=value i]`: the value compares ASCII case-insensitively. The flag rides on
+                    // the value as a marker character that cannot appear in a selector.
+                    let mut attr_value = attr_value;
+                    if attr_value.is_some() && matches!(self.peek_char(), 'i' | 'I' | 's' | 'S') {
+                        let flag = self.next_char();
+                        if flag.eq_ignore_ascii_case(&'i') {
+                            attr_value = attr_value.map(|value| format!("{value}\u{1}"));
+                        }
+                        self.consume_whitespace();
+                    }
                     if !self.expect_char(']') { return None; }
                     components.push(SelectorComponent::Attribute(attr_name, attr_value));
                 }

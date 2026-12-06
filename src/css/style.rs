@@ -1092,23 +1092,36 @@ fn matches_simple(node: &Node, component: &SelectorComponent) -> bool {
         }
         SelectorComponent::Attribute(name, None) => node.get_attribute(name).is_some(),
         SelectorComponent::Attribute(name, Some(value)) => {
+            // The case-insensitivity flag (`i`) rides on the value as a marker character.
+            let (value, ignore_case) = match value.strip_suffix('\u{1}') {
+                Some(value) => (value, true),
+                None => (value.as_str(), false),
+            };
             node.get_attribute(name).is_some_and(|actual| {
-                if let Some(expected) = value.strip_prefix("~=") {
-                    actual.split_whitespace().any(|word| word == expected)
-                } else if let Some(expected) = value.strip_prefix("|=") {
-                    actual == expected || actual.starts_with(&format!("{expected}-"))
-                } else if let Some(expected) = value.strip_prefix("^=") {
-                    !expected.is_empty() && actual.starts_with(expected)
-                } else if let Some(expected) = value.strip_prefix("$=") {
-                    !expected.is_empty() && actual.ends_with(expected)
-                } else if let Some(expected) = value.strip_prefix("*=") {
-                    !expected.is_empty() && actual.contains(expected)
-                } else {
-                    actual == value.strip_prefix('=').unwrap_or(value)
+                if ignore_case {
+                    return attribute_value_matches(&actual.to_ascii_lowercase(), &value.to_ascii_lowercase());
                 }
+                attribute_value_matches(actual, value)
             })
         }
         _ => false,
+    }
+}
+
+/// Whether an attribute's value satisfies one selector value (`=v`, `~=v`, `|=v`, `^=v`, `$=v`, `*=v`).
+fn attribute_value_matches(actual: &str, value: &str) -> bool {
+    if let Some(expected) = value.strip_prefix("~=") {
+        actual.split_whitespace().any(|word| word == expected)
+    } else if let Some(expected) = value.strip_prefix("|=") {
+        actual == expected || actual.starts_with(&format!("{expected}-"))
+    } else if let Some(expected) = value.strip_prefix("^=") {
+        !expected.is_empty() && actual.starts_with(expected)
+    } else if let Some(expected) = value.strip_prefix("$=") {
+        !expected.is_empty() && actual.ends_with(expected)
+    } else if let Some(expected) = value.strip_prefix("*=") {
+        !expected.is_empty() && actual.contains(expected)
+    } else {
+        actual == value.strip_prefix('=').unwrap_or(value)
     }
 }
 
