@@ -300,7 +300,11 @@ pub fn layout_page(
     let media = crate::css::style::Media { width: viewport.width, height: viewport.height };
     let composed = shadow::compose(root);
     let root: &crate::dom::Node = &composed;
+    let cascading = crate::script::profile::enabled().then(std::time::Instant::now);
     let cascade = styles.cascade(root, &media);
+    if let Some(cascading) = cascading {
+        crate::script::profile::record(crate::script::profile::CASCADE, cascading.elapsed());
+    }
     let list = flow::layout(root, &cascade, measure, viewport, images, frames, scrolls);
     (list, cascade)
 }

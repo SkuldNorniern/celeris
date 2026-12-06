@@ -10,6 +10,16 @@ use std::time::{Duration, Instant};
 pub const LAYOUT: u32 = u32::MAX - 1;
 pub const DIRTY: u32 = u32::MAX - 2;
 pub const CONSOLE: u32 = u32::MAX - 3;
+/// Time in a script run (`run_script`), host calls included.
+pub const RUN: u32 = u32::MAX - 5;
+/// Time in one pump of the page's timers and tasks (`pump`).
+pub const PUMP: u32 = u32::MAX - 6;
+/// Time in the page's timers and their tasks (`drain_tasks`), within a pump.
+pub const TIMERS: u32 = u32::MAX - 7;
+/// Time a page load or script waits for the network (`prefetch.take`).
+pub const NETWORK: u32 = u32::MAX - 8;
+/// Time computing the cascade (style matching) of a layout.
+pub const CASCADE: u32 = u32::MAX - 9;
 
 const REPORT_EVERY: Duration = Duration::from_secs(2);
 
@@ -32,6 +42,17 @@ pub fn record(key: u32, took: Duration) {
         entry.0 += 1;
         entry.1 += took;
     });
+}
+
+/// Awaits `future`, recording its wall time under `key` when profiling is on.
+pub async fn timed<T>(key: u32, future: impl std::future::Future<Output = T>) -> T {
+    if !enabled() {
+        return future.await;
+    }
+    let started = Instant::now();
+    let result = future.await;
+    record(key, started.elapsed());
+    result
 }
 
 /// Logs the costliest keys when the report interval has passed, then starts counting afresh.
@@ -64,6 +85,11 @@ pub fn label(key: u32) -> String {
         LAYOUT => "layout relayout".to_string(),
         DIRTY => "layout dirtied".to_string(),
         CONSOLE => "console message".to_string(),
+        RUN => "js run (host calls included)".to_string(),
+        PUMP => "pump (timers, sockets, fetch, inserts)".to_string(),
+        TIMERS => "timers and their tasks".to_string(),
+        NETWORK => "network wait".to_string(),
+        CASCADE => "cascade (style matching)".to_string(),
         key if key >= 10_000 => format!("web host op +{}", key - 10_000),
         key => format!("dom binding {key}"),
     }

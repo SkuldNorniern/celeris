@@ -609,6 +609,9 @@ mod liora_engine {
             }
             self.watch.end();
             let took = started.elapsed();
+            if super::profile::enabled() {
+                super::profile::record(super::profile::RUN, took);
+            }
             if source.len() >= LARGE_SCRIPT {
                 // Under profiling, parsing alone is timed too (the script is parsed a second time for this).
                 let parse = if super::profile::enabled() {
@@ -802,7 +805,11 @@ mod liora_engine {
             if self.document.is_none() {
                 return false;
             }
+            let timing = super::profile::enabled().then(std::time::Instant::now);
             let timers = self.drain_tasks(DUE_TIMER, Some(TICK_BUDGET));
+            if let Some(timing) = timing {
+                super::profile::record(super::profile::TIMERS, timing.elapsed());
+            }
             let sockets = self.run_script("__celeris_ws_ran = __celeris_ws_dispatch();", "websocket").is_ok() && self.realm.get_global("__celeris_ws_ran") == Value::Bool(true);
             let workers = self.web.workers_pending() && self.run_script("__celeris_worker_dispatch_events();", "worker").is_ok();
             let fetched = self.web.fetches_pending() && self.run_script("__celeris_fetch_dispatch();", "fetch").is_ok();

@@ -433,7 +433,11 @@ impl Browser {
         if self.page.is_none() {
             return false;
         }
+        let pumping = crate::script::profile::enabled().then(std::time::Instant::now);
         let mut ran = self.script.pump_due();
+        if let Some(pumping) = pumping {
+            crate::script::profile::record(crate::script::profile::PUMP, pumping.elapsed());
+        }
         self.take_script_form_requests();
         let mut repainted = Vec::new();
         if let Some(page) = self.page.as_mut() {
@@ -1449,7 +1453,7 @@ impl Browser {
     }
 
     async fn fetch_module(&mut self, url: &str, prefetch: &mut prefetch::Prefetch) -> Result<String, String> {
-        let response = prefetch.take(url).await?;
+        let response = crate::script::profile::timed(crate::script::profile::NETWORK, prefetch.take(url)).await?;
         if let Some(reason) = unusable(&response, "javascript") {
             return Err(reason);
         }
@@ -1479,7 +1483,7 @@ impl Browser {
             }
         };
         debug!(target: "browser", "Loading external JavaScript from {}", resolved);
-        let response = match prefetch.take(&resolved).await {
+        let response = match crate::script::profile::timed(crate::script::profile::NETWORK, prefetch.take(&resolved)).await {
             Ok(response) => response,
             Err(e) => {
                 log::warn!(target: "browser", "Failed to load external script {}: {}", resolved, e);
