@@ -1152,6 +1152,10 @@ impl DocumentHost {
             IS_CONNECTED => Ok(Value::Bool(dom_tree::find_ref(&self.root.borrow(), id).is_some())),
             b if (REFLECT_GET..REFLECT_GET + REFLECTED.len() as u32).contains(&b) => {
                 let attribute = REFLECTED[(b - REFLECT_GET) as usize].1;
+                // A textarea's value is its text, which is what layout paints.
+                if attribute == "value" && self.is_textarea(id) {
+                    return Ok(Value::String(self.text_of(id)));
+                }
                 let value = self.attribute(id, attribute);
                 // URL-valued attributes reflect as absolute URLs.
                 if matches!(attribute, "src" | "href" | "action")
@@ -1164,6 +1168,9 @@ impl DocumentHost {
             }
             b if (REFLECT_SET..REFLECT_SET + REFLECTED.len() as u32).contains(&b) => {
                 let attribute = REFLECTED[(b - REFLECT_SET) as usize].1;
+                if attribute == "value" && self.is_textarea(id) {
+                    return self.node_accessor(id, TEXT_SET, args, heap);
+                }
                 self.set_attribute(id, attribute, Some(string_argument(args, 0)?));
                 Ok(Value::Undefined)
             }
@@ -1177,6 +1184,11 @@ impl DocumentHost {
             }
             _ => Err(type_error("Unknown document binding")),
         }
+    }
+
+    /// Whether the node is a `<textarea>`.
+    fn is_textarea(&self, id: usize) -> bool {
+        self.with_forest(|f| f.get_ref(id).and_then(|n| n.tag_name()).is_some_and(|tag| tag.eq_ignore_ascii_case("textarea")))
     }
 
     /// The node's `style` or `classList` object, made once.
