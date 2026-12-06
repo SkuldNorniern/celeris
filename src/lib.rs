@@ -3674,6 +3674,16 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn ranges_span_nodes_and_follow_removals() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html("<html><body></body></html>", "https://example.test/range").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let seen = page_log(&mut browser, &rx, "var d = document.createElement('div'); d.innerHTML = '<p>hello</p><p>world</p>'; document.body.appendChild(d); var r = document.createRange(); r.setStart(d.firstChild.firstChild, 1); r.setEnd(d.lastChild.firstChild, 3); var text = r.toString(); var clone = r.cloneContents().textContent; var sel = window.getSelection(); sel.addRange(r); var selected = sel.toString(); var live = document.createRange(); live.selectNodeContents(d); d.removeChild(d.firstChild); console.log('RANGE ' + text + ' ' + clone + ' ' + selected + ' ' + sel.type + ' ' + live.endOffset + ' ' + live.toString());");
+        assert_eq!(seen, ["RANGE ellowor ellowor ellowor Range 1 world"]);
+    }
+
+    #[tokio::test]
     async fn query_lists_have_item() {
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         browser.load_html("<html><body><p id=\"a\"></p><p id=\"b\"></p></body></html>", "https://example.test/item").await.unwrap();

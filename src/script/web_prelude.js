@@ -1098,21 +1098,36 @@
     };
   }
   if (nodeProto) {
+    // Each change also moves the live ranges' boundary points (see range_prelude).
+    function childIndex(parent, child) { return Array.prototype.indexOf.call(parent.childNodes, child); }
     wrapDomMethod(nodeProto, 'appendChild', {
-      before: function (self, args) { return moNodes(args); },
-      after: function (self, args, result, added) { moChildList(self, added, [], null, null); }
+      before: function (self, args) { return { added: moNodes(args), index: self.childNodes.length }; },
+      after: function (self, args, result, before) {
+        if (window.__celeris_range_inserted) window.__celeris_range_inserted(self, before.index, before.added.length);
+        moChildList(self, before.added, [], null, null);
+      }
     });
     wrapDomMethod(nodeProto, 'insertBefore', {
-      before: function (self, args) { return moNodes(args); },
-      after: function (self, args, result, added) { moChildList(self, added, [], args[1] || null, args[1] || null); }
+      before: function (self, args) { return { added: moNodes(args), index: args[1] ? childIndex(self, args[1]) : self.childNodes.length }; },
+      after: function (self, args, result, before) {
+        if (window.__celeris_range_inserted) window.__celeris_range_inserted(self, before.index, before.added.length);
+        moChildList(self, before.added, [], args[1] || null, args[1] || null);
+      }
     });
     wrapDomMethod(nodeProto, 'removeChild', {
-      before: null,
-      after: function (self, args, result) { moChildList(self, [], [args[0]], null, null); }
+      before: function (self, args) { return childIndex(self, args[0]); },
+      after: function (self, args, result, index) {
+        if (window.__celeris_range_removed) window.__celeris_range_removed(self, index, args[0]);
+        moChildList(self, [], [args[0]], null, null);
+      }
     });
     wrapDomMethod(nodeProto, 'replaceChild', {
-      before: function (self, args) { return moNodes([args[0]]); },
-      after: function (self, args, result, added) { moChildList(self, added, [args[1]], null, null); }
+      before: function (self, args) { return { added: moNodes([args[0]]), index: childIndex(self, args[1]) }; },
+      after: function (self, args, result, before) {
+        if (window.__celeris_range_removed) window.__celeris_range_removed(self, before.index, args[1]);
+        if (window.__celeris_range_inserted) window.__celeris_range_inserted(self, before.index, before.added.length);
+        moChildList(self, before.added, [args[1]], null, null);
+      }
     });
   }
   if (elementProto) {
@@ -1150,19 +1165,28 @@
   wrapSetter(nodeProto, 'textContent', {
     before: function (self) { return self.nodeType === 1 || self.nodeType === 11 ? childrenOf(self) : (self.data !== undefined ? self.data : self.nodeValue); },
     after: function (self, before) {
-      if (self.nodeType === 1 || self.nodeType === 11) moChildList(self, childrenOf(self), before, null, null);
-      else moEnqueue(self, 'characterData', { type: 'characterData', target: self, oldValue: before, addedNodes: [], removedNodes: [], attributeName: null, attributeNamespace: null, previousSibling: null, nextSibling: null });
+      if (self.nodeType === 1 || self.nodeType === 11) {
+        if (window.__celeris_range_children_replaced) window.__celeris_range_children_replaced(self);
+        moChildList(self, childrenOf(self), before, null, null);
+      } else {
+        if (window.__celeris_range_data_changed) window.__celeris_range_data_changed(self);
+        moEnqueue(self, 'characterData', { type: 'characterData', target: self, oldValue: before, addedNodes: [], removedNodes: [], attributeName: null, attributeNamespace: null, previousSibling: null, nextSibling: null });
+      }
     }
   });
   wrapSetter(elementProto, 'innerHTML', {
     before: function (self) { return childrenOf(self); },
-    after: function (self, before) { moChildList(self, childrenOf(self), before, null, null); }
+    after: function (self, before) {
+      if (window.__celeris_range_children_replaced) window.__celeris_range_children_replaced(self);
+      moChildList(self, childrenOf(self), before, null, null);
+    }
   });
   var textProto = window.Text && window.Text.prototype;
   var dataOwner = textProto && Object.getOwnPropertyDescriptor(textProto, 'data') ? textProto : (window.CharacterData && window.CharacterData.prototype);
   wrapSetter(dataOwner, 'data', {
     before: function (self) { return self.data; },
     after: function (self, before) {
+      if (window.__celeris_range_data_changed) window.__celeris_range_data_changed(self);
       moEnqueue(self, 'characterData', { type: 'characterData', target: self, oldValue: before, addedNodes: [], removedNodes: [], attributeName: null, attributeNamespace: null, previousSibling: null, nextSibling: null });
     }
   });
