@@ -293,6 +293,8 @@ struct Frag {
     node: Option<usize>,
     /// Regions of text owned by inline elements, relative to this box.
     regions: Vec<(usize, [f32; 4])>,
+    /// Text runs with their character boundaries, relative to this box.
+    text_runs: Vec<crate::rendering::TextRun>,
 }
 
 struct Laid {
@@ -401,6 +403,15 @@ fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
         shift(&mut item, x, y);
         list.add_item(item);
     }
+    for run in &frag.text_runs {
+        let mut run = run.clone();
+        run.x += x;
+        run.y += y;
+        for boundary in run.boundaries.iter_mut() {
+            *boundary += x;
+        }
+        list.add_text_run(run);
+    }
     if let Some(href) = &frag.href {
         list.add_item(DisplayItem::Link { href: href.clone(), x, y, width: frag.w, height: frag.h });
     }
@@ -476,6 +487,27 @@ impl<'a> Context<'a> {
         style
     }
 
+    /// The character runs of a text field's value: one run per line (a text box has one), each
+    /// with the x of its character boundaries from the field's left edge.
+    fn field_text_runs(&self, node: usize, value: &str, style: &Style, multi_line: bool) -> Vec<crate::rendering::TextRun> {
+        let text_style = style.text_style();
+        let mut runs = Vec::new();
+        let mut start = 0usize;
+        let lines: Vec<&str> = if multi_line { value.split('\n').collect() } else { vec![value] };
+        for (line_index, line) in lines.iter().enumerate() {
+            let chars: Vec<char> = line.chars().collect();
+            let mut boundaries = Vec::with_capacity(chars.len() + 1);
+            for i in 0..=chars.len() {
+                let prefix: String = chars[..i].iter().collect();
+                boundaries.push(self.text_width(&prefix, &text_style));
+            }
+            let y = line_index as f32 * style.line_px();
+            runs.push(crate::rendering::TextRun { node, start, x: 0.0, y, height: style.line_px(), boundaries });
+            start += chars.len() + 1;
+        }
+        runs
+    }
+
     fn text_width(&self, text: &str, style: &TextStyle) -> f32 {
         if text.is_empty() {
             return 0.0;
@@ -545,6 +577,7 @@ impl<'a> Context<'a> {
 
         // Replaced elements have their own content size.
         if let Some((rw, rh, mut paint)) = self.replaced(node, &tag, style, cb, width.map(|w| w - frame_w)) {
+            let mut field_runs = Vec::new();
             if let Some(kind) = control_kind(node, &tag) {
                 let value = match kind {
                     ControlKind::TextArea => {
@@ -554,6 +587,9 @@ impl<'a> Context<'a> {
                     }
                     _ => node.get_attribute("value").unwrap_or("").to_string(),
                 };
+                if matches!(kind, ControlKind::Text | ControlKind::Password | ControlKind::TextArea) {
+                    field_runs = self.field_text_runs(node.id(), &value, style, matches!(kind, ControlKind::TextArea));
+                }
                 paint.push(DisplayItem::Control { node: node.id(), kind, value, x: 0.0, y: 0.0, width: rw, height: rh });
             }
             let w = width.unwrap_or(rw + frame_w).max(min_w).min(max_w.unwrap_or(f32::MAX));
@@ -564,6 +600,14 @@ impl<'a> Context<'a> {
             for mut item in paint {
                 shift(&mut item, origin.0, origin.1);
                 frag.items.push(item);
+            }
+            for mut run in field_runs {
+                run.x += origin.0;
+                run.y += origin.1;
+                for boundary in run.boundaries.iter_mut() {
+                    *boundary += origin.0;
+                }
+                frag.text_runs.push(run);
             }
             let baseline = Some(margin[0] + h - padding[2] - border[2] - (rh - style.font_size).max(0.0) / 2.0);
             return Laid { frag, margin, auto_margin, baseline };
@@ -1344,9 +1388,19 @@ impl<'a> Context<'a> {
         };
         for &(i, x) in &line.placed {
             match &atoms[i] {
-                Atom::Word { text, style, href, width, owner, .. } => {
+                Atom::Word { text, style, href, width, owner, source, .. } => {
                     if *owner != usize::MAX && style.visible && !style.no_pointer {
                         frag.regions.push((*owner, [x, baseline - style.font_size, *width, style.font_size * 1.25]));
+                    }
+                    if source.0 != usize::MAX {
+                        let text_style = style.text_style();
+                        let chars: Vec<char> = text.chars().collect();
+                        let mut boundaries = Vec::with_capacity(chars.len() + 1);
+                        for i in 0..=chars.len() {
+                            let prefix: String = chars[..i].iter().collect();
+                            boundaries.push(x + self.text_width(&prefix, &text_style));
+                        }
+                        frag.text_runs.push(crate::rendering::TextRun { node: source.0, start: source.1, x, y: baseline - style.font_size, height: style.font_size * 1.25, boundaries });
                     }
                     let joinable = run.as_ref().is_some_and(|(_, rx, rw, rs, rh)| Rc::ptr_eq(rs, style) && rh == href && (rx + rw - x).abs() < 0.5);
                     if joinable {
@@ -1359,9 +1413,12 @@ impl<'a> Context<'a> {
                         run = Some((text.clone(), x, *width, Rc::clone(style), href.clone()));
                     }
                 }
-                Atom::Space { style, width, href, owner, .. } => {
+                Atom::Space { style, width, href, owner, source, .. } => {
                     if *owner != usize::MAX && style.visible && !style.no_pointer {
                         frag.regions.push((*owner, [x, baseline - style.font_size, *width, style.font_size * 1.25]));
+                    }
+                    if source.0 != usize::MAX {
+                        frag.text_runs.push(crate::rendering::TextRun { node: source.0, start: source.1, x, y: baseline - style.font_size, height: style.font_size * 1.25, boundaries: vec![x, x + width] });
                     }
                     let joinable = run.as_ref().is_some_and(|(_, rx, rw, rs, rh)| Rc::ptr_eq(rs, style) && rh == href && (rx + rw - x).abs() < 0.5);
                     if joinable {
@@ -1406,7 +1463,7 @@ impl<'a> Context<'a> {
         match node.node_type() {
             NodeType::Text(text) => {
                 let style = Rc::new(parent.clone());
-                self.text_atoms(text, &style, href, owners, owner, out);
+                self.text_atoms(text, &style, href, owners, owner, node.id(), out);
             }
             NodeType::Element { .. } => {
                 let style = self.style(node, parent);
@@ -1452,7 +1509,7 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn text_atoms(&self, text: &str, style: &Rc<Style>, href: Option<&str>, owners: &[usize], owner: usize, out: &mut Vec<Atom>) {
+    fn text_atoms(&self, text: &str, style: &Rc<Style>, href: Option<&str>, owners: &[usize], owner: usize, node: usize, out: &mut Vec<Atom>) {
         let text_style = style.text_style();
         let transformed;
         let text = match style.uppercase {
@@ -1474,7 +1531,7 @@ impl<'a> Context<'a> {
             while let Some(line) = lines.next() {
                 let expanded = line.replace('\t', "        ");
                 if !expanded.is_empty() {
-                    out.push(Atom::Word { width: self.text_width(&expanded, &text_style), text: expanded, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), glue: true, owner });
+                    out.push(Atom::Word { width: self.text_width(&expanded, &text_style), text: expanded, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), glue: true, owner, source: (node, 0) });
                 }
                 if lines.peek().is_some() {
                     out.push(Atom::Break { style: Rc::clone(style) });
@@ -1483,18 +1540,22 @@ impl<'a> Context<'a> {
             return;
         }
         let mut first = true;
+        // Character offsets in the node's text: words are slices of `text`, so their byte offsets
+        // give their place (text-transform changes the text, so its offsets are approximate then).
+        let char_at = |slice: &str| text[..(slice.as_ptr() as usize).saturating_sub(text.as_ptr() as usize)].chars().count();
         if text.starts_with(char::is_whitespace) {
-            out.push(Atom::Space { width: space_width, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), owner });
+            out.push(Atom::Space { width: space_width, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), owner, source: (node, 0) });
         }
         for word in text.split_whitespace() {
+            let start = char_at(word);
             if !first {
-                out.push(Atom::Space { width: space_width, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), owner });
+                out.push(Atom::Space { width: space_width, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), owner, source: (node, start.saturating_sub(1)) });
             }
             first = false;
-            out.push(Atom::Word { width: self.text_width(word, &text_style), text: word.to_string(), style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), glue: style.nowrap, owner });
+            out.push(Atom::Word { width: self.text_width(word, &text_style), text: word.to_string(), style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), glue: style.nowrap, owner, source: (node, start) });
         }
         if !first && text.ends_with(char::is_whitespace) {
-            out.push(Atom::Space { width: space_width, style: Rc::clone(style), href, owners: owners.to_vec(), owner });
+            out.push(Atom::Space { width: space_width, style: Rc::clone(style), href, owners: owners.to_vec(), owner, source: (node, text.chars().count()) });
         }
     }
 
@@ -2379,8 +2440,9 @@ impl InlineBox {
 }
 
 enum Atom {
-    Word { text: String, width: f32, style: Rc<Style>, href: Option<String>, owners: Vec<usize>, glue: bool, owner: usize },
-    Space { width: f32, style: Rc<Style>, href: Option<String>, owners: Vec<usize>, owner: usize },
+    /// `source` is the DOM text node and the character offset of the atom's first character in it.
+    Word { text: String, width: f32, style: Rc<Style>, href: Option<String>, owners: Vec<usize>, glue: bool, owner: usize, source: (usize, usize) },
+    Space { width: f32, style: Rc<Style>, href: Option<String>, owners: Vec<usize>, owner: usize, source: (usize, usize) },
     Break { style: Rc<Style> },
     Box { laid: Laid, href: Option<String>, owners: Vec<usize>, middle: bool },
     /// The start or end of an inline element's padding, border and margin.

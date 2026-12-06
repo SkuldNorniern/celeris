@@ -3713,6 +3713,21 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn text_positions_are_found_under_the_pointer() {
+        let html = r##"<html><body style="margin:0"><p id="p" style="margin:0;font-size:20px">hello world</p></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/hit").await.unwrap();
+        let (x, y) = center_of(&mut browser, "p");
+        let page = browser.page.as_ref().unwrap();
+        let (node, offset) = page.layout.text_offset_at((x, y)).expect("text under the pointer");
+        let root = page.root.borrow();
+        let text = super::element_with_id(&root, "p").unwrap().children()[0].id();
+        drop(root);
+        assert_eq!(node, text, "the run belongs to the paragraph's text node");
+        assert!(offset <= 11, "offset {offset} is within the text");
+    }
+
+    #[tokio::test]
     async fn query_lists_have_item() {
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         browser.load_html("<html><body><p id=\"a\"></p><p id=\"b\"></p></body></html>", "https://example.test/item").await.unwrap();

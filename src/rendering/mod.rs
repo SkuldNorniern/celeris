@@ -93,6 +93,22 @@ pub struct DisplayList {
     boxes: Vec<(usize, [f32; 4])>,
     /// The overflow containers laid out, outer ones before the boxes inside them.
     containers: Vec<ScrollContainer>,
+    /// The text runs laid out, for caret and selection geometry (see [`TextRun`]).
+    text_runs: Vec<TextRun>,
+}
+
+/// A run of text of one DOM text node (or one text field's value): the page position of its
+/// first character, the x of every character boundary (`boundaries[i]` is the left edge of the
+/// character at `start + i`, and the last is the right edge of the run), and its line box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextRun {
+    pub node: usize,
+    /// The character offset in the node's text of the run's first character.
+    pub start: usize,
+    pub x: f32,
+    pub y: f32,
+    pub height: f32,
+    pub boundaries: Vec<f32>,
 }
 
 /// A box that scrolls its content: its border box and the height its content reaches.
@@ -566,6 +582,15 @@ impl LayoutService {
         self.mark_dirty();
     }
 
+    /// The text position under `point` (page content coordinates): the DOM node and the character
+    /// offset in its text (see [`DisplayList::text_offset_at`]).
+    pub fn text_offset_at(&self, point: (f32, f32)) -> Option<(usize, usize)> {
+        if self.dirty.get() || self.current.borrow().is_none() {
+            self.relayout();
+        }
+        self.current.borrow().as_ref().and_then(|list| list.text_offset_at(point))
+    }
+
     pub fn hit_test(&self, point: (f32, f32)) -> Option<usize> {
         if self.dirty.get() || self.current.borrow().is_none() {
             self.relayout();
@@ -778,7 +803,7 @@ impl Color {
 
 impl DisplayList {
     pub fn new() -> Self {
-        Self { items: Vec::new(), hits: Vec::new(), hit_clip: None, boxes: Vec::new(), containers: Vec::new() }
+        Self { items: Vec::new(), hits: Vec::new(), hit_clip: None, boxes: Vec::new(), containers: Vec::new(), text_runs: Vec::new() }
     }
 
     /// The same list with every position, size and font scaled by `factor`.
@@ -823,10 +848,62 @@ impl DisplayList {
         let hit_clip = self.hit_clip.map(|(x, y, w, h)| (x * factor, y * factor, w * factor, h * factor));
         let boxes = self.boxes.iter().map(|(node, [x, y, w, h])| (*node, [x * factor, y * factor, w * factor, h * factor])).collect();
         let containers = self.containers.iter().map(|c| ScrollContainer { node: c.node, x: c.x * factor, y: c.y * factor, width: c.width * factor, height: c.height * factor, content_height: c.content_height * factor }).collect();
-        Self { items, hits, hit_clip, boxes, containers }
+        let text_runs = self
+            .text_runs
+            .iter()
+            .map(|run| TextRun {
+                node: run.node,
+                start: run.start,
+                x: run.x * factor,
+                y: run.y * factor,
+                height: run.height * factor,
+                boundaries: run.boundaries.iter().map(|b| b * factor).collect(),
+            })
+            .collect();
+        Self { items, hits, hit_clip, boxes, containers, text_runs }
     }
 
     /// Records an overflow container's border box and how far its content reaches.
+    /// Records a run of text of one DOM text node (or one text field), at page position `(x, y)`.
+    pub fn add_text_run(&mut self, run: TextRun) {
+        self.text_runs.push(run);
+    }
+
+    /// The text runs laid out, in paint order.
+    pub fn text_runs(&self) -> &[TextRun] {
+        &self.text_runs
+    }
+
+    /// The text position under `point` (page content coordinates): the DOM node and the character
+    /// offset in its text, the nearest boundary of the run on that line. `None` when no text is there.
+    pub fn text_offset_at(&self, point: (f32, f32)) -> Option<(usize, usize)> {
+        let (px, py) = point;
+        // The run whose line holds the point, then the nearest boundary within it.
+        let mut best: Option<(f32, &TextRun)> = None;
+        for run in &self.text_runs {
+            if py < run.y || py >= run.y + run.height {
+                continue;
+            }
+            let left = run.x;
+            let right = run.boundaries.last().copied().unwrap_or(run.x);
+            let distance = if px < left { left - px } else if px > right { px - right } else { 0.0 };
+            if best.map_or(true, |(d, _)| distance < d) {
+                best = Some((distance, run));
+            }
+        }
+        let (_, run) = best?;
+        let mut index = 0;
+        let mut nearest = f32::MAX;
+        for (i, boundary) in run.boundaries.iter().enumerate() {
+            let d = (boundary - px).abs();
+            if d < nearest {
+                nearest = d;
+                index = i;
+            }
+        }
+        Some((run.node, run.start + index))
+    }
+
     pub fn add_container(&mut self, node: usize, x: f32, y: f32, width: f32, height: f32, content_height: f32) {
         self.containers.push(ScrollContainer { node, x, y, width, height, content_height });
     }
