@@ -1742,6 +1742,52 @@
   ShadowRoot.prototype = Object.create(DocumentFragment.prototype);
   ShadowRoot.prototype.constructor = ShadowRoot;
   define(window, 'ShadowRoot', ShadowRoot);
+  // Interfaces that pages test for or extend (instanceof checks, feature detection, their
+  // names in bundled code). Where the engine has no object of the kind yet, the constructor
+  // throws "Illegal constructor" like the browser does for its own interfaces. Option and
+  // Audio build their elements, as they do in browsers.
+  function interfaceBase(name) {
+    return name && window[name] ? window[name].prototype : Object.prototype;
+  }
+  function illegalInterface(name, base) {
+    var ctor = function () { throw new TypeError('Illegal constructor'); };
+    ctor.prototype = Object.create(interfaceBase(base));
+    ctor.prototype.constructor = ctor;
+    Object.defineProperty(ctor, 'name', { value: name });
+    return ctor;
+  }
+  [
+    ['DocumentType', 'Node'], ['Attr', 'Node'], ['NamedNodeMap', null], ['DOMTokenList', null], ['NodeList', null],
+    ['HTMLCollection', null], ['CSSRule', null], ['StyleSheet', null], ['CSSRuleList', null],
+    ['CustomElementRegistry', null], ['MutationRecord', null], ['IntersectionObserverEntry', null],
+    ['ResizeObserverEntry', null], ['Range', null], ['Selection', null], ['MediaQueryList', 'EventTarget'],
+    ['Navigator', null], ['Location', null], ['Performance', 'EventTarget'], ['Crypto', null], ['SubtleCrypto', null],
+    ['DOMRect', null], ['DOMRectReadOnly', null], ['DOMMatrix', null], ['DOMParser', null], ['XMLSerializer', null],
+    ['EventSource', 'EventTarget'], ['PromiseRejectionEvent', 'Event'], ['DragEvent', 'MouseEvent'],
+    ['ClipboardEvent', 'Event'], ['Touch', null], ['Gamepad', null], ['TrustedHTML', null], ['ElementInternals', null],
+    ['Path2D', null], ['OffscreenCanvas', 'EventTarget'], ['ImageBitmap', null], ['AudioContext', 'EventTarget'],
+    ['MediaSource', 'EventTarget'], ['MediaStream', 'EventTarget'], ['RTCPeerConnection', 'EventTarget'],
+    ['PerformanceEntry', null], ['PerformanceNavigationTiming', 'PerformanceEntry'], ['MessagePort', 'EventTarget'],
+    ['ServiceWorkerRegistration', 'EventTarget']
+  ].forEach(function (pair) {
+    define(window, pair[0], illegalInterface(pair[0], pair[1]));
+  });
+  function elementConstructor(name, tag) {
+    var ctor = function (first) {
+      var element = document.createElement(tag);
+      if (name === 'Option') {
+        if (first !== undefined) element.textContent = String(first);
+        return element;
+      }
+      if (first !== undefined) element.setAttribute('src', String(first));
+      return element;
+    };
+    ctor.prototype = Object.create(interfaceBase('HTMLElement'));
+    ctor.prototype.constructor = ctor;
+    return ctor;
+  }
+  define(window, 'Option', elementConstructor('Option', 'option'));
+  define(window, 'Audio', elementConstructor('Audio', 'audio'));
   // `window` inherits from Window.prototype, which reaches EventTarget, so
   // `window instanceof Window` holds and library feature checks see the global.
   function Window() { throw new TypeError('Illegal constructor'); }

@@ -2854,6 +2854,43 @@ document.getElementById('pd').addEventListener('mousedown', function (e) { e.pre
         assert_eq!(page_layout.hit_test((5.0, 65.0)), Some(pa), "pointer-events auto under a none parent does");
     }
 
+    #[tokio::test]
+    async fn common_web_interfaces_are_globals() {
+        let names = [
+            "Node", "Element", "Document", "DocumentFragment", "ShadowRoot", "DocumentType", "Text", "Comment", "CharacterData", "Attr",
+            "NamedNodeMap", "DOMTokenList", "NodeList", "HTMLCollection", "HTMLElement", "HTMLDivElement", "HTMLSpanElement",
+            "HTMLInputElement", "HTMLButtonElement", "HTMLFormElement", "HTMLAnchorElement", "HTMLImageElement", "HTMLScriptElement",
+            "HTMLStyleElement", "HTMLLinkElement", "HTMLIFrameElement", "HTMLTextAreaElement", "HTMLSelectElement", "HTMLOptionElement",
+            "HTMLLabelElement", "HTMLCanvasElement", "HTMLMediaElement", "HTMLVideoElement", "HTMLAudioElement", "HTMLTemplateElement",
+            "HTMLDialogElement", "HTMLUnknownElement", "HTMLParagraphElement", "HTMLHeadingElement", "HTMLUListElement", "HTMLLIElement",
+            "HTMLTableElement", "HTMLMetaElement", "HTMLBodyElement", "HTMLHtmlElement", "HTMLSlotElement", "HTMLProgressElement",
+            "SVGElement", "SVGSVGElement", "CSSStyleSheet", "CSSStyleDeclaration", "CSSRule", "CSSStyleRule", "StyleSheet", "CSSRuleList",
+            "CustomElementRegistry", "MutationObserver", "MutationRecord", "IntersectionObserver", "IntersectionObserverEntry",
+            "ResizeObserver", "ResizeObserverEntry", "CustomEvent", "Event", "EventTarget", "AbortController", "AbortSignal",
+            "DOMParser", "XMLSerializer", "Range", "Selection", "Blob", "File", "FileReader", "FormData", "Headers", "Request",
+            "Response", "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "Image", "Audio", "Performance", "PerformanceObserver",
+            "BroadcastChannel", "MessageChannel", "MessagePort", "Worker", "WebSocket", "Crypto", "SubtleCrypto", "MediaQueryList",
+            "Navigator", "Location", "DOMRect", "DOMRectReadOnly", "DOMMatrix", "WeakRef", "FinalizationRegistry", "ReadableStream",
+            "WritableStream", "TransformStream", "EventSource", "ErrorEvent", "PromiseRejectionEvent", "DragEvent", "ClipboardEvent",
+            "FocusEvent", "InputEvent", "PointerEvent", "KeyboardEvent", "MouseEvent", "WheelEvent", "CompositionEvent", "TouchEvent",
+            "Touch", "AnimationEvent", "TransitionEvent", "Gamepad", "Notification", "Option", "StorageEvent", "MessageEvent",
+            "PageTransitionEvent", "HashChangeEvent", "PopStateEvent", "ProgressEvent", "SubmitEvent", "TrustedHTML", "CSS",
+            "ElementInternals", "Path2D", "CanvasRenderingContext2D", "ImageData", "OffscreenCanvas", "ImageBitmap", "AudioContext",
+            "MediaSource", "MediaStream", "RTCPeerConnection", "PerformanceEntry", "PerformanceNavigationTiming", "Storage",
+            "IDBDatabase", "IDBKeyRange", "IDBObjectStore", "CacheStorage", "Cache", "ServiceWorkerRegistration",
+        ];
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html("<html><body></body></html>", "https://example.test/globals").await.unwrap();
+        let checks: String = names.iter().map(|n| format!("if (typeof {n} === 'undefined') missing.push('{n}');")).collect::<Vec<_>>().join(" ");
+        browser
+            .evaluate_script(&format!("var missing = []; {checks} console.log('MISSING ' + missing.join(' '));"), "probe")
+            .unwrap();
+        let missing: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert_eq!(missing, ["MISSING "], "interface globals missing");
+    }
+
     fn page_log(browser: &mut super::Browser, rx: &std::sync::mpsc::Receiver<(String, String)>, script: &str) -> Vec<String> {
         while rx.try_recv().is_ok() {}
         browser.evaluate_script(script, "probe").unwrap();
