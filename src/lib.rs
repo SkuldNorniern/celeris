@@ -422,6 +422,18 @@ impl Browser {
 
     /// Fetches the page's images that have not loaded yet, in parallel.
     /// Returns whether any arrived; call [`Browser::reflow`] then.
+    /// Fetches a resource through the engine's own network stack (its cookies and cache), for
+    /// hosts that need bytes the page asked for outside its DOM, such as a favicon. Returns the
+    /// body and its `Content-Type` when the server sent one; a status of 400 or more is an error.
+    pub async fn fetch_bytes(&self, url: &str) -> Result<(Vec<u8>, Option<String>), Box<dyn Error>> {
+        let response = self.networking.manager.fetch(url).await?;
+        if response.status.code >= 400 {
+            return Err(format!("{url} answered with status {}", response.status.code).into());
+        }
+        let mime = response.headers.get("content-type").map(|value| value.split(';').next().unwrap_or("").trim().to_string());
+        Ok((response.body, mime))
+    }
+
     pub async fn load_images(&mut self) -> bool {
         const MAX_IMAGES: usize = 300;
         const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
