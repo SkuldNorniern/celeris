@@ -327,7 +327,12 @@ impl Fetches {
             .name(format!("celeris-fetch-{id}"))
             .stack_size(WORKER_STACK)
             .spawn(move || {
-                let _ = tx.send((id, run_request(&spec, network.as_deref())));
+                let result = run_request(&spec, network.as_deref());
+                match &result {
+                    Ok(outcome) => log::info!(target: "network", "{} {} -> {}", spec.method, spec.url, outcome.status),
+                    Err(error) => log::info!(target: "network", "{} {} failed: {}", spec.method, spec.url, error),
+                }
+                let _ = tx.send((id, result));
             });
         if spawned.is_err() {
             let _ = self.tx.send((id, Err("the request could not start".to_string())));
