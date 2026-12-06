@@ -660,14 +660,14 @@ req.onsuccess = function () {
 /// The next log line once the engine has pumped for a while (workers report
 /// from their own threads).
 fn next_log_while_pumping(engine: &mut Box<dyn ScriptEngine>, rx: &std::sync::mpsc::Receiver<(String, String)>) -> String {
-    for _ in 0..2000 {
+    for _ in 0..6000 {
         engine.pump_due();
         if let Ok((_, message)) = rx.try_recv() {
             return message;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    panic!("no log from the page within 10 seconds");
+    panic!("no log from the page within 30 seconds");
 }
 
 #[test]

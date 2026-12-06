@@ -415,6 +415,13 @@
     };
   }
 
+  // Element.hasAttributes(): whether the element has any attribute (Polymer's template parser checks it
+  // before reading ids, so a missing method leaves a template's `$` map empty).
+  if (typeof Element !== 'undefined' && typeof Element.prototype.hasAttributes !== 'function') {
+    Element.prototype.hasAttributes = function () {
+      return this.getAttributeNames().length > 0;
+    };
+  }
   // Element.toggleAttribute: adds the attribute with an empty value or removes it; `force`
   // pins the result. Returns whether the attribute is present afterwards.
   if (typeof Element !== 'undefined' && typeof Element.prototype.toggleAttribute !== 'function') {
