@@ -3377,6 +3377,16 @@ document.getElementById('b').addEventListener('click', function () { console.log
     }
 
     #[tokio::test]
+    async fn query_lists_have_item() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html("<html><body><p id=\"a\"></p><p id=\"b\"></p></body></html>", "https://example.test/item").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let seen = page_log(&mut browser, &rx, "var all = document.querySelectorAll('p'); console.log('ITEM ' + all.item(1).id + ' ' + all.item(5) + ' ' + document.getElementsByTagName('p').item(0).id + ' ' + Object.keys(all).length);");
+        assert_eq!(seen, ["ITEM b null a 2"], "item() returns the entry or null, and stays off the index keys");
+    }
+
+    #[tokio::test]
     async fn new_event_targets_honour_abort_signals() {
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         browser.load_html("<html><body></body></html>", "https://example.test/signal").await.unwrap();
