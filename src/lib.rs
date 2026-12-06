@@ -3537,6 +3537,16 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn proto_accessor_sets_and_reads_the_prototype() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html("<html><body></body></html>", "https://example.test/proto").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let seen = page_log(&mut browser, &rx, "var o = {}; o.__proto__ = { m: function () { return 1; } }; console.log('PROTO ' + o.m() + ' ' + (({}).__proto__ === Object.prototype));");
+        assert_eq!(seen, ["PROTO 1 true"], "obj.__proto__ = proto sets the prototype and reads back");
+    }
+
+    #[tokio::test]
     async fn query_lists_have_item() {
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         browser.load_html("<html><body><p id=\"a\"></p><p id=\"b\"></p></body></html>", "https://example.test/item").await.unwrap();

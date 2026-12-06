@@ -389,6 +389,19 @@
   if (typeof document.adoptNode !== 'function') {
     document.adoptNode = function (node) { return node; };
   }
+
+  // The `__proto__` accessor: reading gives the prototype, and assigning an object or null sets it
+  // (polyfills rely on `obj.__proto__ = Proto`). Object literals with `__proto__:` are the parser's.
+  if (!Object.prototype.hasOwnProperty('__proto__')) {
+    Object.defineProperty(Object.prototype, '__proto__', {
+      configurable: true,
+      enumerable: false,
+      get: function () { return Object.getPrototypeOf(this); },
+      set: function (proto) {
+        if (proto === null || typeof proto === 'object' || typeof proto === 'function') Object.setPrototypeOf(this, proto);
+      }
+    });
+  }
   // Element.toggleAttribute: adds the attribute with an empty value or removes it; `force`
   // pins the result. Returns whether the attribute is present afterwards.
   if (typeof Element !== 'undefined' && typeof Element.prototype.toggleAttribute !== 'function') {
