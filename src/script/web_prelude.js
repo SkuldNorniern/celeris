@@ -805,6 +805,36 @@
   };
   window.CSSStyleSheet = CSSStyleSheet;
 
+  // document.images, forms, links, scripts, anchors, embeds and all: the document's collections,
+  // read from the live tree each time they are read.
+  function namedCollection(list) {
+    list.namedItem = function (name) {
+      for (var i = 0; i < this.length; i++) {
+        var el = this[i];
+        if (el.getAttribute('id') === name || el.getAttribute('name') === name) return el;
+      }
+      return null;
+    };
+    return list;
+  }
+  function documentCollection(selector) {
+    return { get: function () { return namedCollection(document.querySelectorAll(selector)); }, configurable: true };
+  }
+  Object.defineProperty(document, 'images', documentCollection('img'));
+  Object.defineProperty(document, 'forms', documentCollection('form'));
+  Object.defineProperty(document, 'links', documentCollection('a[href], area[href]'));
+  Object.defineProperty(document, 'scripts', documentCollection('script'));
+  Object.defineProperty(document, 'anchors', documentCollection('a[name]'));
+  Object.defineProperty(document, 'embeds', documentCollection('embed'));
+  // document.all: every element, by index and name; the one collection that is also callable.
+  Object.defineProperty(document, 'all', {
+    configurable: true,
+    get: function () {
+      var every = namedCollection(document.querySelectorAll('*'));
+      every.item = function (index) { return index === undefined ? null : (this[index] || null); };
+      return every;
+    }
+  });
   // A <style> element's sheet, kept per element.
   var styleSheetsOf = new WeakMap();
   Object.defineProperty(document, 'styleSheets', {

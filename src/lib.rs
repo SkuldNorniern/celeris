@@ -3634,6 +3634,16 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn document_collections_follow_the_live_tree() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html("<html><body><img src='/a.png'><a href='/x'>x</a><a name='n'></a><form></form></body></html>", "https://example.test/coll").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let seen = page_log(&mut browser, &rx, "var before = document.images.length; var img = document.createElement('img'); document.body.appendChild(img); console.log('DOC ' + before + ' ' + document.images.length + ' ' + document.links.length + ' ' + document.anchors.length + ' ' + document.forms.length + ' ' + document.scripts.length + ' ' + document.images.namedItem('zz') + ' ' + (document.all.length > 5));");
+        assert_eq!(seen, ["DOC 1 2 1 1 1 0 null true"]);
+    }
+
+    #[tokio::test]
     async fn query_lists_have_item() {
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         browser.load_html("<html><body><p id=\"a\"></p><p id=\"b\"></p></body></html>", "https://example.test/item").await.unwrap();
