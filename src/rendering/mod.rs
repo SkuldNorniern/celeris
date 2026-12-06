@@ -556,6 +556,10 @@ impl LayoutService {
             let measure = self.measure.borrow().clone();
             layout_page(&root, &styles, &images, &frames, measure.as_ref(), self.viewport.get())
         };
+        let list = {
+            let root = self.root.borrow();
+            list.without_hits_where(|node| pointer_events_none(&root, &cascade, node))
+        };
         self.dirty.set(false);
         *self.current.borrow_mut() = Some(list.clone());
         *self.cascade.borrow_mut() = cascade;
@@ -669,6 +673,12 @@ impl DisplayList {
         &self.boxes
     }
 
+    /// Removes the hit regions of nodes for which `keep` is false.
+    pub(crate) fn without_hits_where(mut self, mut drop_node: impl FnMut(usize) -> bool) -> Self {
+        self.hits.retain(|hit| !drop_node(hit.node));
+        self
+    }
+
     /// The DOM node under `point` (page content coordinates), if any.
     pub fn node_at(&self, point: (f32, f32)) -> Option<usize> {
         self.hits.iter().rev().find(|h| point.0 >= h.x && point.0 < h.x + h.width && point.1 >= h.y && point.1 < h.y + h.height).map(|h| h.node)
@@ -733,4 +743,25 @@ fn ancestry(root: &crate::dom::Node, id: usize) -> Vec<usize> {
     }
     let mut path = Vec::new();
     if walk(root, id, &mut path) { path } else { Vec::new() }
+}
+
+/// Whether `node` ignores the pointer: its nearest element that declares `pointer-events`
+/// (it inherits) says `none`. Pages without any such declaration skip the ancestor walk.
+fn pointer_events_none(root: &crate::dom::Node, cascade: &crate::css::style::Cascade, node: usize) -> bool {
+    if !cascade.values().any(|declarations| declarations.iter().any(|d| d.property == "pointer-events")) {
+        return false;
+    }
+    for id in ancestry(root, node) {
+        let declared = cascade.get(&id).and_then(|declarations| {
+            declarations
+                .iter()
+                .rev()
+                .find(|d| d.property == "pointer-events" && d.important)
+                .or_else(|| declarations.iter().rev().find(|d| d.property == "pointer-events"))
+        });
+        if let Some(declaration) = declared {
+            return declaration.value.css_text() == "none";
+        }
+    }
+    false
 }

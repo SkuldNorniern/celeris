@@ -651,6 +651,27 @@ impl Browser {
         self.scroll_offset() != before
     }
 
+    /// The CSS `cursor` of the element under the page point `(x, y)`. `cursor` inherits,
+    /// so this is the value of the nearest element at or above it that sets one; "auto"
+    /// when none does.
+    pub fn cursor_at(&self, x: f32, y: f32) -> String {
+        let Some(page) = self.page.as_ref() else { return "auto".to_string() };
+        let Some(mut node) = page.layout.hit_test((x, y)) else { return "auto".to_string() };
+        loop {
+            if let Some(cursor) = page.layout.computed_text(node, "cursor") {
+                return cursor;
+            }
+            let parent = {
+                let root = page.root.borrow();
+                parent_of(&root, node)
+            };
+            match parent {
+                Some(parent) => node = parent,
+                None => return "auto".to_string(),
+            }
+        }
+    }
+
     /// The document's scroll offset (x, y) in page pixels.
     pub fn scroll_offset(&self) -> (f32, f32) {
         self.page.as_ref().map(|page| page.layout.scroll()).unwrap_or((0.0, 0.0))
@@ -2784,6 +2805,53 @@ document.getElementById('pd').addEventListener('mousedown', function (e) { e.pre
         browser.evaluate_script("console.log('active ' + document.activeElement.id);", "probe").unwrap();
         let after = messages(&rx);
         assert_eq!(before.last(), after.last(), "a prevented mousedown must not move focus");
+    }
+
+    #[tokio::test]
+    async fn the_hovered_elements_cursor_inherits_from_its_ancestors() {
+        let html = r##"<html><body style="margin:0">
+<div id="p" style="cursor:pointer;width:100px;height:30px"><span id="s" style="display:inline-block;width:50px;height:20px">x</span></div>
+<div id="n" style="width:100px;height:30px;margin-top:40px">n</div>
+<div id="g" style="cursor:grab;width:100px;height:30px;margin-top:40px"><span id="gs" style="display:inline-block;width:50px;height:20px;cursor:text">y</span></div>
+</body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/cursor").await.unwrap();
+        let center = |browser: &mut super::Browser, id: &str| {
+            let list = browser.reflow().unwrap();
+            let node = {
+                let page = browser.page.as_ref().unwrap();
+                let root = page.root.borrow();
+                super::element_with_id(&root, id).map(|n| n.id()).unwrap()
+            };
+            let region = list.hits().iter().find(|h| h.node == node).copied().unwrap();
+            (region.x + region.width / 2.0, region.y + region.height / 2.0)
+        };
+        let (x, y) = center(&mut browser, "s");
+        assert_eq!(browser.cursor_at(x, y), "pointer", "cursor inherits from the parent");
+        let (x, y) = center(&mut browser, "n");
+        assert_eq!(browser.cursor_at(x, y), "auto", "no ancestor sets a cursor");
+        let (x, y) = center(&mut browser, "gs");
+        assert_eq!(browser.cursor_at(x, y), "text", "the nearest declared cursor wins");
+    }
+
+    #[tokio::test]
+    async fn pointer_events_none_lets_the_click_fall_through() {
+        let html = r##"<html><body style="margin:0">
+<div id="under" style="width:100px;height:30px"></div>
+<div id="over" style="width:100px;height:30px;margin-top:-30px;pointer-events:none"></div>
+<div id="pn" style="width:100px;height:30px;margin-top:-30px;pointer-events:none"><span id="pa" style="pointer-events:auto;display:inline-block;width:20px;height:20px">p</span></div>
+</body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/pointer-events").await.unwrap();
+        let (under, pa) = {
+            let page = browser.page.as_ref().unwrap();
+            let root = page.root.borrow();
+            (super::element_with_id(&root, "under").unwrap().id(), super::element_with_id(&root, "pa").unwrap().id())
+        };
+        let page_layout = browser.page.as_ref().unwrap().layout.clone();
+        page_layout.relayout();
+        assert_eq!(page_layout.hit_test((50.0, 15.0)), Some(under), "pointer-events none does not take the hit");
+        assert_eq!(page_layout.hit_test((5.0, 65.0)), Some(pa), "pointer-events auto under a none parent does");
     }
 
     fn page_log(browser: &mut super::Browser, rx: &std::sync::mpsc::Receiver<(String, String)>, script: &str) -> Vec<String> {
