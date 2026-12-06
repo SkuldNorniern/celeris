@@ -705,3 +705,76 @@
   window.XMLHttpRequest = XMLHttpRequest;
 
 })();
+
+// The Cache API, kept in memory for the page's life: `caches.open(name)` gives a
+// Cache whose entries are keyed by request URL. Pages use it for offline assets
+// and scripts check for it; nothing is written to disk.
+(function () {
+  function keyOf(request) {
+    if (typeof request === 'string') return new URL(request, location.href).href;
+    return request && request.url ? new URL(request.url, location.href).href : String(request);
+  }
+
+  function Cache() {
+    this.entries = new Map();
+  }
+  Cache.prototype.match = function (request) {
+    var found = this.entries.get(keyOf(request));
+    return Promise.resolve(found ? found.clone() : undefined);
+  };
+  Cache.prototype.matchAll = function (request) {
+    var key = request === undefined ? null : keyOf(request);
+    var out = [];
+    this.entries.forEach(function (value, url) {
+      if (key === null || key === url) out.push(value.clone());
+    });
+    return Promise.resolve(out);
+  };
+  Cache.prototype.put = function (request, response) {
+    this.entries.set(keyOf(request), response.clone());
+    return Promise.resolve();
+  };
+  Cache.prototype.add = function (request) {
+    return fetch(request).then(function (response) {
+      if (!response.ok) throw new TypeError('Request failed');
+      return self.put(request, response);
+    });
+  };
+  Cache.prototype.addAll = function (requests) {
+    return Promise.all(requests.map(this.add.bind(this))).then(function () {});
+  };
+  Cache.prototype.delete = function (request) {
+    return Promise.resolve(this.entries.delete(keyOf(request)));
+  };
+  Cache.prototype.keys = function () {
+    return Promise.resolve(Array.from(this.entries.keys()).map(function (url) { return new Request(url); }));
+  };
+
+  function CacheStorage() {
+    this.caches = new Map();
+  }
+  CacheStorage.prototype.open = function (name) {
+    if (!this.caches.has(name)) this.caches.set(name, new Cache());
+    return Promise.resolve(this.caches.get(name));
+  };
+  CacheStorage.prototype.has = function (name) {
+    return Promise.resolve(this.caches.has(name));
+  };
+  CacheStorage.prototype.delete = function (name) {
+    return Promise.resolve(this.caches.delete(name));
+  };
+  CacheStorage.prototype.keys = function () {
+    return Promise.resolve(Array.from(this.caches.keys()));
+  };
+  CacheStorage.prototype.match = function (request) {
+    var names = Array.from(this.caches.values());
+    var self = this;
+    return names.reduce(function (chain, cache) {
+      return chain.then(function (found) { return found || cache.match(request); });
+    }, Promise.resolve(undefined));
+  };
+
+  window.Cache = Cache;
+  window.CacheStorage = CacheStorage;
+  window.caches = new CacheStorage();
+})();
