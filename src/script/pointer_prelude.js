@@ -349,20 +349,139 @@
     target.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: false, data: data, inputType: inputType, isComposing: isComposing }));
   }
 
-  // Appends text at the end of the field: there is no caret model yet.
+  // beforeinput: cancelable, sent before the edit. Returns false when the page prevented it.
+  function beforeInput(target, inputType, data) {
+    var event = new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: data, inputType: inputType, isComposing: false });
+    target.dispatchEvent(event);
+    return !event.defaultPrevented;
+  }
+
+  function isFieldElement(element) {
+    return element.tagName === 'INPUT' || element.tagName === 'TEXTAREA';
+  }
+
+  // Text fields keep their caret (selectionStart and selectionEnd); a field never edited has it at the end.
+  function caretOf(element) {
+    var length = valueOf(element).length;
+    var caret = element.__celerisCaret || { start: length, end: length, direction: 'none' };
+    var start = Math.min(caret.start, length);
+    var end = Math.min(caret.end, length);
+    return { start: start, end: end, direction: caret.direction };
+  }
+
+  function setCaret(element, start, end, direction) {
+    element.__celerisCaret = { start: start, end: end, direction: direction || 'none' };
+  }
+
+  // The editable host's selection, when it lies inside the host; otherwise null.
+  function selectionIn(host) {
+    var range = window.__celeris_selection_range ? window.__celeris_selection_range() : null;
+    if (!range || !host.contains(range.startContainer) || !host.contains(range.endContainer)) return null;
+    return range;
+  }
+
+  // Puts the caret at the end of an editable host that has no selection inside it.
+  function caretAtEnd(host) {
+    var last = host;
+    while (last.lastChild) last = last.lastChild;
+    var offset = last.nodeType === 3 ? last.data.length : last.childNodes.length;
+    window.__celeris_caret(last, offset);
+    return window.__celeris_selection_range();
+  }
+
+  function insertIntoField(target, text, inputType) {
+    if (!beforeInput(target, inputType, text)) return;
+    var value = valueOf(target);
+    var caret = caretOf(target);
+    setValue(target, value.slice(0, caret.start) + text + value.slice(caret.end));
+    setCaret(target, caret.start + text.length, caret.start + text.length);
+    fireInput(target, text, inputType, false);
+  }
+
+  function insertIntoEditable(host, text, inputType) {
+    var range = selectionIn(host) || caretAtEnd(host);
+    if (!beforeInput(host, inputType, text)) return;
+    range = selectionIn(host) || range;
+    if (!range.collapsed) range.deleteContents();
+    var node = range.startContainer;
+    var offset = range.startOffset;
+    var nextNode, nextOffset;
+    if (node.nodeType === 3) {
+      node.data = node.data.slice(0, offset) + text + node.data.slice(offset);
+      nextNode = node;
+      nextOffset = offset + text.length;
+    } else {
+      var created = document.createTextNode(text);
+      node.insertBefore(created, node.childNodes[offset] || null);
+      nextNode = created;
+      nextOffset = text.length;
+    }
+    window.__celeris_caret(nextNode, nextOffset);
+    fireInput(host, text, inputType, false);
+  }
+
   function insertText(target, text, inputType) {
     if (!isTextField(target)) return;
-    setValue(target, valueOf(target) + text);
-    fireInput(target, text, inputType, false);
+    if (isFieldElement(target)) insertIntoField(target, text, inputType);
+    else insertIntoEditable(target, text, inputType);
+  }
+
+  function deleteFromField(target) {
+    var value = valueOf(target);
+    var caret = caretOf(target);
+    var from = caret.start === caret.end ? Math.max(0, caret.start - 1) : caret.start;
+    if (from === caret.end) return;
+    if (!beforeInput(target, 'deleteContentBackward', null)) return;
+    setValue(target, value.slice(0, from) + value.slice(caret.end));
+    setCaret(target, from, from);
+    fireInput(target, null, 'deleteContentBackward', false);
+  }
+
+  function deleteFromEditable(host) {
+    var range = selectionIn(host) || caretAtEnd(host);
+    if (!range) return;
+    if (range.collapsed) {
+      // The character before the caret: in its text node, or the previous text node.
+      var node = range.startContainer;
+      var offset = range.startOffset;
+      if (node.nodeType !== 3) {
+        var before = node.childNodes[offset - 1];
+        if (!before) return;
+        node = before;
+        offset = before.nodeType === 3 ? before.data.length : before.childNodes.length;
+      }
+      if (node.nodeType !== 3 || offset === 0) {
+        if (node.nodeType !== 3) return;
+        return;
+      }
+      if (!beforeInput(host, 'deleteContentBackward', null)) return;
+      node.data = node.data.slice(0, offset - 1) + node.data.slice(offset);
+      window.__celeris_caret(node, offset - 1);
+    } else {
+      if (!beforeInput(host, 'deleteContentBackward', null)) return;
+      range.deleteContents();
+    }
+    fireInput(host, null, 'deleteContentBackward', false);
   }
 
   function deleteBackward(target) {
     if (!isTextField(target)) return;
-    var chars = Array.from(valueOf(target));
-    if (!chars.length) return;
-    chars.pop();
-    setValue(target, chars.join(''));
-    fireInput(target, null, 'deleteContentBackward', false);
+    if (isFieldElement(target)) deleteFromField(target);
+    else deleteFromEditable(target);
+  }
+
+  // Enter in an editable host starts a new block after the caret's block.
+  function insertParagraph(host) {
+    if (!beforeInput(host, 'insertParagraph', null)) return;
+    var range = selectionIn(host) || caretAtEnd(host);
+    var block = range.startContainer;
+    while (block.parentNode && block.parentNode !== host) block = block.parentNode;
+    var fresh = document.createElement('div');
+    fresh.appendChild(document.createElement('br'));
+    if (block.parentNode === host) host.insertBefore(fresh, block.nextSibling);
+    else host.appendChild(fresh);
+    window.__celeris_caret(fresh, 0);
+    fireInput(host, null, 'insertParagraph', false);
   }
 
   function tabbable(element) {
@@ -431,6 +550,7 @@
         else if (isButton) __celeris_key_activate = idOf(target);
         else if (tag === 'INPUT' && isTextField(target)) __celeris_key_submit = idOf(target);
         else if (tag === 'TEXTAREA') insertText(target, '\n', 'insertLineBreak');
+        else if (isTextField(target)) insertParagraph(target);
       } else if (key === 'Backspace') {
         deleteBackward(target);
       } else if (key.length === 1 && (mods & 6) === 0 && composing === null) {
@@ -444,6 +564,36 @@
   };
 
   // Committed text that did not come through key events, such as a paste.
+  // selectionStart, selectionEnd, selectionDirection, setSelectionRange and select on text fields.
+  [window.HTMLInputElement, window.HTMLTextAreaElement].forEach(function (ctor) {
+    if (!ctor) return;
+    var proto = ctor.prototype;
+    Object.defineProperty(proto, 'selectionStart', {
+      configurable: true,
+      get: function () { return caretOf(this).start; },
+      set: function (value) { var c = caretOf(this); setCaret(this, Number(value), Math.max(Number(value), c.end), c.direction); }
+    });
+    Object.defineProperty(proto, 'selectionEnd', {
+      configurable: true,
+      get: function () { return caretOf(this).end; },
+      set: function (value) { var c = caretOf(this); setCaret(this, Math.min(c.start, Number(value)), Number(value), c.direction); }
+    });
+    Object.defineProperty(proto, 'selectionDirection', {
+      configurable: true,
+      get: function () { return caretOf(this).direction; },
+      set: function (value) { var c = caretOf(this); setCaret(this, c.start, c.end, String(value)); }
+    });
+    proto.setSelectionRange = function (start, end, direction) {
+      var length = valueOf(this).length;
+      var s = Math.max(0, Math.min(Number(start) || 0, length));
+      var e = Math.max(s, Math.min(end === undefined ? length : Number(end) || 0, length));
+      setCaret(this, s, e, direction === undefined ? 'none' : String(direction));
+    };
+    proto.select = function () {
+      this.setSelectionRange(0, valueOf(this).length);
+    };
+  });
+
   window.__celeris_text = function (text) {
     resetKeyResults();
     if (composing !== null) return;

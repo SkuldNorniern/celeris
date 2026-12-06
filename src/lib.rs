@@ -3684,6 +3684,30 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn typing_follows_the_caret_in_fields_and_editable_hosts() {
+        let html = r##"<html><body><input id="f" value="hello"><div id="e" contenteditable="true">abc</div></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/edit").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.evaluate_script("document.getElementById('f').focus(); document.getElementById('f').setSelectionRange(1, 1); window.__log = []; var f = document.getElementById('f'); f.addEventListener('beforeinput', function (e) { __log.push('before:' + e.inputType); }); f.addEventListener('input', function (e) { __log.push('input:' + e.inputType); });", "probe").unwrap();
+        browser.text_input("X");
+        let after_text = page_log(&mut browser, &rx, "console.log('F ' + document.getElementById('f').value + ' ' + document.getElementById('f').selectionStart + ' ' + __log.join(','));");
+        assert_eq!(after_text, ["F hXello 2 before:insertText,input:insertText"]);
+        browser.key_down("Backspace", "Backspace", super::Modifiers::default());
+        let after_back = page_log(&mut browser, &rx, "console.log('B ' + document.getElementById('f').value + ' ' + document.getElementById('f').selectionStart);");
+        assert_eq!(after_back, ["B hello 1"]);
+        browser.evaluate_script("document.getElementById('e').focus();", "probe").unwrap();
+        browser.text_input("d");
+        let editable = page_log(&mut browser, &rx, "console.log('E ' + document.getElementById('e').textContent);");
+        assert_eq!(editable, ["E abcd"]);
+        browser.key_down("Backspace", "Backspace", super::Modifiers::default());
+        browser.key_down("Backspace", "Backspace", super::Modifiers::default());
+        let editable2 = page_log(&mut browser, &rx, "console.log('E2 ' + document.getElementById('e').textContent);");
+        assert_eq!(editable2, ["E2 ab"]);
+    }
+
+    #[tokio::test]
     async fn query_lists_have_item() {
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         browser.load_html("<html><body><p id=\"a\"></p><p id=\"b\"></p></body></html>", "https://example.test/item").await.unwrap();
