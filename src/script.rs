@@ -192,6 +192,17 @@ pub trait ScriptEngine {
 
     fn set_console_sender(&mut self, sender: ConsoleSender);
 
+    /// `import()` requests the engine is waiting on, taken once: (request id, specifier, referrer).
+    /// An empty referrer is a classic script, resolved against the page.
+    fn take_import_requests(&mut self) -> Vec<(u32, String, String)> {
+        Vec::new()
+    }
+
+    /// Completes an import request with the modules it needs, the requested one first, or with an error.
+    fn finish_import(&mut self, _id: u32, _result: Result<Vec<ModuleSource>, String>) -> Result<(), String> {
+        Ok(())
+    }
+
     /// The element `document.currentScript` names while a script runs.
     fn set_current_script(&mut self, _node: Option<usize>) {}
 
@@ -275,6 +286,7 @@ mod liora_engine {
         web: Rc<WebHost>,
         in_frame: bool,
         watch: std::sync::Arc<super::watchdog::Watch>,
+        imports: Rc<RefCell<Vec<(u32, String, String)>>>,
     }
 
     impl Default for LioraEngine {
@@ -287,6 +299,7 @@ mod liora_engine {
                 layout: None,
                 interrupt: None,
                 url: "about:blank".to_string(),
+                imports: Rc::new(RefCell::new(Vec::new())),
                 viewport: (1280, 800),
                 web: Rc::new(WebHost::default()),
                 watch: std::sync::Arc::new(super::watchdog::Watch::default()),
@@ -383,6 +396,7 @@ mod liora_engine {
         console: Option<ConsoleSender>,
         web: Rc<WebHost>,
         document: Option<Rc<DocumentHost>>,
+        imports: Rc<RefCell<Vec<(u32, String, String)>>>,
     }
 
     impl ConsoleHost {
@@ -403,6 +417,11 @@ mod liora_engine {
     }
 
     impl HostHooks for ConsoleHost {
+        fn import_module(&self, specifier: &str, referrer: &str, request: liora::host::ImportRequestId) -> bool {
+            self.imports.borrow_mut().push((request.0, specifier.to_string(), referrer.to_string()));
+            true
+        }
+
         fn call(&self, binding: u32, this: &Value, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
             // A host call can re-enter the script engine (a listener, a timer), so it may nest.
             crate::stack::grow(|| self.call_binding(binding, this, args, heap))
@@ -428,6 +447,7 @@ mod liora_engine {
                 console: self.console.clone(),
                 web: Rc::clone(&self.web),
                 document: self.document.clone(),
+                imports: Rc::clone(&self.imports),
             };
             self.realm
                 .run_native_script(&host, source)
@@ -467,6 +487,7 @@ mod liora_engine {
                     console: self.console.clone(),
                     web: Rc::clone(&self.web),
                     document: self.document.clone(),
+                    imports: Rc::clone(&self.imports),
                 };
                 for event in events {
                     let (promise, reason, handled) = match event {
@@ -580,6 +601,7 @@ mod liora_engine {
             console: self.console.clone(),
             web: Rc::clone(&self.web),
             document: self.document.clone(),
+            imports: Rc::clone(&self.imports),
         };
         // A realm runs page code on the interpreter only. Every script runs under the
         // watchdog, so a runaway one is cancelled and named by its origin.
@@ -655,6 +677,7 @@ impl ScriptEngine for LioraEngine {
                 console: self.console.clone(),
                 web: Rc::clone(&self.web),
                 document: self.document.clone(),
+                imports: Rc::clone(&self.imports),
             };
             let modules: Vec<liora::realm::ModuleSource> = modules
                 .into_iter()
@@ -752,6 +775,28 @@ impl ScriptEngine for LioraEngine {
         fn set_page(&mut self, url: &str, viewport: (u32, u32)) {
             self.url = url.to_string();
             self.viewport = viewport;
+        }
+
+        fn take_import_requests(&mut self) -> Vec<(u32, String, String)> {
+            std::mem::take(&mut *self.imports.borrow_mut())
+        }
+
+        fn finish_import(&mut self, id: u32, result: Result<Vec<super::ModuleSource>, String>) -> Result<(), String> {
+            let host = ConsoleHost {
+                console: self.console.clone(),
+                web: Rc::clone(&self.web),
+                document: self.document.clone(),
+                imports: Rc::clone(&self.imports),
+            };
+            let result = result.map(|modules| {
+                modules
+                    .into_iter()
+                    .map(|m| liora::realm::ModuleSource { url: m.url, source: m.source, resolved: m.resolved })
+                    .collect::<Vec<_>>()
+            });
+            self.realm
+                .finish_import(&host, liora::host::ImportRequestId(id), result)
+                .map_err(|e| plain(&e.to_string()))
         }
 
         fn set_viewport(&mut self, width: u32, height: u32) {

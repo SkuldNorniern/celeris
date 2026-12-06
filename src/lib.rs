@@ -78,6 +78,9 @@ pub struct Browser {
     frame_depth: u32,
     /// The embedder's text measurer, handed on to child frames.
     measure: Option<std::sync::Arc<dyn rendering::TextMeasure>>,
+    /// Where `import()` requests complete: the graphs fetched for them, sent from their tasks.
+    import_tx: std::sync::mpsc::Sender<(u32, Result<Vec<script::ModuleSource>, String>)>,
+    import_rx: std::sync::mpsc::Receiver<(u32, Result<Vec<script::ModuleSource>, String>)>,
 }
 
 /// Fetches resources through a browser's network stack, from any task (see [`Browser::fetcher`]).
@@ -97,6 +100,38 @@ impl Fetcher {
         let mime = response.headers.get("content-type").map(|value| value.split(';').next().unwrap_or("").trim().to_string());
         Ok((response.body, mime))
     }
+}
+
+/// The module at `entry` and every module it imports, the entry first, each with its resolved
+/// specifiers. Fetched through the engine's own network stack.
+async fn gather_module_graph(manager: std::sync::Arc<networking::NetworkManager>, entry: String) -> Result<Vec<script::ModuleSource>, String> {
+    const MAX_MODULES: usize = 500;
+    let mut modules = Vec::new();
+    let mut queue = vec![entry.clone()];
+    let mut seen = std::collections::HashSet::from([entry]);
+    while let Some(url) = queue.pop() {
+        if modules.len() >= MAX_MODULES {
+            return Err(format!("more than {MAX_MODULES} modules"));
+        }
+        let response = manager.fetch(&url).await.map_err(|e| format!("{url}: {e}"))?;
+        if response.status.code >= 400 {
+            return Err(format!("{url}: status {}", response.status.code));
+        }
+        let source = String::from_utf8_lossy(&response.body).into_owned();
+        let requests = liora::realm::Realm::module_requests(&source).map_err(|e| format!("{url}: {e}"))?;
+        let base = networking::Uri::parse(&url).ok();
+        let mut resolved = std::collections::HashMap::new();
+        for specifier in requests {
+            if let Some(target) = base.as_ref().and_then(|base| base.resolve_reference(&specifier).ok()) {
+                if seen.insert(target.clone()) {
+                    queue.push(target.clone());
+                }
+                resolved.insert(specifier, target);
+            }
+        }
+        modules.push(script::ModuleSource { url, source, resolved });
+    }
+    Ok(modules)
 }
 
 /// What a context-menu request did: whether the page cancelled it, and the absolute address of the
@@ -207,6 +242,7 @@ impl Browser {
     /// A browser sharing `network` with others.
     pub fn with_network(config: BrowserConfig, network: Network) -> Result<Self, Box<dyn Error>> {
         let config_clone = config.clone();
+        let (import_tx, import_rx) = std::sync::mpsc::channel();
         let mut browser = Self {
             config,
             networking: network.clone(),
@@ -226,6 +262,8 @@ impl Browser {
             zoom: 1.0,
             frame_depth: 0,
             measure: None,
+            import_tx,
+            import_rx,
         };
         
         // In headless mode, use a reasonable default viewport size for layout calculations
@@ -434,8 +472,19 @@ impl Browser {
         if self.page.is_none() {
             return false;
         }
+        // `import()` of modules not loaded yet: fetch their graphs on a task, then complete the request.
+        for (id, specifier, referrer) in self.script.take_import_requests() {
+            self.start_import(id, &specifier, &referrer);
+        }
+        let mut imported = false;
+        while let Ok((id, result)) = self.import_rx.try_recv() {
+            if let Err(error) = self.script.finish_import(id, result) {
+                log::warn!(target: "javascript", "import() failed: {error}");
+            }
+            imported = true;
+        }
         let pumping = crate::script::profile::enabled().then(std::time::Instant::now);
-        let mut ran = self.script.pump_due();
+        let mut ran = imported | self.script.pump_due();
         if let Some(pumping) = pumping {
             crate::script::profile::record(crate::script::profile::PUMP, pumping.elapsed());
         }
@@ -470,6 +519,34 @@ impl Browser {
         }
         ran |= !repainted.is_empty();
         ran
+    }
+
+    /// Starts the fetch of one `import()` request: the specifier resolves against its referrer, or
+    /// against the page for a classic script. The result is sent back on `import_tx`.
+    fn start_import(&mut self, id: u32, specifier: &str, referrer: &str) {
+        let base = if referrer.is_empty() {
+            self.page.as_ref().map(|page| page.base_url.clone()).unwrap_or_default()
+        } else {
+            referrer.to_string()
+        };
+        let entry = networking::Uri::parse(&base).ok().and_then(|base| base.resolve_reference(specifier).ok());
+        let tx = self.import_tx.clone();
+        let Some(entry) = entry else {
+            let _ = tx.send((id, Err(format!("cannot resolve {specifier}"))));
+            return;
+        };
+        let manager = std::sync::Arc::clone(&self.networking.manager);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    let result = gather_module_graph(manager, entry).await;
+                    let _ = tx.send((id, result));
+                });
+            }
+            Err(_) => {
+                let _ = tx.send((id, Err("no async runtime to fetch the module".to_string())));
+            }
+        }
     }
 
     /// The current document as HTML markup, after scripts changed it.
