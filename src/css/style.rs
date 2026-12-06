@@ -71,6 +71,9 @@ struct Candidate<'a> {
     order: usize,
     /// The cascade layer, by position in layer order; `None` is unlayered.
     layer: Option<u32>,
+    /// For a `::before` or `::after` rule: the pseudo and the compound it applies to. Worked out
+    /// once here, not for every element the rule is tried on.
+    pseudo: Option<(Pseudo, Vec<SelectorComponent>)>,
 }
 
 /// Where a declaration's layer puts it in the cascade: unlayered beats every
@@ -97,12 +100,20 @@ struct RuleIndex<'a> {
 impl<'a> RuleIndex<'a> {
     fn add(&mut self, selector: &'a Selector, declarations: &'a [Declaration], order: usize, layer: Option<u32>) {
         let components = &selector.components;
+        // A pseudo-element other than ::before and ::after matches no element here, so such a
+        // rule is never tried.
+        let unmatchable = components.iter().any(|c| {
+            matches!(c, SelectorComponent::PseudoElement(name) if !name.eq_ignore_ascii_case("before") && !name.eq_ignore_ascii_case("after"))
+        });
+        if unmatchable {
+            return;
+        }
         let start = components
             .iter()
             .rposition(|c| matches!(c, SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent | SelectorComponent::Sibling))
             .map_or(0, |i| i + 1);
         let right = &components[start..];
-        let candidate = Candidate { selector, declarations, order, layer };
+        let candidate = Candidate { selector, declarations, order, layer, pseudo: pseudo_target(selector) };
         if let Some(id) = right.iter().find_map(|c| match c { SelectorComponent::Id(id) => Some(id), _ => None }) {
             self.by_id.entry(id.clone()).or_default().push(candidate);
         } else if let Some(class) = right.iter().find_map(|c| match c { SelectorComponent::Class(c) => Some(c), _ => None }) {
@@ -531,6 +542,12 @@ impl StyleEngine {
         }
         walk_rules(&mut self.stylesheet.rules().iter(), &mut walk, None);
         let index = walk.index;
+        if super::super::script::profile::enabled() {
+            let classes: usize = index.by_class.values().map(Vec::len).sum();
+            let tags: usize = index.by_tag.values().map(Vec::len).sum();
+            let ids: usize = index.by_id.values().map(Vec::len).sum();
+            log::info!(target: "profile", "cascade index: id={} class={} tag={} other={}", ids, classes, tags, index.other.len());
+        }
         let mut out = HashMap::new();
         if parallel {
             cascade_parallel(root, &index, &mut out);
@@ -741,12 +758,12 @@ fn cascade_element(node: &Node, ancestors: &[&Node], index: &RuleIndex<'_>, out:
     let mut after: HashMap<String, (Rank, Declaration)> = HashMap::new();
     for candidate in index.candidates(node, &tag_name.to_ascii_lowercase()) {
         let s = &candidate.selector.specificity;
-        let target = match pseudo_target(candidate.selector) {
+        let target = match candidate.pseudo.as_ref() {
             Some((pseudo, rest)) => {
-                if !matches_components(node, ancestors, &rest) {
+                if !matches_components(node, ancestors, rest) {
                     continue;
                 }
-                if pseudo == Pseudo::Before { &mut before } else { &mut after }
+                if *pseudo == Pseudo::Before { &mut before } else { &mut after }
             }
             None => {
                 if !matches_selector(node, ancestors, candidate.selector) {
