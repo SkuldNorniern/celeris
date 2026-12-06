@@ -3081,36 +3081,3 @@ fn form_encode(text: &str) -> String {
     }
     out
 }
-
-#[cfg(test)]
-mod live_click_probe {
-    /// Loads RUNE_PROBE_URL at RUNE_PROBE_WIDTH, prints the layout facts the menu/TOC overlap depends on,
-    /// and clicks the first link whose href contains RUNE_PROBE_LINK.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "needs RUNE_PROBE_URL and RUNE_PROBE_LINK"]
-    async fn live_click_probe() {
-        let Ok(url) = std::env::var("RUNE_PROBE_URL") else { return };
-        let needle = std::env::var("RUNE_PROBE_LINK").unwrap_or_default();
-        let width: u32 = std::env::var("RUNE_PROBE_WIDTH").ok().and_then(|w| w.parse().ok()).unwrap_or(1920);
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        browser.set_console_log_sender(tx);
-        browser.set_viewport_size(width, 800);
-        let (list, _) = browser.load_url(&url).await.unwrap();
-        browser.evaluate_script("console.log('PROBE html ' + document.documentElement.className);", "probe").ok();
-        browser.evaluate_script("var m = document.querySelector('.vector-main-menu-container'); var d = document.querySelector('.vector-dropdown-content'); console.log('PROBE menu ' + (m ? m.className : 'none') + ' | dropdown ' + (d ? d.className : 'none'));", "probe").ok();
-        for (_, m) in rx.try_iter() { eprintln!("{m}"); }
-        let reflowed = browser.reflow().unwrap();
-        let _ = list;
-        let link = reflowed.items().iter().find_map(|i| match i {
-            crate::rendering::DisplayItem::Link { href, x, y, width, height } if href.contains(&needle) => Some((href.clone(), x + width / 2.0, y + height / 2.0)),
-            _ => None,
-        });
-        let Some((href, x, y)) = link else { eprintln!("PROBE no link containing {needle:?}"); return };
-        let node = reflowed.node_at((x, y));
-        let outcome = browser.click(x, y).await;
-        let requests = browser.take_page_requests();
-        eprintln!("PROBE link {href} at {x:.0},{y:.0} node {node:?} -> {outcome:?} requests {requests:?}");
-    }
-}
