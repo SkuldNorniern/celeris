@@ -976,9 +976,196 @@
   Observer.prototype.disconnect = function () { this.__targets = []; };
   Observer.prototype.takeRecords = function () { return []; };
 
-  function MutationObserver(callback) { Observer.call(this, callback); }
-  MutationObserver.prototype = Object.create(Observer.prototype);
-  MutationObserver.prototype.constructor = MutationObserver;
+  // MutationObserver: the changes script code makes through the DOM methods (insertion, removal,
+  // attributes, text and innerHTML) queue records for each observer that watches the node or, with
+  // subtree, one of its ancestors. Records are delivered in a microtask, as a browser does.
+  var moRegistrations = [];
+  var moQueues = [];
+  var moScheduled = false;
+  function MutationObserver(callback) {
+    if (typeof callback !== 'function') {
+      throw new TypeError("Failed to construct 'MutationObserver': The callback provided as parameter 1 is not a function.");
+    }
+    this.__callback = callback;
+  }
+  MutationObserver.prototype.observe = function (target, options) {
+    options = options || {};
+    if (!target || typeof target !== 'object' || typeof target.nodeType !== 'number') {
+      throw new TypeError("Failed to execute 'observe' on 'MutationObserver': parameter 1 is not of type 'Node'.");
+    }
+    var opts = {
+      childList: !!options.childList,
+      attributes: !!options.attributes || options.attributeOldValue !== undefined || options.attributeFilter !== undefined,
+      characterData: !!options.characterData || options.characterDataOldValue !== undefined,
+      subtree: !!options.subtree,
+      attributeOldValue: !!options.attributeOldValue,
+      characterDataOldValue: !!options.characterDataOldValue,
+      attributeFilter: options.attributeFilter ? Array.prototype.slice.call(options.attributeFilter) : null
+    };
+    if (!opts.childList && !opts.attributes && !opts.characterData) {
+      throw new TypeError("Failed to execute 'observe' on 'MutationObserver': The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.");
+    }
+    for (var i = moRegistrations.length - 1; i >= 0; i--) {
+      if (moRegistrations[i].observer === this && moRegistrations[i].target === target) moRegistrations.splice(i, 1);
+    }
+    moRegistrations.push({ observer: this, target: target, options: opts });
+  };
+  MutationObserver.prototype.disconnect = function () {
+    moRegistrations = moRegistrations.filter(function (r) { return r.observer !== this; }, this);
+    moQueues = moQueues.filter(function (q) { return q.observer !== this; }, this);
+  };
+  MutationObserver.prototype.takeRecords = function () {
+    var taken = [];
+    moQueues = moQueues.filter(function (q) {
+      if (q.observer === this) { taken = taken.concat(q.records); return false; }
+      return true;
+    }, this);
+    return taken;
+  };
+  function moWants(options, kind) {
+    return kind === 'childList' ? options.childList : kind === 'attributes' ? options.attributes : options.characterData;
+  }
+  function moEnqueue(node, kind, record) {
+    var seen = [];
+    for (var i = 0; i < moRegistrations.length; i++) {
+      var reg = moRegistrations[i];
+      if (!moWants(reg.options, kind)) continue;
+      if (kind === 'attributes' && reg.options.attributeFilter && reg.options.attributeFilter.indexOf(record.attributeName) < 0) continue;
+      var inScope = reg.target === node;
+      if (!inScope && reg.options.subtree) {
+        for (var a = node.parentNode; a; a = a.parentNode) {
+          if (a === reg.target) { inScope = true; break; }
+        }
+      }
+      if (!inScope || seen.indexOf(reg.observer) >= 0) continue;
+      seen.push(reg.observer);
+      var entry = null;
+      for (var q = 0; q < moQueues.length; q++) if (moQueues[q].observer === reg.observer) entry = moQueues[q];
+      if (!entry) { entry = { observer: reg.observer, records: [] }; moQueues.push(entry); }
+      var copy = {};
+      for (var key in record) copy[key] = record[key];
+      if (kind === 'attributes' && !reg.options.attributeOldValue) copy.oldValue = null;
+      if (kind === 'characterData' && !reg.options.characterDataOldValue) copy.oldValue = null;
+      entry.records.push(copy);
+    }
+    if (seen.length && !moScheduled) {
+      moScheduled = true;
+      Promise.resolve().then(moDeliver);
+    }
+  }
+  function moDeliver() {
+    moScheduled = false;
+    var batches = moQueues;
+    moQueues = [];
+    for (var i = 0; i < batches.length; i++) {
+      var batch = batches[i];
+      if (!batch.records.length) continue;
+      try {
+        batch.observer.__callback.call(batch.observer, batch.records, batch.observer);
+      } catch (error) {
+        setTimeout(function () { throw error; }, 0);
+      }
+    }
+  }
+  function moNodes(args) {
+    var out = [];
+    for (var i = 0; i < args.length; i++) {
+      var node = args[i];
+      if (!node || typeof node !== 'object') continue;
+      if (node.nodeType === 11) out = out.concat(Array.prototype.slice.call(node.childNodes));
+      else out.push(node);
+    }
+    return out;
+  }
+  function moChildList(target, added, removed, before, after) {
+    if (!added.length && !removed.length) return;
+    moEnqueue(target, 'childList', {
+      type: 'childList', target: target, addedNodes: added, removedNodes: removed,
+      previousSibling: before || null, nextSibling: after || null, attributeName: null, attributeNamespace: null, oldValue: null
+    });
+  }
+  // The DOM methods, wrapped once: each keeps its own behaviour and reports what changed.
+  var nodeProto = window.Node && window.Node.prototype;
+  var elementProto = window.Element && window.Element.prototype;
+  function wrapDomMethod(proto, name, describe) {
+    if (!proto || typeof proto[name] !== 'function') return;
+    var original = proto[name];
+    proto[name] = function () {
+      var before = describe.before ? describe.before(this, arguments) : null;
+      var result = original.apply(this, arguments);
+      describe.after(this, arguments, result, before);
+      return result;
+    };
+  }
+  if (nodeProto) {
+    wrapDomMethod(nodeProto, 'appendChild', {
+      before: function (self, args) { return moNodes(args); },
+      after: function (self, args, result, added) { moChildList(self, added, [], null, null); }
+    });
+    wrapDomMethod(nodeProto, 'insertBefore', {
+      before: function (self, args) { return moNodes(args); },
+      after: function (self, args, result, added) { moChildList(self, added, [], args[1] || null, args[1] || null); }
+    });
+    wrapDomMethod(nodeProto, 'removeChild', {
+      before: null,
+      after: function (self, args, result) { moChildList(self, [], [args[0]], null, null); }
+    });
+    wrapDomMethod(nodeProto, 'replaceChild', {
+      before: function (self, args) { return moNodes([args[0]]); },
+      after: function (self, args, result, added) { moChildList(self, added, [args[1]], null, null); }
+    });
+  }
+  if (elementProto) {
+    wrapDomMethod(elementProto, 'setAttribute', {
+      before: function (self, args) { return self.getAttribute(String(args[0]).toLowerCase()); },
+      after: function (self, args, result, oldValue) {
+        moEnqueue(self, 'attributes', { type: 'attributes', target: self, attributeName: String(args[0]).toLowerCase(), attributeNamespace: null, oldValue: oldValue, addedNodes: [], removedNodes: [], previousSibling: null, nextSibling: null });
+      }
+    });
+    wrapDomMethod(elementProto, 'removeAttribute', {
+      before: function (self, args) { return self.getAttribute(String(args[0]).toLowerCase()); },
+      after: function (self, args, result, oldValue) {
+        if (oldValue === null) return;
+        moEnqueue(self, 'attributes', { type: 'attributes', target: self, attributeName: String(args[0]).toLowerCase(), attributeNamespace: null, oldValue: oldValue, addedNodes: [], removedNodes: [], previousSibling: null, nextSibling: null });
+      }
+    });
+  }
+  // textContent and innerHTML replace children; text changes report characterData.
+  function wrapSetter(proto, name, onSet) {
+    if (!proto) return;
+    var descriptor = Object.getOwnPropertyDescriptor(proto, name);
+    if (!descriptor || !descriptor.set || !descriptor.configurable) return;
+    Object.defineProperty(proto, name, {
+      configurable: true,
+      enumerable: descriptor.enumerable,
+      get: descriptor.get,
+      set: function (value) {
+        var before = onSet.before(this);
+        descriptor.set.call(this, value);
+        onSet.after(this, before);
+      }
+    });
+  }
+  function childrenOf(node) { return Array.prototype.slice.call(node.childNodes); }
+  wrapSetter(nodeProto, 'textContent', {
+    before: function (self) { return self.nodeType === 1 || self.nodeType === 11 ? childrenOf(self) : (self.data !== undefined ? self.data : self.nodeValue); },
+    after: function (self, before) {
+      if (self.nodeType === 1 || self.nodeType === 11) moChildList(self, childrenOf(self), before, null, null);
+      else moEnqueue(self, 'characterData', { type: 'characterData', target: self, oldValue: before, addedNodes: [], removedNodes: [], attributeName: null, attributeNamespace: null, previousSibling: null, nextSibling: null });
+    }
+  });
+  wrapSetter(elementProto, 'innerHTML', {
+    before: function (self) { return childrenOf(self); },
+    after: function (self, before) { moChildList(self, childrenOf(self), before, null, null); }
+  });
+  var textProto = window.Text && window.Text.prototype;
+  var dataOwner = textProto && Object.getOwnPropertyDescriptor(textProto, 'data') ? textProto : (window.CharacterData && window.CharacterData.prototype);
+  wrapSetter(dataOwner, 'data', {
+    before: function (self) { return self.data; },
+    after: function (self, before) {
+      moEnqueue(self, 'characterData', { type: 'characterData', target: self, oldValue: before, addedNodes: [], removedNodes: [], attributeName: null, attributeNamespace: null, previousSibling: null, nextSibling: null });
+    }
+  });
   window.MutationObserver = MutationObserver;
   window.WebKitMutationObserver = MutationObserver;
 

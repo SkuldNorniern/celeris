@@ -3644,6 +3644,26 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn elements_report_their_attributes() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html("<html><body></body></html>", "https://example.test/attrs").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let seen = page_log(&mut browser, &rx, "var a = document.createElement('div'); var b = document.createElement('div'); b.setAttribute('id', 'x'); console.log('ATTR ' + a.hasAttributes() + ' ' + b.hasAttributes());");
+        assert_eq!(seen, ["ATTR false true"]);
+    }
+
+    #[tokio::test]
+    async fn mutation_observers_hear_dom_changes_in_a_microtask() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html("<html><body><div id='box'></div></body></html>", "https://example.test/mo").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let seen = page_log(&mut browser, &rx, "var box = document.getElementById('box'); var log = []; var mo = new MutationObserver(function (records) { for (var i = 0; i < records.length; i++) log.push(records[i].type + ':' + (records[i].attributeName || records[i].addedNodes.length + '/' + records[i].removedNodes.length)); }); mo.observe(box, { childList: true, attributes: true, attributeOldValue: true }); box.appendChild(document.createElement('i')); box.setAttribute('x', '1'); Promise.resolve().then(function () { console.log('MO ' + log.join(' ') + ' ' + document.createElement('div').localName + ' ' + box.localName); });");
+        assert_eq!(seen, ["MO childList:1/0 attributes:x div div"]);
+    }
+
+    #[tokio::test]
     async fn query_lists_have_item() {
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         browser.load_html("<html><body><p id=\"a\"></p><p id=\"b\"></p></body></html>", "https://example.test/item").await.unwrap();
