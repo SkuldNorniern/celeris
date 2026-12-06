@@ -202,7 +202,10 @@ impl Browser {
             }
             return ClickOutcome { node: Some(node), default_prevented: outcome.default_prevented, navigate: None };
         }
-        let result = self.script.dispatch_click(node as u32);
+        let result = self.script.dispatch_click(node as u32, x, y);
+        if !result.prevented {
+            self.control_default(node);
+        }
         let navigate = if result.prevented { None } else { result.navigate };
         if let (Some(url), Some(page)) = (navigate.clone(), self.page.as_mut()) {
             page.requests.push(PageRequest::Navigate { url, replace: false });
@@ -371,16 +374,28 @@ impl Browser {
     /// buttons select, submit buttons submit their form).
     pub fn activate(&mut self, node: usize) -> bool {
         let Some(page) = self.page.as_ref() else { return false };
+        if find_node(&page.root.borrow(), node).is_none() {
+            return false;
+        }
+        if !self.script.dispatch_event(node, "click") {
+            return true;
+        }
+        self.control_default(node);
+        true
+    }
+
+    /// The default action of a click on `node` that no listener prevented: a checkbox
+    /// flips, a radio is selected, a submit control submits its form, and a label
+    /// activates its control.
+    fn control_default(&mut self, node: usize) {
+        let Some(page) = self.page.as_ref() else { return };
         let kind = {
             let root = page.root.borrow();
-            let Some(element) = find_node(&root, node) else { return false };
+            let Some(element) = find_node(&root, node) else { return };
             let tag = element.tag_name().unwrap_or("").to_ascii_lowercase();
             let kind = element.get_attribute("type").unwrap_or("").to_ascii_lowercase();
             (tag, kind)
         };
-        if !self.script.dispatch_event(node, "click") {
-            return true;
-        }
         match (kind.0.as_str(), kind.1.as_str()) {
             ("input", "checkbox") => {
                 self.toggle_checked(node, None);
@@ -398,9 +413,31 @@ impl Browser {
                     self.activate(control);
                 }
             }
+            (tag, _) if !matches!(tag, "input" | "button" | "select" | "textarea" | "a") => {
+                // A click on something inside a label activates the label's control.
+                if let Some(label) = self.enclosing_label(node) {
+                    if let Some(control) = self.label_control(label) {
+                        self.activate(control);
+                    }
+                }
+            }
             _ => {}
         }
-        true
+    }
+
+    /// The nearest `<label>` above `node`, if any.
+    fn enclosing_label(&self, node: usize) -> Option<usize> {
+        let page = self.page.as_ref()?;
+        let root = page.root.borrow();
+        let mut current = parent_of(&root, node);
+        while let Some(id) = current {
+            let element = find_node(&root, id)?;
+            if element.is_element("label") {
+                return Some(id);
+            }
+            current = parent_of(&root, id);
+        }
+        None
     }
 
     /// Submits the form `node` belongs to (pressing Enter in a field, or a
@@ -2515,6 +2552,78 @@ mod tests {
         assert!(seen.contains(&"link load rgb(255, 0, 0)".to_string()), "{seen:?}");
     }
 
+    /// Clicks the center of the first box of the element `id`, as a user would.
+    async fn click_element(browser: &mut super::Browser, id: &str) -> super::ClickOutcome {
+        let list = browser.reflow().unwrap();
+        let node = {
+            let page = browser.page.as_ref().unwrap();
+            let root = page.root.borrow();
+            super::element_with_id(&root, id).map(|n| n.id()).unwrap_or_else(|| panic!("no element {id}"))
+        };
+        let region = list.hits().iter().find(|h| h.node == node).copied().unwrap_or_else(|| panic!("no box for {id}"));
+        browser.click(region.x + region.width / 2.0, region.y + region.height / 2.0).await
+    }
+
+    #[tokio::test]
+    async fn pointer_clicks_run_the_event_sequence_and_control_defaults() {
+        let html = r##"<html><body>
+<div id="d1" role="button" tabindex="0" style="width:120px;height:30px">Div</div>
+<input type="checkbox" id="c1" style="width:20px;height:20px">
+<input type="radio" id="r1" name="g" style="width:20px;height:20px">
+<form id="f1" action="/search"><input id="q" name="q" value="x" style="width:100px;height:20px"><input type="submit" id="s1" value="Send" style="width:60px;height:20px"></form>
+<button id="dis" disabled style="width:60px;height:20px">No</button>
+<div id="pd" style="width:120px;height:30px">Prevent</div>
+<script>
+var d1 = document.getElementById('d1');
+['pointerdown', 'mousedown', 'focus', 'pointerup', 'mouseup', 'click'].forEach(function (t) {
+  d1.addEventListener(t, function (e) { console.log(t + ' ' + e.target.id + ' b' + e.button + ' bs' + e.buttons + ' d' + e.detail + ' x' + typeof e.clientX); });
+});
+document.getElementById('c1').addEventListener('change', function (e) { console.log('c1 change ' + e.target.checked); });
+document.getElementById('r1').addEventListener('change', function (e) { console.log('r1 change ' + e.target.checked); });
+document.getElementById('f1').addEventListener('submit', function () { console.log('f1 submit'); });
+document.getElementById('dis').addEventListener('click', function () { console.log('dis clicked'); });
+document.getElementById('pd').addEventListener('mousedown', function (e) { e.preventDefault(); });
+</script></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(html, "https://example.test/controls").await.unwrap();
+        let messages = |rx: &std::sync::mpsc::Receiver<(String, String)>| rx.try_iter().map(|(_, m)| m).collect::<Vec<_>>();
+        messages(&rx);
+
+        click_element(&mut browser, "d1").await;
+        let sequence: Vec<String> = messages(&rx).into_iter().filter(|m| m.split(' ').nth(1) == Some("d1")).collect();
+        let names: Vec<&str> = sequence.iter().map(|m| m.split(' ').next().unwrap()).collect();
+        assert_eq!(names, ["pointerdown", "mousedown", "focus", "pointerup", "mouseup", "click"], "{sequence:?}");
+        assert!(sequence.contains(&"pointerdown d1 b0 bs1 d1 xnumber".to_string()), "{sequence:?}");
+
+        click_element(&mut browser, "c1").await;
+        click_element(&mut browser, "c1").await;
+        click_element(&mut browser, "r1").await;
+        let controls = messages(&rx);
+        assert!(controls.contains(&"c1 change true".to_string()), "{controls:?}");
+        assert!(controls.contains(&"c1 change false".to_string()), "{controls:?}");
+        assert!(controls.contains(&"r1 change true".to_string()), "{controls:?}");
+
+        click_element(&mut browser, "dis").await;
+        assert!(!messages(&rx).iter().any(|m| m.starts_with("dis clicked")));
+
+        click_element(&mut browser, "s1").await;
+        assert!(messages(&rx).contains(&"f1 submit".to_string()));
+        let requests = browser.take_page_requests();
+        assert!(
+            requests.iter().any(|r| matches!(r, super::PageRequest::Navigate { url, .. } if url.contains("/search?q=x"))),
+            "{requests:?}"
+        );
+
+        browser.evaluate_script("console.log('active ' + document.activeElement.id);", "probe").unwrap();
+        let before = messages(&rx);
+        click_element(&mut browser, "pd").await;
+        browser.evaluate_script("console.log('active ' + document.activeElement.id);", "probe").unwrap();
+        let after = messages(&rx);
+        assert_eq!(before.last(), after.last(), "a prevented mousedown must not move focus");
+    }
+
     #[tokio::test]
     async fn computed_style_reports_declared_and_inherited_values() {
         let mut browser = super::Browser::new(super::BrowserConfig {
@@ -2714,6 +2823,17 @@ fn first_labelable(node: &dom::Node) -> Option<&dom::Node> {
 }
 
 /// The `<form>` around `id`.
+/// The id of `id`'s parent element in `node`'s tree.
+fn parent_of(node: &dom::Node, id: usize) -> Option<usize> {
+    fn walk(node: &dom::Node, id: usize) -> Option<Option<usize>> {
+        if node.children().iter().any(|child| child.id() == id) {
+            return Some(Some(node.id()));
+        }
+        node.children().iter().find_map(|child| walk(child, id))
+    }
+    walk(node, id).flatten()
+}
+
 fn form_of(node: &dom::Node, id: usize) -> Option<usize> {
     fn walk(node: &dom::Node, id: usize, form: Option<usize>) -> Option<Option<usize>> {
         let form = if node.is_element("form") { Some(node.id()) } else { form };

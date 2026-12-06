@@ -75,9 +75,10 @@ pub trait ScriptEngine {
     /// The profile's IndexedDB databases.
     fn set_indexed_db(&mut self, _db: std::sync::Arc<crate::indexed_db::IndexedDb>) {}
 
-    /// Dispatches a click at DOM node `node`: mousedown, mouseup and click, then
-    /// the default action of the click when the page did not prevent it.
-    fn dispatch_click(&mut self, _node: u32) -> PointerOutcome {
+    /// Dispatches a click at DOM node `node`, at page point `(x, y)`: pointerdown,
+    /// mousedown, pointerup, mouseup and click, then the link default action when the
+    /// page did not prevent it.
+    fn dispatch_click(&mut self, _node: u32, _x: f32, _y: f32) -> PointerOutcome {
         PointerOutcome::default()
     }
 
@@ -598,8 +599,8 @@ mod liora_engine {
             self.in_frame = in_frame;
         }
 
-        fn dispatch_click(&mut self, node: u32) -> super::PointerOutcome {
-            if self.run_script(&format!("__celeris_click({node});"), "click").is_err() {
+        fn dispatch_click(&mut self, node: u32, x: f32, y: f32) -> super::PointerOutcome {
+            if self.run_script(&format!("__celeris_click({node}, {x}, {y});"), "click").is_err() {
                 return super::PointerOutcome::default();
             }
             let prevented = self.realm.get_global("__celeris_click_prevented") == Value::Bool(true);
