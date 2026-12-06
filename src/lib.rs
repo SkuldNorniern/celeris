@@ -79,6 +79,25 @@ pub struct Browser {
     measure: Option<std::sync::Arc<dyn rendering::TextMeasure>>,
 }
 
+/// Fetches resources through a browser's network stack, from any task (see [`Browser::fetcher`]).
+#[derive(Clone)]
+pub struct Fetcher {
+    manager: std::sync::Arc<networking::NetworkManager>,
+}
+
+impl Fetcher {
+    /// Fetches `url`: the body and its `Content-Type` (without parameters) when the server sent
+    /// one. A status of 400 or more is an error.
+    pub async fn fetch_bytes(&self, url: &str) -> Result<(Vec<u8>, Option<String>), Box<dyn Error>> {
+        let response = self.manager.fetch(url).await?;
+        if response.status.code >= 400 {
+            return Err(format!("{url} answered with status {}", response.status.code).into());
+        }
+        let mime = response.headers.get("content-type").map(|value| value.split(';').next().unwrap_or("").trim().to_string());
+        Ok((response.body, mime))
+    }
+}
+
 /// The loaded document stays owned by the browser after its first frame.
 /// What a click on the page did.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -450,16 +469,16 @@ impl Browser {
 
     /// Fetches the page's images that have not loaded yet, in parallel.
     /// Returns whether any arrived; call [`Browser::reflow`] then.
-    /// Fetches a resource through the engine's own network stack (its cookies and cache), for
-    /// hosts that need bytes the page asked for outside its DOM, such as a favicon. Returns the
-    /// body and its `Content-Type` when the server sent one; a status of 400 or more is an error.
+    /// A handle for fetching resources through this browser's network stack (its cookies and
+    /// cache). It is `Clone` and `Send`, so a host can fetch on another task without borrowing
+    /// the browser.
+    pub fn fetcher(&self) -> Fetcher {
+        Fetcher { manager: std::sync::Arc::clone(&self.networking.manager) }
+    }
+
+    /// Fetches a resource through the engine's own network stack. See [`Browser::fetcher`].
     pub async fn fetch_bytes(&self, url: &str) -> Result<(Vec<u8>, Option<String>), Box<dyn Error>> {
-        let response = self.networking.manager.fetch(url).await?;
-        if response.status.code >= 400 {
-            return Err(format!("{url} answered with status {}", response.status.code).into());
-        }
-        let mime = response.headers.get("content-type").map(|value| value.split(';').next().unwrap_or("").trim().to_string());
-        Ok((response.body, mime))
+        self.fetcher().fetch_bytes(url).await
     }
 
     pub async fn load_images(&mut self) -> bool {
@@ -3374,6 +3393,12 @@ document.getElementById('b').addEventListener('click', function () { console.log
         browser.set_console_log_sender(tx);
         let seen = page_log(&mut browser, &rx, "var t = document.getElementById('t'); var a = t.toggleAttribute('data-x'); var b = t.hasAttribute('data-x'); var c = t.toggleAttribute('data-x', true); var d = t.toggleAttribute('data-x'); console.log([a, b, c, d, t.hasAttribute('data-x')].join(' '));");
         assert_eq!(seen, ["true true true false false"]);
+    }
+
+    #[test]
+    fn fetcher_is_send_clone_and_sync() {
+        fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
+        assert_send_sync_clone::<super::Fetcher>();
     }
 
     #[tokio::test]
