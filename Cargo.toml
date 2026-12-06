@@ -13,7 +13,7 @@ webpki-roots = "0.26.7"
 flate2 = "1.0"
 # OS randomness for crypto.getRandomValues (already built for rustls).
 ring = "0.17"
-liora = { git = "https://github.com/SkuldNorniern/liora", rev = "990bae200872433d70095da2f871c4c26a256da1", optional = true }
+liora = { git = "https://github.com/SkuldNorniern/liora", rev = "c1acf69c748d6e5326c16990193eed45d0ce4500", optional = true }
 
 [features]
 default = ["liora"]
