@@ -1788,6 +1788,16 @@
     Object.defineProperty(ctor, 'name', { value: name });
     return ctor;
   }
+  // `new EventTarget()` makes a plain target: the host's constructor cannot be called with new.
+  // The new target shares the host's prototype, so its listeners and dispatch are the same.
+  (function () {
+    var host = window.EventTarget;
+    if (!host || !host.prototype) return;
+    var EventTargetCtor = function EventTarget() { return Object.create(EventTargetCtor.prototype); };
+    EventTargetCtor.prototype = host.prototype;
+    host.prototype.constructor = EventTargetCtor;
+    window.EventTarget = EventTargetCtor;
+  })();
   [
     ['DocumentType', 'Node'], ['Attr', 'Node'], ['NamedNodeMap', null], ['DOMTokenList', null], ['NodeList', null],
     ['HTMLCollection', null], ['CSSRule', null], ['StyleSheet', null], ['CSSRuleList', null],

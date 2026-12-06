@@ -72,6 +72,13 @@
   function addEventListener(type, listener, options) {
     if (!listener) return;
     type = String(type);
+    // `signal`: an already aborted signal adds nothing, and aborting it later removes the listener.
+    var signal = options && typeof options === 'object' ? options.signal : undefined;
+    if (signal) {
+      if (signal.aborted) return;
+      var owner = this;
+      signal.addEventListener('abort', function () { removeEventListener.call(owner, type, listener); });
+    }
     for (var i = 0; i < listeners.length; i++) {
       var entry = listeners[i];
       if (entry.target === this && entry.type === type && entry.listener === listener) return;
@@ -353,5 +360,16 @@
   }
   if (typeof document.adoptNode !== 'function') {
     document.adoptNode = function (node) { return node; };
+  }
+  // Element.toggleAttribute: adds the attribute with an empty value or removes it; `force`
+  // pins the result. Returns whether the attribute is present afterwards.
+  if (typeof Element !== 'undefined' && typeof Element.prototype.toggleAttribute !== 'function') {
+    Element.prototype.toggleAttribute = function (name, force) {
+      var has = this.hasAttribute(name);
+      var want = force === undefined ? !has : !!force;
+      if (want && !has) this.setAttribute(name, '');
+      if (!want && has) this.removeAttribute(name);
+      return want;
+    };
   }
 })();

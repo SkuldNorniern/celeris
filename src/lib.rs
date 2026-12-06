@@ -3367,6 +3367,26 @@ document.getElementById('b').addEventListener('click', function () { console.log
     }
 
     #[tokio::test]
+    async fn toggle_attribute_adds_removes_and_honours_force() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html("<html><body><div id=\"t\"></div></body></html>", "https://example.test/toggle").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let seen = page_log(&mut browser, &rx, "var t = document.getElementById('t'); var a = t.toggleAttribute('data-x'); var b = t.hasAttribute('data-x'); var c = t.toggleAttribute('data-x', true); var d = t.toggleAttribute('data-x'); console.log([a, b, c, d, t.hasAttribute('data-x')].join(' '));");
+        assert_eq!(seen, ["true true true false false"]);
+    }
+
+    #[tokio::test]
+    async fn new_event_targets_honour_abort_signals() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html("<html><body></body></html>", "https://example.test/signal").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let seen = page_log(&mut browser, &rx, "var c = new AbortController(); var t = new EventTarget(); var hits = 0; t.addEventListener('x', function () { hits++; }, { signal: c.signal }); t.dispatchEvent(new Event('x')); c.abort(); t.dispatchEvent(new Event('x')); var d = new AbortController(); d.abort(); t.addEventListener('y', function () { hits += 10; }, { signal: d.signal }); t.dispatchEvent(new Event('y')); console.log('HITS ' + hits + ' ' + (t instanceof EventTarget));");
+        assert_eq!(seen, ["HITS 1 true"]);
+    }
+
+    #[tokio::test]
     async fn zoom_scales_layout_hits_and_the_device_pixel_ratio() {
         let html = r##"<html><body style="margin:0"><div id="box" style="width:100px;height:50px"></div>
 <script>window.__viewport = [window.innerWidth, window.devicePixelRatio];</script></body></html>"##;
