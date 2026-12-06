@@ -664,9 +664,16 @@ impl StyleEngine {
 type Rank = (bool, u32, (u32, u32, u32), usize);
 
 fn keep(declaration: &Declaration, rank: Rank, winners: &mut HashMap<String, (Rank, Declaration)>) {
-    let property = declaration.property.to_ascii_lowercase();
-    if winners.get(&property).is_none_or(|(previous, _)| rank >= *previous) {
-        winners.insert(property, (rank, declaration.clone()));
+    // Most property names are already lowercase: look them up without allocating a copy.
+    let lowered;
+    let property: &str = if declaration.property.bytes().any(|b| b.is_ascii_uppercase()) {
+        lowered = declaration.property.to_ascii_lowercase();
+        &lowered
+    } else {
+        &declaration.property
+    };
+    if winners.get(property).is_none_or(|(previous, _)| rank >= *previous) {
+        winners.insert(property.to_string(), (rank, declaration.clone()));
     }
 }
 
