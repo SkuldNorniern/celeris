@@ -107,6 +107,9 @@ const PARSE_CSS: u32 = 7004;
 /// `document.__celerisScroll(mode, x, y)`: mode 0 reads the offset as "x,y"; 1 sets it;
 /// 2 scrolls it by (x, y). Returns the offset after the call.
 const SCROLL_POS: u32 = 7005;
+/// `document.__celerisSetState(hover, active, focus, focusVisible)`: the elements (node ids, 0 for
+/// none) the pointer hovers, the page is pressing and the focus is on, for `:hover`, `:active` and `:focus`.
+const SET_STATE: u32 = 7006;
 
 /// Properties that read and write an attribute of the same meaning.
 const REFLECTED: &[(&str, &str)] = &[
@@ -438,6 +441,7 @@ impl DocumentHost {
             (SET_ADOPTED_CSS, "__celerisSetAdoptedCss", 1),
             (PARSE_CSS, "__celerisParseCss", 1),
             (SCROLL_POS, "__celerisScroll", 3),
+            (SET_STATE, "__celerisSetState", 4),
             (GET_BY_ID, "getElementById", 1),
             (CREATE_ELEMENT, "createElement", 1),
             (CREATE_TEXT, "createTextNode", 1),
@@ -733,6 +737,18 @@ impl DocumentHost {
                 // An empty id attribute does not give an element an ID.
                 let node = if id.is_empty() { None } else { find_id(&self.root.borrow(), &id).map(Node::id) };
                 Ok(self.wrap(node, heap))
+            }
+            SET_STATE => {
+                let node = |index: usize| match args.get(index) {
+                    Some(Value::Number(n)) if *n > 0.0 => Some(*n as usize),
+                    Some(Value::Int(n)) if *n > 0 => Some(*n as usize),
+                    _ => None,
+                };
+                let visible = matches!(args.get(3), Some(Value::Bool(true)));
+                if let Some(layout) = self.layout.as_ref() {
+                    layout.set_interaction(node(0), node(1), node(2), visible);
+                }
+                Ok(Value::Undefined)
             }
             SCROLL_POS => {
                 let number = |index: usize| match args.get(index) {

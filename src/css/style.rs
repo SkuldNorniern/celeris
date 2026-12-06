@@ -789,8 +789,44 @@ thread_local! {
     static INNER_SELECTORS: std::cell::RefCell<HashMap<String, std::rc::Rc<Vec<Selector>>>> = Default::default();
 }
 
+/// The user's interaction with the page, as the cascade matches it: the chains (an
+/// element and its ancestors, nearest first) of the hovered and pressed elements, and
+/// the focused element with its chain. `focus_visible` is set when focus came from the keyboard.
+#[derive(Default, Clone, Debug)]
+pub struct Interaction {
+    pub hover: Vec<usize>,
+    pub active: Vec<usize>,
+    pub focus: Option<usize>,
+    pub focus_chain: Vec<usize>,
+    pub focus_visible: bool,
+}
+
+thread_local! {
+    static INTERACTION: std::cell::RefCell<Interaction> = std::cell::RefCell::new(Interaction::default());
+}
+
+/// Replaces the interaction state the cascade matches on this thread.
+pub fn set_interaction(state: Interaction) {
+    INTERACTION.with(|current| *current.borrow_mut() = state);
+}
+
+/// Whether a user-action pseudo-class holds for the element `id`.
+fn interaction_holds(pseudo: &str, id: usize) -> bool {
+    INTERACTION.with(|state| {
+        let state = state.borrow();
+        match pseudo {
+            "hover" => state.hover.contains(&id),
+            "active" => state.active.contains(&id),
+            "focus" => state.focus == Some(id),
+            "focus-visible" => state.focus == Some(id) && state.focus_visible,
+            "focus-within" => state.focus_chain.contains(&id),
+            _ => false,
+        }
+    })
+}
+
 /// Whether a pseudo-class holds for `node`. User-action states (`:hover`,
-/// `:focus`, ...) never do on a page nobody interacts with yet.
+/// `:focus`, ...) follow the interaction state the host sets.
 /// A selector list, parsed once per thread.
 fn inner_selectors(text: &str) -> std::rc::Rc<Vec<Selector>> {
     // Cloned out so nested `:not(:is(..))` can use the cache too.
@@ -899,6 +935,7 @@ fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
     };
     match head {
         "root" => node.is_element("html") && ancestors.iter().all(|a| a.is_element("#document")),
+        "hover" | "active" | "focus" | "focus-visible" | "focus-within" => interaction_holds(head, node.id()),
         "link" | "any-link" => tag == "a" && node.get_attribute("href").is_some(),
         "first-child" => position(false, false).is_some_and(|(i, _)| i == 1),
         "last-child" => position(false, true).is_some_and(|(i, _)| i == 1),

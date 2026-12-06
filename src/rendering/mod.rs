@@ -478,6 +478,31 @@ impl LayoutService {
         self.dirty.set(true);
     }
 
+    /// The node under `point` in the current layout, laying the page out first when it changed.
+    pub fn hit_test(&self, point: (f32, f32)) -> Option<usize> {
+        if self.dirty.get() || self.current.borrow().is_none() {
+            self.relayout();
+        }
+        self.current.borrow().as_ref().and_then(|list| list.node_at(point))
+    }
+
+    /// Records the user's interaction (the hovered, pressed and focused elements) for the
+    /// cascade, and lays the page out again on the next read.
+    pub fn set_interaction(&self, hover: Option<usize>, active: Option<usize>, focus: Option<usize>, focus_visible: bool) {
+        let state = {
+            let root = self.root.borrow();
+            crate::css::style::Interaction {
+                hover: hover.map(|id| ancestry(&root, id)).unwrap_or_default(),
+                active: active.map(|id| ancestry(&root, id)).unwrap_or_default(),
+                focus,
+                focus_chain: focus.map(|id| ancestry(&root, id)).unwrap_or_default(),
+                focus_visible,
+            }
+        };
+        crate::css::style::set_interaction(state);
+        self.mark_dirty();
+    }
+
     /// The document's scroll offset (x, y) in page pixels.
     pub fn scroll(&self) -> (f32, f32) {
         self.scroll.get()
@@ -688,4 +713,24 @@ impl DisplayList {
     pub fn add_item(&mut self, item: DisplayItem) {
         self.items.push(item);
     }
+}
+
+/// The ids from the element \`id\` up to the document root, nearest first (\`id\` included),
+/// or an empty list when \`id\` is not in \`root\`.
+fn ancestry(root: &crate::dom::Node, id: usize) -> Vec<usize> {
+    fn walk(node: &crate::dom::Node, id: usize, path: &mut Vec<usize>) -> bool {
+        if node.id() == id {
+            path.push(id);
+            return true;
+        }
+        for child in node.children() {
+            if walk(child, id, path) {
+                path.push(node.id());
+                return true;
+            }
+        }
+        false
+    }
+    let mut path = Vec::new();
+    if walk(root, id, &mut path) { path } else { Vec::new() }
 }

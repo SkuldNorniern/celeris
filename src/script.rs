@@ -75,6 +75,14 @@ pub trait ScriptEngine {
     /// The profile's IndexedDB databases.
     fn set_indexed_db(&mut self, _db: std::sync::Arc<crate::indexed_db::IndexedDb>) {}
 
+    /// Runs a call the host makes into the page's helpers (pointer and wheel dispatch).
+    fn run_host_call(&mut self, _call: &str) {}
+
+    /// A flag the page's helpers set while handling a host call, such as "prevented".
+    fn host_flag(&self, _name: &str) -> bool {
+        false
+    }
+
     /// Dispatches a click at DOM node `node`, at page point `(x, y)`: pointerdown,
     /// mousedown, pointerup, mouseup and click, then the link default action when the
     /// page did not prevent it.
@@ -598,6 +606,16 @@ mod liora_engine {
 
         fn set_in_frame(&mut self, in_frame: bool) {
             self.in_frame = in_frame;
+        }
+
+        fn run_host_call(&mut self, call: &str) {
+            if let Err(error) = self.run_script(call, "host call") {
+                log::warn!(target: "javascript", "{error}");
+            }
+        }
+
+        fn host_flag(&self, name: &str) -> bool {
+            self.realm.get_global(name) == Value::Bool(true)
         }
 
         fn dispatch_click(&mut self, node: u32, x: f32, y: f32) -> super::PointerOutcome {
