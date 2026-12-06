@@ -295,6 +295,7 @@ impl Browser {
             modifiers.bits()
         );
         self.script.run_host_call(&call);
+        self.take_script_form_requests();
         let prevented = self.script.host_flag("__celeris_key_prevented");
         let submit = self.script.host_number("__celeris_key_submit");
         let activate = self.script.host_number("__celeris_key_activate");
@@ -340,6 +341,7 @@ impl Browser {
             return false;
         }
         let mut ran = self.script.pump_due();
+        self.take_script_form_requests();
         let mut repainted = Vec::new();
         if let Some(page) = self.page.as_mut() {
             // Messages between this page and its frames, delivered synchronously.
@@ -571,6 +573,13 @@ impl Browser {
         if !self.script.dispatch_event(form, "submit") {
             return true;
         }
+        self.navigate_form(form, node)
+    }
+
+    /// The navigation a form submission makes once its submit event was not prevented:
+    /// a GET form navigates to its action with its fields as the query. `submitter` is the
+    /// control that submitted it (its own button is included in the query).
+    fn navigate_form(&mut self, form: usize, submitter: usize) -> bool {
         let Some(page) = self.page.as_mut() else { return false };
         let root = page.root.borrow();
         let Some(form_node) = find_node(&root, form) else { return false };
@@ -584,7 +593,7 @@ impl Browser {
             return false;
         };
         let mut fields = Vec::new();
-        collect_form_fields(form_node, node, &mut fields);
+        collect_form_fields(form_node, submitter, &mut fields);
         let query: Vec<String> = fields
             .iter()
             .map(|(name, value)| format!("{}={}", form_encode(name), form_encode(value)))
@@ -594,6 +603,17 @@ impl Browser {
         drop(root);
         page.requests.push(PageRequest::Navigate { url: url.to_string(), replace: false });
         true
+    }
+
+    /// Navigates for a form that script asked to submit (`requestSubmit()` or
+    /// `submit()`), once the host has read the request.
+    fn take_script_form_requests(&mut self) {
+        let form = self.script.host_number("__celeris_form_request");
+        if form == 0 {
+            return;
+        }
+        self.script.run_host_call("__celeris_form_request = 0;");
+        self.navigate_form(form, form);
     }
 
     /// The control a `<label>` names: its `for` target, else its first control.
@@ -2889,6 +2909,74 @@ document.getElementById('pd').addEventListener('mousedown', function (e) { e.pre
             .unwrap();
         let missing: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
         assert_eq!(missing, ["MISSING "], "interface globals missing");
+    }
+
+    #[tokio::test]
+    async fn typed_text_paints_in_the_field_and_enter_submits_through_js_navigation() {
+        let html = r##"<html><body style="margin:0">
+<form id="f" action="/q"><input id="box" name="q" placeholder="Search here" style="width:300px;height:30px"><button id="go" type="button" style="width:60px;height:20px">Go</button></form>
+<script>
+document.getElementById('box').addEventListener('keydown', function (e) {
+  if (e.key === 'Enter') { e.preventDefault(); location.href = '/js-nav?q=' + encodeURIComponent(document.getElementById('box').value); }
+});
+</script></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/typed").await.unwrap();
+        click_element(&mut browser, "box").await;
+        browser.key_down("a", "KeyA", super::Modifiers::default());
+        browser.key_down("b", "KeyB", super::Modifiers::default());
+        let list = browser.reflow().unwrap();
+        let texts: Vec<String> = list
+            .items()
+            .iter()
+            .filter_map(|i| match i {
+                crate::rendering::DisplayItem::Text { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("ab")), "typed text paints in the field: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("Search here")), "placeholder hidden once the field has text: {texts:?}");
+
+        browser.key_down("Enter", "Enter", super::Modifiers::default());
+        let requests = browser.take_page_requests();
+        assert!(
+            requests.iter().any(|r| matches!(r, super::PageRequest::Navigate { url, .. } if url == "https://example.test/js-nav?q=ab")),
+            "a script navigation after Enter reaches the requests: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_textarea_types_paints_and_request_submit_navigates() {
+        let html = r##"<html><body style="margin:0">
+<form id="f" action="/search"><textarea id="t" name="q" placeholder="Search here" style="width:300px;height:40px"></textarea></form>
+<script>
+document.getElementById('t').addEventListener('keydown', function (e) {
+  if (e.key === 'Enter') { e.preventDefault(); document.getElementById('f').requestSubmit(); }
+});
+</script></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/area").await.unwrap();
+        click_element(&mut browser, "t").await;
+        browser.key_down("h", "KeyH", super::Modifiers::default());
+        browser.key_down("i", "KeyI", super::Modifiers::default());
+        let list = browser.reflow().unwrap();
+        let texts: Vec<String> = list
+            .items()
+            .iter()
+            .filter_map(|i| match i {
+                crate::rendering::DisplayItem::Text { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "hi"), "typed text paints in the textarea: {texts:?}");
+        assert!(!texts.iter().any(|t| t == "Search here"), "placeholder replaced: {texts:?}");
+
+        browser.key_down("Enter", "Enter", super::Modifiers::default());
+        let requests = browser.take_page_requests();
+        assert!(
+            requests.iter().any(|r| matches!(r, super::PageRequest::Navigate { url, .. } if url == "https://example.test/search?q=hi")),
+            "requestSubmit navigates to the form action: {requests:?}"
+        );
     }
 
     fn page_log(browser: &mut super::Browser, rx: &std::sync::mpsc::Receiver<(String, String)>, script: &str) -> Vec<String> {

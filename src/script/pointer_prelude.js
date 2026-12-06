@@ -187,6 +187,42 @@
   elementProto.focus = function () {
     setFocus(isFocusable(this) ? this : null);
   };
+  // Form submission from script. requestSubmit() fires submit and, unless a listener prevents
+  // it, asks the host to navigate; submit() asks without the event. The host reads the request
+  // in __celeris_form_request (the form's node id) and clears it.
+  window.__celeris_form_request = 0;
+  elementProto.requestSubmit = function () {
+    if (this.tagName !== 'FORM') throw new TypeError('requestSubmit is only defined on form elements');
+    var event = new Event('submit', { bubbles: true, cancelable: true });
+    this.dispatchEvent(event);
+    if (!event.defaultPrevented) window.__celeris_form_request = idOf(this);
+  };
+  // form.elements: the form's listed controls, with namedItem() by name or id.
+  Object.defineProperty(elementProto, 'elements', {
+    configurable: true,
+    get: function () {
+      if (this.tagName !== 'FORM') return undefined;
+      var controls = Array.prototype.slice.call(this.querySelectorAll('input,select,textarea,button,fieldset,output,object'));
+      Object.defineProperty(controls, 'namedItem', {
+        value: function (name) {
+          for (var i = 0; i < controls.length; i++) {
+            if (controls[i].getAttribute('name') === name || controls[i].id === name) return controls[i];
+          }
+          return null;
+        }
+      });
+      return controls;
+    }
+  });
+  elementProto.submit = function () {
+    if (this.tagName === 'FORM') window.__celeris_form_request = idOf(this);
+  };
+
+  // element.click(): a click event on the element. Its activation behavior (following a
+  // link, toggling a checkbox) is not run from script yet.
+  elementProto.click = function () {
+    if (!isDisabled(this)) mouseEvent('click', this, 0, 0, 0, 1, true);
+  };
   elementProto.blur = function () {
     if (focused === this) setFocus(null);
   };
@@ -259,11 +295,24 @@
     setFocus(next);
   }
 
+  var NAMED_KEY_CODES = {
+    Backspace: 8, Tab: 9, Enter: 13, Shift: 16, Control: 17, Alt: 18, Pause: 19, CapsLock: 20, Escape: 27,
+    ' ': 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39,
+    ArrowDown: 40, Insert: 45, Delete: 46, Meta: 91
+  };
+  // The legacy key code: the named key's, or the character's upper-case code for letters and digits.
+  function keyCodeOf(key) {
+    if (NAMED_KEY_CODES[key] !== undefined) return NAMED_KEY_CODES[key];
+    if (key.length === 1) return key.toUpperCase().charCodeAt(0);
+    return 0;
+  }
+
   function keyEvent(type, target, key, code, mods) {
+    var code2 = keyCodeOf(key);
     var event = new KeyboardEvent(type, {
       bubbles: true, cancelable: true, key: key, code: code,
       altKey: (mods & 1) !== 0, ctrlKey: (mods & 2) !== 0, metaKey: (mods & 4) !== 0, shiftKey: (mods & 8) !== 0,
-      repeat: false, isComposing: composing !== null,
+      repeat: false, isComposing: composing !== null, keyCode: code2, which: code2,
     });
     target.dispatchEvent(event);
     return event;
