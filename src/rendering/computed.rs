@@ -195,6 +195,8 @@ pub struct Style {
     /// `mask-image: url(...)`: the box shows the image's shape in its background colour.
     pub mask_image: Option<String>,
     pub overflow_hidden: bool,
+    /// `overflow: auto` or `scroll` (on either axis): the box scrolls its content with the wheel.
+    pub overflow_scroll: bool,
     // Inherited.
     pub color: Color,
     pub families: Vec<String>,
@@ -279,6 +281,7 @@ impl Style {
             background_image: None,
             mask_image: None,
             overflow_hidden: false,
+            overflow_scroll: false,
             color: Color::new(0, 0, 0, 255),
             families: vec!["sans-serif".into()],
             font_size: ROOT_FONT,
@@ -1624,6 +1627,7 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
         }
         "overflow" | "overflow-x" | "overflow-y" => {
             style.overflow_hidden = parts(value).iter().filter_map(|v| keyword(v)).any(|k| k != "visible");
+            style.overflow_scroll = parts(value).iter().filter_map(|v| keyword(v)).any(|k| k == "auto" || k == "scroll");
         }
         "color" => {
             if let Some(c) = color(value, parent.color) {

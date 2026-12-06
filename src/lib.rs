@@ -728,6 +728,19 @@ impl Browser {
         if self.script.host_flag("__celeris_wheel_prevented") {
             return WheelOutcome { prevented: true, scrolled: false };
         }
+        // The innermost overflow container under the pointer scrolls first; the page scrolls
+        // only once it reaches its end.
+        if let Some(page) = self.page.as_ref() {
+            if let Some(container) = page.layout.scroll_container_at((x, y)) {
+                let before = page.layout.container_scroll(container.node);
+                let reach = (container.content_height - container.height).max(0.0);
+                let after = (before + dy).clamp(0.0, reach);
+                if after != before {
+                    page.layout.set_container_scroll(container.node, after);
+                    return WheelOutcome { prevented: false, scrolled: true };
+                }
+            }
+        }
         let before = self.scroll_offset();
         self.scroll_to(before.0 + dx, before.1 + dy);
         WheelOutcome { prevented: false, scrolled: self.scroll_offset() != before }
@@ -3277,6 +3290,39 @@ document.getElementById('b').addEventListener('click', function () { console.log
         };
         let region = list.hits().iter().find(|h| h.node == node).copied().unwrap_or_else(|| panic!("no box for {id}"));
         (region.x + region.width / 2.0, region.y + region.height / 2.0)
+    }
+
+    #[tokio::test]
+    async fn an_overflow_container_scrolls_before_the_page() {
+        let html = r##"<html><head><style>
+#box { width: 100px; height: 50px; overflow: auto }
+#item { height: 200px }
+#tall { height: 3000px }
+</style></head><body style="margin:0">
+<div id="box"><div id="item">a</div></div>
+<div id="tall"></div>
+</body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/overflow").await.unwrap();
+        let (x, y) = center_of(&mut browser, "box");
+
+        let outcome = browser.wheel(x, y, 0.0, 40.0);
+        assert!(outcome.scrolled, "the box scrolls under the wheel");
+        assert_eq!(browser.scroll_offset(), (0.0, 0.0), "the page stays put while the box can move");
+
+        browser.wheel(x, y, 0.0, 400.0);
+        let page = browser.page.as_ref().unwrap();
+        let box_node = {
+            let root = page.root.borrow();
+            super::element_with_id(&root, "box").unwrap().id()
+        };
+        assert_eq!(page.layout.container_scroll(box_node), 150.0, "the box stops at the end of its content");
+        assert_eq!(browser.scroll_offset(), (0.0, 0.0));
+
+        let (x, y) = center_of(&mut browser, "tall");
+        let outcome = browser.wheel(x, y, 0.0, 40.0);
+        assert!(outcome.scrolled);
+        assert_eq!(browser.scroll_offset(), (0.0, 40.0), "outside the box the page scrolls");
     }
 
     #[tokio::test]

@@ -1,4 +1,5 @@
 use crate::css::style::StyledNode;
+use std::collections::HashMap;
 use std::error::Error;
 
 pub mod computed;
@@ -90,6 +91,19 @@ pub struct DisplayList {
     /// The border boxes of the DOM elements laid out, in paint order, one per
     /// line or fragment an element occupies (unclipped).
     boxes: Vec<(usize, [f32; 4])>,
+    /// The overflow containers laid out, outer ones before the boxes inside them.
+    containers: Vec<ScrollContainer>,
+}
+
+/// A box that scrolls its content: its border box and the height its content reaches.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollContainer {
+    pub node: usize,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub content_height: f32,
 }
 
 /// A region of the page that belongs to one DOM node.
@@ -263,7 +277,7 @@ impl Renderer {
         frames: &flow::Frames,
     ) -> DisplayList {
         let viewport = (self.layout_engine.viewport_width(), self.layout_engine.viewport_height());
-        layout_page(root, styles, images, frames, self.layout_engine.measure(), viewport).0
+        layout_page(root, styles, images, frames, self.layout_engine.measure(), viewport, &HashMap::new()).0
     }
 
     /// The text measure layout uses, shared so a layout service can lay out with it too.
@@ -280,13 +294,14 @@ pub fn layout_page(
     frames: &flow::Frames,
     measure: &dyn TextMeasure,
     (width, height): (u32, u32),
+    scrolls: &HashMap<usize, f32>,
 ) -> (DisplayList, crate::css::style::Cascade) {
     let viewport = computed::Viewport { width: width as f32, height: height as f32 };
     let media = crate::css::style::Media { width: viewport.width, height: viewport.height };
     let composed = shadow::compose(root);
     let root: &crate::dom::Node = &composed;
     let cascade = styles.cascade(root, &media);
-    let list = flow::layout(root, &cascade, measure, viewport, images, frames);
+    let list = flow::layout(root, &cascade, measure, viewport, images, frames, scrolls);
     (list, cascade)
 }
 
@@ -304,6 +319,8 @@ pub struct LayoutService {
     current: std::cell::RefCell<Option<DisplayList>>,
     /// The declarations that applied to each element in the last layout.
     cascade: std::cell::RefCell<crate::css::style::Cascade>,
+    /// The scroll offset (y, in page pixels) of each overflow container, by element.
+    scrolls: std::cell::RefCell<HashMap<usize, f32>>,
     /// The page's own sheets, in document order.
     sheets: std::cell::RefCell<Vec<SheetEntry>>,
     /// The text of the stylesheet links inserted after load, by element.
@@ -382,6 +399,7 @@ impl LayoutService {
             dirty: std::cell::Cell::new(true),
             current: std::cell::RefCell::new(None),
             cascade: std::cell::RefCell::new(Default::default()),
+            scrolls: std::cell::RefCell::new(HashMap::new()),
             sheets: std::cell::RefCell::new(Vec::new()),
             link_texts: std::cell::RefCell::new(std::collections::HashMap::new()),
             scroll: std::cell::Cell::new((0.0, 0.0)),
@@ -479,6 +497,25 @@ impl LayoutService {
     }
 
     /// The node under `point` in the current layout, laying the page out first when it changed.
+    /// The innermost overflow container under `point` in the current layout.
+    pub fn scroll_container_at(&self, point: (f32, f32)) -> Option<ScrollContainer> {
+        if self.dirty.get() || self.current.borrow().is_none() {
+            self.relayout();
+        }
+        self.current.borrow().as_ref().and_then(|list| list.scroll_container_at(point))
+    }
+
+    /// The scroll offset of an overflow container (0 when never scrolled).
+    pub fn container_scroll(&self, node: usize) -> f32 {
+        self.scrolls.borrow().get(&node).copied().unwrap_or(0.0)
+    }
+
+    /// Scrolls an overflow container's content to `y`; the page lays out again on the next read.
+    pub fn set_container_scroll(&self, node: usize, y: f32) {
+        self.scrolls.borrow_mut().insert(node, y.max(0.0));
+        self.mark_dirty();
+    }
+
     pub fn hit_test(&self, point: (f32, f32)) -> Option<usize> {
         if self.dirty.get() || self.current.borrow().is_none() {
             self.relayout();
@@ -554,7 +591,8 @@ impl LayoutService {
             let images = self.images.borrow();
             let frames = self.frames.borrow();
             let measure = self.measure.borrow().clone();
-            layout_page(&root, &styles, &images, &frames, measure.as_ref(), self.viewport.get())
+            let scrolls = self.scrolls.borrow();
+            layout_page(&root, &styles, &images, &frames, measure.as_ref(), self.viewport.get(), &scrolls)
         };
         let list = {
             let root = self.root.borrow();
@@ -660,7 +698,21 @@ impl Color {
 
 impl DisplayList {
     pub fn new() -> Self {
-        Self { items: Vec::new(), hits: Vec::new(), hit_clip: None, boxes: Vec::new() }
+        Self { items: Vec::new(), hits: Vec::new(), hit_clip: None, boxes: Vec::new(), containers: Vec::new() }
+    }
+
+    /// Records an overflow container's border box and how far its content reaches.
+    pub fn add_container(&mut self, node: usize, x: f32, y: f32, width: f32, height: f32, content_height: f32) {
+        self.containers.push(ScrollContainer { node, x, y, width, height, content_height });
+    }
+
+    /// The innermost scroll container under `point`, if any.
+    pub fn scroll_container_at(&self, point: (f32, f32)) -> Option<ScrollContainer> {
+        self.containers
+            .iter()
+            .rev()
+            .find(|c| point.0 >= c.x && point.0 < c.x + c.width && point.1 >= c.y && point.1 < c.y + c.height)
+            .copied()
     }
 
     /// Records the border box of a DOM element at `(x, y, width, height)`.

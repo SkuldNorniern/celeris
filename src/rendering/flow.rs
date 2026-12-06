@@ -53,16 +53,16 @@ pub fn image_source(node: &Node) -> Option<String> {
 
 /// Lays out the document rooted at `root` (normally `<html>`) for a
 /// viewport and returns what to paint.
-pub fn layout(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewport: Viewport, images: &ImageSizes, frames: &Frames) -> DisplayList {
+pub fn layout(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewport: Viewport, images: &ImageSizes, frames: &Frames, scrolls: &HashMap<usize, f32>) -> DisplayList {
     // `::before` / `::after` boxes become real children of a copy of the
     // tree, styled by their own cascade entries; `display: contents`
     // elements are replaced by their children in that copy.
     if cascade.keys().any(|key| is_pseudo_key(*key)) || cascade.values().any(|own| is_contents(own)) {
         let mut styled = cascade.clone();
         let tree = with_generated_content(root, cascade, &mut styled);
-        return layout_tree(&tree, &styled, measure, viewport, images, frames);
+        return layout_tree(&tree, &styled, measure, viewport, images, frames, scrolls);
     }
-    layout_tree(root, cascade, measure, viewport, images, frames)
+    layout_tree(root, cascade, measure, viewport, images, frames, scrolls)
 }
 
 /// The tag of a generated `::before` / `::after` box.
@@ -168,13 +168,14 @@ fn generated_text(node: &Node, declarations: &[crate::css::rules::Declaration]) 
 }
 
 
-fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewport: Viewport, images: &ImageSizes, frames: &Frames) -> DisplayList {
+fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewport: Viewport, images: &ImageSizes, frames: &Frames, scrolls: &HashMap<usize, f32>) -> DisplayList {
     let context = Context {
         cascade,
         measure,
         viewport,
         images,
         frames,
+        scrolls,
         styles: RefCell::new(HashMap::new()),
         max_content: RefCell::new(HashMap::new()),
         min_content: RefCell::new(HashMap::new()),
@@ -237,6 +238,8 @@ struct Context<'a> {
     viewport: Viewport,
     images: &'a ImageSizes,
     frames: &'a Frames,
+    /// The scroll offset of each scroll container, by element.
+    scrolls: &'a HashMap<usize, f32>,
     styles: RefCell<HashMap<usize, Rc<Style>>>,
     max_content: RefCell<HashMap<usize, f32>>,
     min_content: RefCell<HashMap<usize, f32>>,
@@ -278,6 +281,9 @@ struct Frag {
     children: Vec<Frag>,
     /// Painted after in-flow children (positioned boxes).
     overlays: Vec<Frag>,
+    /// For a scroll container (`overflow: auto` or `scroll`): how far its content reaches
+    /// below the top of the box, the extent a scroll moves within.
+    scroll_extent: Option<f32>,
     /// `overflow` other than visible: content shows only in this rectangle
     /// (the padding box), relative to this box.
     clip: Option<[f32; 4]>,
@@ -399,6 +405,9 @@ fn flatten(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     }
     if let Some(node) = frag.node {
         list.add_hit(node, x, y, frag.w, frag.h);
+    }
+    if let (Some(extent), Some(element)) = (frag.scroll_extent, frag.element) {
+        list.add_container(element, x, y, frag.w, frag.h, extent);
     }
     for (node, [rx, ry, rw, rh]) in &frag.regions {
         list.add_hit(*node, x + rx, y + ry, *rw, *rh);
@@ -637,6 +646,15 @@ impl<'a> Context<'a> {
         self.decorate(&mut frag, style);
         if style.overflow_hidden && !sizing.measure {
             frag.clip = Some([border[3], border[0], (frag.w - border[1] - border[3]).max(0.0), (frag.h - border[0] - border[2]).max(0.0)]);
+        }
+        if style.overflow_scroll && !sizing.measure {
+            let extent = frag.children.iter().map(|c| c.y + c.h).fold(0.0f32, f32::max);
+            frag.scroll_extent = Some(extent);
+            let reach = (extent - frag.h).max(0.0);
+            let offset = self.scrolls.get(&node.id()).copied().unwrap_or(0.0).clamp(0.0, reach);
+            if offset > 0.0 {
+                shift_contents(&mut frag, -offset);
+            }
         }
         if !sizing.measure && style.position != Position::Static {
             // Absolutely positioned descendants with insets belong to this box.
@@ -2515,7 +2533,7 @@ mod tests {
         walk(&root, &mut ids);
         let sheet = crate::css::parser::CssParser::new(css.into()).parse();
         let cascade = StyleEngine::new(sheet).cascade(&root, &Media { width, height: 600.0 });
-        let list = layout(&root, &cascade, &Fixed, Viewport { width, height: 600.0 }, &ImageSizes::new(), &Frames::new());
+        let list = layout(&root, &cascade, &Fixed, Viewport { width, height: 600.0 }, &ImageSizes::new(), &Frames::new(), &Default::default());
         (list, ids)
     }
 
@@ -2636,7 +2654,7 @@ mod tests {
         }
         let viewport = Viewport { width, height: 600.0 };
         let cascade = StyleEngine::new(sheet).cascade(&root, &Media { width, height: 600.0 });
-        layout(&root, &cascade, &Fixed, viewport, &ImageSizes::new(), &Frames::new()).items().to_vec()
+        layout(&root, &cascade, &Fixed, viewport, &ImageSizes::new(), &Frames::new(), &Default::default()).items().to_vec()
     }
 
     fn collect_styles(node: &Node, out: &mut String) {
