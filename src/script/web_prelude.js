@@ -1251,9 +1251,25 @@
   function customMark(element) {
     return element.__celerisCustom === true;
   }
+  // What an uncaught value says: an Error's name and message, or a plain object's own keys
+  // as JSON, so nested errors and codes show up instead of "[object Object]".
+  function describeThrown(value) {
+    if (value !== null && typeof value === 'object') {
+      if ('message' in value) return (value.name || 'Error') + ': ' + value.message;
+      try {
+        var own = {};
+        Object.keys(value).forEach(function (key) { own[key] = value[key]; });
+        var text = JSON.stringify(own);
+        return 'object ' + (text === undefined ? '[object Object]' : text.slice(0, 400));
+      } catch (error) {
+        return 'object [object Object]';
+      }
+    }
+    return typeof value + ' ' + String(value);
+  }
+
   function reportCustom(error) {
-    var isError = error !== null && typeof error === 'object' && 'message' in error;
-    var text = isError ? (error.name || 'Error') + ': ' + error.message : typeof error + ' ' + String(error);
+    var text = describeThrown(error);
     var frames = error && typeof error.stack === 'string' ? error.stack.split('\n').slice(1, 4).join(' | ') : '';
     console.error('Uncaught ' + text + (frames ? ' [' + frames + ']' : ' [no stack]'));
   }

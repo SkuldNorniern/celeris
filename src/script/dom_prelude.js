@@ -92,9 +92,25 @@
     }
   }
 
+  // What an uncaught value says: an Error's name and message, or a plain object's own keys
+  // as JSON, so nested errors and codes show up instead of "[object Object]".
+  function describeThrown(value) {
+    if (value !== null && typeof value === 'object') {
+      if ('message' in value) return (value.name || 'Error') + ': ' + value.message;
+      try {
+        var own = {};
+        Object.keys(value).forEach(function (key) { own[key] = value[key]; });
+        var text = JSON.stringify(own);
+        return 'object ' + (text === undefined ? '[object Object]' : text.slice(0, 400));
+      } catch (error) {
+        return 'object [object Object]';
+      }
+    }
+    return typeof value + ' ' + String(value);
+  }
+
   function report(error) {
-    var isError = error !== null && typeof error === 'object' && 'message' in error;
-    var text = isError ? (error.name || 'Error') + ': ' + error.message : typeof error + ' ' + String(error);
+    var text = describeThrown(error);
     var frames = error && typeof error.stack === 'string' ? error.stack.split('\n').slice(1).join(' | ') : '';
     console.error('Uncaught ' + text + (frames ? ' [' + frames + ']' : ' [no stack]'));
   }
@@ -184,15 +200,8 @@
     event.reason = reason;
     window.dispatchEvent(event);
     if (!handled && !event.defaultPrevented) {
-      var name = '';
-      var message = String(reason);
-      var stack = '';
-      if (reason !== null && typeof reason === 'object') {
-        name = reason.name !== undefined ? String(reason.name) : '';
-        message = reason.message !== undefined ? String(reason.message) : String(reason);
-        stack = reason.stack !== undefined ? String(reason.stack) : '';
-      }
-      console.error('Uncaught (in promise) ' + name + ': ' + message + (stack ? '\n' + stack : ''));
+      var stack = reason !== null && typeof reason === 'object' && typeof reason.stack === 'string' ? reason.stack : '';
+      console.error('Uncaught (in promise) ' + describeThrown(reason) + (stack ? '\n' + stack : ''));
     }
   };
   window.__celeris_post_message_task = function (callback) {
