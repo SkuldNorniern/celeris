@@ -3664,6 +3664,16 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn common_dom_members_behave_as_in_a_browser() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html("<html><body></body></html>", "https://example.test/gaps").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let seen = page_log(&mut browser, &rx, "var d = document.createElement('div'); d.innerHTML = '<b>1</b>'; var b = d.firstChild; b.after('x'); d.replaceChildren('y'); var t = document.createElement('button'); console.log('GAP ' + d.innerHTML + ' ' + t.tabIndex + ' ' + document.createElement('div').tabIndex + ' ' + document.createElement('p').namespaceURI);");
+        assert_eq!(seen, ["GAP y 0 -1 http://www.w3.org/1999/xhtml"]);
+    }
+
+    #[tokio::test]
     async fn query_lists_have_item() {
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         browser.load_html("<html><body><p id=\"a\"></p><p id=\"b\"></p></body></html>", "https://example.test/item").await.unwrap();

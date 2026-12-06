@@ -415,6 +415,169 @@
     };
   }
 
+  // The commonly used DOM members that were missing: ChildNode and ParentNode mixins, insertAdjacentElement,
+  // namespaceURI and prefix, the reflected HTMLElement attributes, and a few document and window members.
+  (function () {
+    var el = window.Element && window.Element.prototype;
+    var nodeProto = window.Node && window.Node.prototype;
+    function nodesOf(args) {
+      var out = [];
+      for (var i = 0; i < args.length; i++) {
+        var a = args[i];
+        if (a && typeof a === 'object' && a.nodeType) out.push(a);
+        else out.push(document.createTextNode(String(a)));
+      }
+      return out;
+    }
+    function def(proto, name, value) {
+      if (proto && !Object.prototype.hasOwnProperty.call(proto, name)) {
+        Object.defineProperty(proto, name, { configurable: true, writable: true, value: value });
+      }
+    }
+    function accessor(proto, name, get, set) {
+      if (proto && !Object.prototype.hasOwnProperty.call(proto, name)) {
+        Object.defineProperty(proto, name, { configurable: true, get: get, set: set || function () {} });
+      }
+    }
+    if (el) {
+      def(el, 'before', function () {
+        var parent = this.parentNode;
+        if (!parent) return;
+        var nodes = nodesOf(arguments);
+        for (var i = 0; i < nodes.length; i++) parent.insertBefore(nodes[i], this);
+      });
+      def(el, 'after', function () {
+        var parent = this.parentNode;
+        if (!parent) return;
+        var nodes = nodesOf(arguments);
+        var next = this.nextSibling;
+        for (var i = 0; i < nodes.length; i++) parent.insertBefore(nodes[i], next);
+      });
+      def(el, 'replaceWith', function () {
+        var parent = this.parentNode;
+        if (!parent) return;
+        var nodes = nodesOf(arguments);
+        if (!nodes.length) { parent.removeChild(this); return; }
+        parent.replaceChild(nodes[0], this);
+        for (var i = 1; i < nodes.length; i++) parent.insertBefore(nodes[i], nodes[i - 1].nextSibling);
+      });
+      def(el, 'replaceChildren', function () {
+        while (this.firstChild) this.removeChild(this.firstChild);
+        var nodes = nodesOf(arguments);
+        for (var i = 0; i < nodes.length; i++) this.appendChild(nodes[i]);
+      });
+      def(el, 'insertAdjacentElement', function (position, node) {
+        var where = String(position).toLowerCase();
+        if (where === 'beforebegin') this.parentNode && this.parentNode.insertBefore(node, this);
+        else if (where === 'afterbegin') this.insertBefore(node, this.firstChild);
+        else if (where === 'beforeend') this.appendChild(node);
+        else if (where === 'afterend') this.parentNode && this.parentNode.insertBefore(node, this.nextSibling);
+        else throw new DOMException("Failed to execute 'insertAdjacentElement' on 'Element': The value provided ('" + position + "') is not one of the allowed values.", 'SyntaxError');
+        return node;
+      });
+      accessor(el, 'namespaceURI', function () { return 'http://www.w3.org/1999/xhtml'; });
+      accessor(el, 'prefix', function () { return null; });
+    }
+    if (nodeProto) {
+      def(nodeProto, 'normalize', function () {
+        var child = this.firstChild;
+        while (child) {
+          var next = child.nextSibling;
+          if (child.nodeType === 3) {
+            if (child.data === '') this.removeChild(child);
+            else if (next && next.nodeType === 3) {
+              child.data = child.data + next.data;
+              this.removeChild(next);
+              continue;
+            }
+          } else if (child.nodeType === 1) child.normalize();
+          child = next;
+        }
+      });
+    }
+    var html = window.HTMLElement && window.HTMLElement.prototype;
+    if (html) {
+      var reflected = { title: 'string', lang: 'string', dir: 'string', accessKey: 'string', autocapitalize: 'string' };
+      Object.keys(reflected).forEach(function (name) {
+        accessor(html, name, function () { return this.getAttribute(name.toLowerCase()) || ''; },
+          function (value) { this.setAttribute(name.toLowerCase(), String(value)); });
+      });
+      var flags = { draggable: 'draggable', spellcheck: 'spellcheck' };
+      Object.keys(flags).forEach(function (name) {
+        accessor(html, name, function () { return this.getAttribute(flags[name]) === 'true'; },
+          function (value) { this.setAttribute(flags[name], value ? 'true' : 'false'); });
+      });
+      accessor(html, 'tabIndex', function () {
+        var attr = this.getAttribute('tabindex');
+        if (attr !== null && !isNaN(parseInt(attr, 10))) return parseInt(attr, 10);
+        var tag = this.tagName;
+        return ['A', 'AREA', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'IFRAME', 'SUMMARY'].indexOf(tag) >= 0 ? 0 : -1;
+      }, function (value) { this.setAttribute('tabindex', String(value)); });
+      accessor(html, 'contentEditable', function () { return this.getAttribute('contenteditable') || 'inherit'; },
+        function (value) { this.setAttribute('contenteditable', String(value)); });
+      accessor(html, 'isContentEditable', function () {
+        var v = this.getAttribute('contenteditable');
+        return v === '' || v === 'true' || v === 'plaintext-only';
+      });
+      accessor(html, 'inert', function () { return this.hasAttribute('inert'); },
+        function (value) { if (value) this.setAttribute('inert', ''); else this.removeAttribute('inert'); });
+      accessor(html, 'outerText', function () { return this.textContent; }, function (value) { this.textContent = value; });
+    }
+    var text = window.Text && window.Text.prototype;
+    def(text, 'splitText', function (offset) {
+      var rest = this.data.slice(offset);
+      this.data = this.data.slice(0, offset);
+      var tail = document.createTextNode(rest);
+      if (this.parentNode) this.parentNode.insertBefore(tail, this.nextSibling);
+      return tail;
+    });
+    // Document and window members that pages probe for.
+    accessor(window.Document && window.Document.prototype, 'scrollingElement', function () { return document.documentElement; });
+    accessor(window.Document && window.Document.prototype, 'lastModified', function () { return ''; });
+    accessor(window.Document && window.Document.prototype, 'dir', function () { return ''; });
+    def(window.Document && window.Document.prototype, 'getElementsByName', function (name) {
+      return document.querySelectorAll('[name="' + String(name).replace(/"/g, '\\"') + '"]');
+    });
+    def(window.Document && window.Document.prototype, 'execCommand', function () { return false; });
+    def(window.Document && window.Document.prototype, 'write', function () {});
+    def(window.Document && window.Document.prototype, 'writeln', function () {});
+    def(window.Document && window.Document.prototype, 'open', function () { return document; });
+    def(window.Document && window.Document.prototype, 'close', function () {});
+    accessor(window.Document && window.Document.prototype, 'fullscreenElement', function () { return null; });
+    accessor(window.Event && window.Event.prototype, 'srcElement', function () { return this.target; });
+    accessor(window.Event && window.Event.prototype, 'returnValue', function () { return !this.defaultPrevented; },
+      function (value) { if (!value) this.preventDefault(); });
+    accessor(window.Event && window.Event.prototype, 'cancelBubble', function () { return !!this.__cancelBubble; },
+      function (value) { if (value) this.stopPropagation(); this.__cancelBubble = !!value; });
+    accessor(window.Event && window.Event.prototype, 'composed', function () { return !!this.__composed; });
+    if (typeof window.trustedTypes === 'undefined') {
+      window.trustedTypes = {
+        createPolicy: function (name, rules) {
+          var policy = {};
+          ['createHTML', 'createScript', 'createScriptURL'].forEach(function (method) {
+            policy[method] = function (input) { return rules && rules[method] ? rules[method](input) : String(input); };
+          });
+          return policy;
+        },
+        isHTML: function () { return false; },
+        isScript: function () { return false; },
+        isScriptURL: function () { return false; },
+        getPolicyNames: function () { return []; },
+        emptyHTML: '',
+        defaultPolicy: null
+      };
+    }
+    if (typeof window.reportError !== 'function') {
+      window.reportError = function (error) { console.error(error); };
+    }
+    ['onerror', 'onload', 'onunload', 'onbeforeunload', 'onresize', 'onscroll', 'onpopstate', 'onhashchange', 'onmessage'].forEach(function (name) {
+      if (!(name in window)) window[name] = null;
+    });
+    if (typeof window.getSelection !== 'function' && typeof document.getSelection === 'function') {
+      window.getSelection = function () { return document.getSelection(); };
+    }
+  })();
+
   // Element.localName: the lowercase tag name without a prefix. Polymer's template parser decides
   // what a node is (a template, a slot, a textarea) by it, so without it insertion points are missed.
   if (typeof Element !== 'undefined' && !Object.prototype.hasOwnProperty.call(Element.prototype, 'localName')) {
