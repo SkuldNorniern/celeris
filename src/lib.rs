@@ -240,8 +240,9 @@ impl Browser {
             return ClickOutcome { node: Some(node), default_prevented: outcome.default_prevented, navigate: None };
         }
         let result = self.script.dispatch_click(node as u32, x, y);
-        if !result.prevented {
-            self.control_default(node);
+        // The default action runs on the element the click fired on, and only if a click fired.
+        if !result.prevented && result.target != 0 {
+            self.control_default(result.target);
         }
         let navigate = if result.prevented { None } else { result.navigate };
         if let (Some(url), Some(page)) = (navigate.clone(), self.page.as_mut()) {
@@ -686,19 +687,28 @@ impl Browser {
 
     /// The button went down at `(x, y)`: `:active` applies to the element under it,
     /// pointerdown and mousedown fire, and focus moves unless mousedown is prevented.
-    /// Pair it with [`Browser::pointer_up`] (drags, press-and-hold). A plain click still
-    /// goes through [`Browser::click`], which runs the whole sequence.
+    /// Pair it with [`Browser::pointer_up`], which sends the click. [`Browser::click`] is the
+    /// same press and release at one point.
     pub fn pointer_down(&mut self, x: f32, y: f32) -> PressOutcome {
         let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
-        self.script.run_host_call(&format!("__celeris_pointer_down({node}, {x}, {y});"));
-        PressOutcome { prevented: self.script.host_flag("__celeris_pointer_prevented") }
+        PressOutcome { prevented: self.script.dispatch_pointer_down(node as u32, x, y) }
     }
 
-    /// The button went up at `(x, y)`: pointerup and mouseup fire on the element under it and
-    /// `:active` ends. This does not send a click.
-    pub fn pointer_up(&mut self, x: f32, y: f32) {
+    /// The button went up at `(x, y)`: `:active` ends, pointerup and mouseup fire on the element
+    /// under it, and a click fires when the press began on the same element or a related one
+    /// (on their nearest common ancestor). The click's default action runs unless prevented.
+    /// Reports the click's outcome like [`Browser::click`] does.
+    pub fn pointer_up(&mut self, x: f32, y: f32) -> ClickOutcome {
         let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
-        self.script.run_host_call(&format!("__celeris_pointer_up({node}, {x}, {y});"));
+        let result = self.script.dispatch_pointer_up(node as u32, x, y);
+        if !result.prevented && result.target != 0 {
+            self.control_default(result.target);
+        }
+        let navigate = if result.prevented { None } else { result.navigate };
+        if let (Some(url), Some(page)) = (navigate.clone(), self.page.as_mut()) {
+            page.requests.push(PageRequest::Navigate { url, replace: false });
+        }
+        ClickOutcome { node: Some(node), default_prevented: result.prevented, navigate }
     }
 
     /// Where the input method's candidate window should sit: the focused element's border
@@ -3044,6 +3054,31 @@ document.getElementById('p').addEventListener('mousedown', function (e) { e.prev
         assert!(browser.pointer_down(x, y).prevented, "a prevented mousedown reports prevented");
         browser.pointer_up(x, y);
         assert_eq!(browser.caret_rect(), Some(rect), "a prevented mousedown does not move focus");
+    }
+
+    #[tokio::test]
+    async fn the_click_follows_the_press_and_release_elements() {
+        let html = r##"<html><body style="margin:0">
+<a id="ln" href="/x" style="display:block;width:100px;height:20px">link</a>
+<button id="b" style="display:block;width:100px;height:20px">B</button>
+<script>
+document.getElementById('b').addEventListener('click', function () { console.log('b click'); });
+</script></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(html, "https://example.test/press").await.unwrap();
+        let (x, y) = center_of(&mut browser, "ln");
+        browser.pointer_down(x, y);
+        let up = browser.pointer_up(x, y);
+        assert_eq!(up.navigate.as_deref(), Some("https://example.test/x"), "press and release on a link navigate");
+
+        let (bx, by) = center_of(&mut browser, "b");
+        browser.pointer_down(bx, by);
+        let up = browser.pointer_up(x, y);
+        assert_eq!(up.navigate, None, "a release elsewhere shares only the body with the press");
+        let clicks: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(!clicks.contains(&"b click".to_string()), "the button gets no click: {clicks:?}");
     }
 
     fn page_log(browser: &mut super::Browser, rx: &std::sync::mpsc::Receiver<(String, String)>, script: &str) -> Vec<String> {

@@ -113,35 +113,17 @@
     return event;
   }
 
-  window.__celeris_click = function (node, x, y) {
-    __celeris_click_prevented = false;
-    __celeris_click_navigate = '';
-    var target = document.__celeris_wrap(node);
-    if (!target || isDisabled(target)) return;
-    pressed = target;
-    keyboardFocus = false;
-    publish();
-    pointerEvent('pointerdown', target, x, y, 1, 1, true);
-    var pressedMouse = mouseEvent('mousedown', target, x, y, 1, 1, true);
-    if (!pressedMouse.defaultPrevented) setFocus(focusTargetOf(target));
-    pointerEvent('pointerup', target, x, y, 0, 1, true);
-    mouseEvent('mouseup', target, x, y, 0, 1, true);
-    var click = mouseEvent('click', target, x, y, 0, 1, true);
-    pressed = null;
-    publish();
-    __celeris_click_prevented = click.defaultPrevented;
-    if (!click.defaultPrevented) {
-      var link = linkOf(target);
-      if (link) __celeris_click_navigate = new URL(link.getAttribute('href'), location.href).href;
-    }
-  };
+  // The press: :active applies, pointerdown and mousedown fire, and focus moves unless
+  // mousedown is prevented. __celeris_pointer_prevented reports it. The release (below) sends
+  // the click when it lands on the press's element or a related one.
+  var pressTarget = null;
 
-  // The button went down: :active applies, pointerdown and mousedown fire, and focus moves
-  // unless mousedown is prevented. __celeris_pointer_prevented reports it.
   window.__celeris_pointer_down = function (node, x, y) {
     __celeris_pointer_prevented = false;
+    pressTarget = null;
     var target = node ? document.__celeris_wrap(node) : null;
     if (!target || isDisabled(target)) return;
+    pressTarget = target;
     pressed = target;
     keyboardFocus = false;
     publish();
@@ -151,16 +133,46 @@
     if (!pressedMouse.defaultPrevented) setFocus(focusTargetOf(target));
   };
 
-  // The button went up: pointerup and mouseup fire on the element under the pointer and
-  // :active ends. No click is sent here.
+  // The release: :active ends, pointerup and mouseup fire on the element under the pointer, and
+  // click fires on the nearest common ancestor of the press and release elements. The results
+  // are in __celeris_click_prevented, __celeris_click_navigate (a link's address, when not
+  // prevented) and __celeris_click_target (the click's node id, 0 when no click fired).
   window.__celeris_pointer_up = function (node, x, y) {
+    __celeris_click_prevented = false;
+    __celeris_click_navigate = '';
+    __celeris_click_target = 0;
+    var start = pressTarget;
+    pressTarget = null;
     var target = node ? document.__celeris_wrap(node) : null;
     pressed = null;
     publish();
     if (!target) return;
     pointerEvent('pointerup', target, x, y, 0, 1, true);
     mouseEvent('mouseup', target, x, y, 0, 1, true);
+    var clickTarget = start ? commonAncestor(start, target) : null;
+    if (!clickTarget || isDisabled(clickTarget)) return;
+    var click = mouseEvent('click', clickTarget, x, y, 0, 1, true);
+    __celeris_click_prevented = click.defaultPrevented;
+    if (click.defaultPrevented) return;
+    __celeris_click_target = idOf(clickTarget);
+    var link = linkOf(clickTarget);
+    if (link) __celeris_click_navigate = new URL(link.getAttribute('href'), location.href).href;
   };
+
+  // A press and release on one element: the convenience for a plain click.
+  window.__celeris_click = function (node, x, y) {
+    window.__celeris_pointer_down(node, x, y);
+    window.__celeris_pointer_up(node, x, y);
+  };
+
+  // The nearest element that is `a` or contains it and also contains `b`, or null.
+  function commonAncestor(a, b) {
+    var chain = chainOf(a);
+    for (var node = b; node; node = node.parentNode) {
+      if (chain.indexOf(node) >= 0) return node;
+    }
+    return null;
+  }
 
   window.__celeris_pointer_move = function (node, x, y) {
     var target = node ? document.__celeris_wrap(node) : null;

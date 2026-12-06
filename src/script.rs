@@ -40,6 +40,8 @@ pub struct PointerOutcome {
     pub prevented: bool,
     /// The address a link the click was on leads to, when it was not prevented.
     pub navigate: Option<String>,
+    /// The node the click fired on (its default action runs there); 0 when no click fired.
+    pub target: usize,
 }
 
 /// Something a page asked of the browser it runs in.
@@ -92,6 +94,18 @@ pub trait ScriptEngine {
     /// mousedown, pointerup, mouseup and click, then the link default action when the
     /// page did not prevent it.
     fn dispatch_click(&mut self, _node: u32, _x: f32, _y: f32) -> PointerOutcome {
+        PointerOutcome::default()
+    }
+
+    /// Presses the pointer on DOM node `node` at page point `(x, y)`: pointerdown and
+    /// mousedown fire. Returns whether mousedown was prevented.
+    fn dispatch_pointer_down(&mut self, _node: u32, _x: f32, _y: f32) -> bool {
+        false
+    }
+
+    /// Releases the pointer on `node`: pointerup and mouseup fire, then click on the common
+    /// ancestor of the press and release elements when the press began on a related one.
+    fn dispatch_pointer_up(&mut self, _node: u32, _x: f32, _y: f32) -> PointerOutcome {
         PointerOutcome::default()
     }
 
@@ -324,6 +338,21 @@ mod liora_engine {
     const LONG_TASK: std::time::Duration = std::time::Duration::from_millis(200);
 
     /// A realm whose global object is also `window`, `self` and friends.
+    /// The click results the page left in its globals after a pointer event.
+    fn pointer_outcome(realm: &Realm) -> super::PointerOutcome {
+        let prevented = realm.get_global("__celeris_click_prevented") == Value::Bool(true);
+        let navigate = match realm.get_global("__celeris_click_navigate") {
+            Value::String(url) if !url.is_empty() => Some(url),
+            _ => None,
+        };
+        let target = match realm.get_global("__celeris_click_target") {
+            Value::Number(n) if n > 0.0 => n as usize,
+            Value::Int(n) if n > 0 => n as usize,
+            _ => 0,
+        };
+        super::PointerOutcome { prevented, navigate, target }
+    }
+
     fn page_realm() -> Realm {
         let mut realm = Realm::new();
         let global = realm.global();
@@ -635,12 +664,21 @@ mod liora_engine {
             if self.run_script(&format!("__celeris_click({node}, {x}, {y});"), "click").is_err() {
                 return super::PointerOutcome::default();
             }
-            let prevented = self.realm.get_global("__celeris_click_prevented") == Value::Bool(true);
-            let navigate = match self.realm.get_global("__celeris_click_navigate") {
-                Value::String(url) if !url.is_empty() => Some(url),
-                _ => None,
-            };
-            super::PointerOutcome { prevented, navigate }
+            pointer_outcome(&self.realm)
+        }
+
+        fn dispatch_pointer_down(&mut self, node: u32, x: f32, y: f32) -> bool {
+            if self.run_script(&format!("__celeris_pointer_down({node}, {x}, {y});"), "pointer down").is_err() {
+                return false;
+            }
+            self.realm.get_global("__celeris_pointer_prevented") == Value::Bool(true)
+        }
+
+        fn dispatch_pointer_up(&mut self, node: u32, x: f32, y: f32) -> super::PointerOutcome {
+            if self.run_script(&format!("__celeris_pointer_up({node}, {x}, {y});"), "pointer up").is_err() {
+                return super::PointerOutcome::default();
+            }
+            pointer_outcome(&self.realm)
         }
 
         fn take_frame_messages(&mut self) -> Vec<(u32, String)> {
