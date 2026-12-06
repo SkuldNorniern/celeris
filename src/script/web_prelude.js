@@ -2067,3 +2067,72 @@
     return this.__context2d;
   };
 })();
+
+// `element.dataset`: the element's data-* attributes as camelCased properties. Reads and
+// writes go through the attributes, so `dataset.fooBar = 'x'` sets `data-foo-bar`.
+(function () {
+  var elementProto = window.Element.prototype;
+  function toAttribute(key) {
+    return 'data-' + String(key).replace(/[A-Z]/g, function (c) { return '-' + c.toLowerCase(); });
+  }
+  function toKey(attribute) {
+    return attribute.slice(5).replace(/-([a-z])/g, function (_, c) { return c.toUpperCase(); });
+  }
+  function dataNames(element) {
+    var names = [];
+    var attrs = element.attributes || [];
+    for (var i = 0; i < attrs.length; i++) {
+      var name = attrs[i].name;
+      if (name.indexOf('data-') === 0) names.push(toKey(name));
+    }
+    return names;
+  }
+  var hasProxy = typeof Proxy !== 'undefined';
+  Object.defineProperty(elementProto, 'dataset', {
+    configurable: true,
+    get: function () {
+      var element = this;
+      if (!element.__celerisDataset) {
+        var target = {};
+        if (hasProxy) {
+          Object.defineProperty(element, '__celerisDataset', {
+            value: new Proxy(target, {
+              get: function (_, key) {
+                if (typeof key !== 'string') return undefined;
+                return element.hasAttribute(toAttribute(key)) ? element.getAttribute(toAttribute(key)) : undefined;
+              },
+              set: function (_, key, value) {
+                element.setAttribute(toAttribute(key), String(value));
+                return true;
+              },
+              has: function (_, key) {
+                return typeof key === 'string' && element.hasAttribute(toAttribute(key));
+              },
+              deleteProperty: function (_, key) {
+                element.removeAttribute(toAttribute(key));
+                return true;
+              },
+              ownKeys: function () { return dataNames(element); },
+              getOwnPropertyDescriptor: function (_, key) {
+                if (typeof key !== 'string' || !element.hasAttribute(toAttribute(key))) return undefined;
+                return { value: element.getAttribute(toAttribute(key)), writable: true, enumerable: true, configurable: true };
+              },
+            }),
+            configurable: true,
+          });
+        } else {
+          // Without Proxy, the attributes present now are readable and writable.
+          dataNames(element).forEach(function (key) {
+            Object.defineProperty(target, key, {
+              enumerable: true, configurable: true,
+              get: function () { return element.getAttribute(toAttribute(key)); },
+              set: function (value) { element.setAttribute(toAttribute(key), String(value)); },
+            });
+          });
+          Object.defineProperty(element, '__celerisDataset', { value: target, configurable: true });
+        }
+      }
+      return element.__celerisDataset;
+    },
+  });
+})();
