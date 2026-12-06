@@ -510,6 +510,29 @@ impl Browser {
         }
     }
 
+    /// The pointer moved to `(x, y)` in page coordinates: the elements it enters and
+    /// leaves get mouseover, mouseout, mouseenter and mouseleave, the element under it
+    /// gets pointermove and mousemove, and `:hover` follows it on the next reflow.
+    pub fn pointer_move(&mut self, x: f32, y: f32) {
+        let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
+        self.script.run_host_call(&format!("__celeris_pointer_move({node}, {x}, {y});"));
+    }
+
+    /// A wheel turn of `(dx, dy)` at `(x, y)`: the element under it gets a wheel event,
+    /// and unless a listener prevents it the document scrolls by that amount. Reports
+    /// whether the document scrolled.
+    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+        let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
+        self.script.run_host_call(&format!("__celeris_wheel({node}, {x}, {y}, {dx}, {dy});"));
+        if self.script.host_flag("__celeris_wheel_prevented") {
+            return false;
+        }
+        let (scroll_x, scroll_y) = self.scroll_offset();
+        let before = (scroll_x, scroll_y);
+        self.scroll_to(scroll_x + dx, scroll_y + dy);
+        self.scroll_offset() != before
+    }
+
     /// The document's scroll offset (x, y) in page pixels.
     pub fn scroll_offset(&self) -> (f32, f32) {
         self.page.as_ref().map(|page| page.layout.scroll()).unwrap_or((0.0, 0.0))
@@ -2643,6 +2666,66 @@ document.getElementById('pd').addEventListener('mousedown', function (e) { e.pre
         browser.evaluate_script("console.log('active ' + document.activeElement.id);", "probe").unwrap();
         let after = messages(&rx);
         assert_eq!(before.last(), after.last(), "a prevented mousedown must not move focus");
+    }
+
+    fn center_of(browser: &mut super::Browser, id: &str) -> (f32, f32) {
+        let list = browser.reflow().unwrap();
+        let node = {
+            let page = browser.page.as_ref().unwrap();
+            let root = page.root.borrow();
+            super::element_with_id(&root, id).map(|n| n.id()).unwrap_or_else(|| panic!("no element {id}"))
+        };
+        let region = list.hits().iter().find(|h| h.node == node).copied().unwrap_or_else(|| panic!("no box for {id}"));
+        (region.x + region.width / 2.0, region.y + region.height / 2.0)
+    }
+
+    #[tokio::test]
+    async fn hover_focus_and_wheel_reach_the_cascade_and_the_document() {
+        let html = r##"<html><head><style>
+#h { width: 100px; height: 20px }
+#h:hover { width: 200px }
+#i { width: 100px; height: 20px }
+#i:focus { width: 180px; min-width: 180px }
+#np { width: 100px; height: 20px }
+#tall { height: 3000px }
+</style></head><body>
+<div id="h">Hover</div>
+<input id="i">
+<div id="np">No wheel</div>
+<div id="tall"></div>
+<script>
+document.addEventListener('wheel', function (e) { if (e.target.id === 'np') e.preventDefault(); });
+</script></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/interaction").await.unwrap();
+        let width_of = |browser: &super::Browser, id: &str| -> f32 {
+            let page = browser.page.as_ref().unwrap();
+            let root = page.root.borrow();
+            let node = super::element_with_id(&root, id).unwrap().id();
+            drop(root);
+            page.layout.element_box(node).unwrap()[2]
+        };
+
+        assert_eq!(width_of(&browser, "h"), 100.0);
+        let (x, y) = center_of(&mut browser, "h");
+        browser.pointer_move(x, y);
+        browser.reflow().unwrap();
+        assert_eq!(width_of(&browser, "h"), 200.0, ":hover while the pointer is over it");
+        browser.pointer_move(-5.0, -5.0);
+        browser.reflow().unwrap();
+        assert_eq!(width_of(&browser, "h"), 100.0, ":hover ends when the pointer leaves");
+
+        let unfocused = width_of(&browser, "i");
+        click_element(&mut browser, "i").await;
+        browser.reflow().unwrap();
+        assert_ne!(width_of(&browser, "i"), unfocused, ":focus after a click on the input");
+
+        let (x, y) = center_of(&mut browser, "np");
+        assert!(!browser.wheel(x, y, 0.0, 50.0), "a prevented wheel does not scroll");
+        assert_eq!(browser.scroll_offset().1, 0.0);
+        let (x, y) = center_of(&mut browser, "h");
+        assert!(browser.wheel(x, y, 0.0, 50.0), "an unprevented wheel scrolls the document");
+        assert_eq!(browser.scroll_offset().1, 50.0);
     }
 
     #[tokio::test]
