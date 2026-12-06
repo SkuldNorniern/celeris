@@ -591,6 +591,14 @@ impl LayoutService {
         self.current.borrow().as_ref().and_then(|list| list.text_offset_at(point))
     }
 
+    /// The display list of the current layout (laid out first if the page changed).
+    pub fn current_list(&self) -> DisplayList {
+        if self.dirty.get() || self.current.borrow().is_none() {
+            self.relayout();
+        }
+        self.current.borrow().clone().unwrap_or_else(DisplayList::new)
+    }
+
     pub fn hit_test(&self, point: (f32, f32)) -> Option<usize> {
         if self.dirty.get() || self.current.borrow().is_none() {
             self.relayout();

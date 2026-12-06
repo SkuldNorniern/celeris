@@ -97,6 +97,11 @@ pub trait ScriptEngine {
         0
     }
 
+    /// A string the page's helpers left in a global; empty when unset.
+    fn host_text(&self, _name: &str) -> String {
+        String::new()
+    }
+
     /// Dispatches a click at DOM node `node`, at page point `(x, y)`: pointerdown,
     /// mousedown, pointerup, mouseup and click, then the link default action when the
     /// page did not prevent it.
@@ -197,6 +202,9 @@ pub trait ScriptEngine {
     fn take_import_requests(&mut self) -> Vec<(u32, String, String)> {
         Vec::new()
     }
+
+    /// Runs the promise jobs the host callbacks queued (after a timer, an event, a completed request).
+    fn microtask_checkpoint(&mut self) {}
 
     /// Completes an import request with the modules it needs, the requested one first, or with an error.
     fn finish_import(&mut self, _id: u32, _result: Result<Vec<ModuleSource>, String>) -> Result<(), String> {
@@ -720,6 +728,13 @@ impl ScriptEngine for LioraEngine {
             }
         }
 
+        fn host_text(&self, name: &str) -> String {
+            match self.realm.get_global(name) {
+                Value::String(text) => text,
+                _ => String::new(),
+            }
+        }
+
         fn dispatch_click(&mut self, node: u32, x: f32, y: f32) -> super::PointerOutcome {
             if self.run_script(&format!("__celeris_click({node}, {x}, {y});"), "click").is_err() {
                 return super::PointerOutcome::default();
@@ -783,6 +798,18 @@ impl ScriptEngine for LioraEngine {
             std::mem::take(&mut *self.imports.borrow_mut())
         }
 
+        fn microtask_checkpoint(&mut self) {
+            let host = ConsoleHost {
+                console: self.console.clone(),
+                web: Rc::clone(&self.web),
+                document: self.document.clone(),
+                imports: Rc::clone(&self.imports),
+            };
+            if let Err(error) = self.realm.perform_microtask_checkpoint(&host) {
+                log::warn!(target: "javascript", "microtasks: {}", plain(&error.to_string()));
+            }
+        }
+
         fn finish_import(&mut self, id: u32, result: Result<Vec<super::ModuleSource>, String>) -> Result<(), String> {
             let host = ConsoleHost {
                 console: self.console.clone(),
@@ -800,7 +827,8 @@ impl ScriptEngine for LioraEngine {
                 .finish_import(&host, liora::host::ImportRequestId(id), result)
                 .map_err(|e| plain(&e.to_string()))?;
             // The module ran; its then-callbacks wait in the job queue until a script run drains it.
-            self.run_script_on_stack("", "import completion")
+            self.microtask_checkpoint();
+            Ok(())
         }
 
         fn set_viewport(&mut self, width: u32, height: u32) {
@@ -878,7 +906,9 @@ impl ScriptEngine for LioraEngine {
             let workers = self.web.workers_pending() && self.run_script("__celeris_worker_dispatch_events();", "worker").is_ok();
             let fetched = self.web.fetches_pending() && self.run_script("__celeris_fetch_dispatch();", "fetch").is_ok();
             let inserted = self.flush_inserted();
-            timers || sockets || workers || fetched || inserted
+            let ran = timers || sockets || workers || fetched || inserted;
+            self.microtask_checkpoint();
+            ran
         }
 
         fn set_console_sender(&mut self, sender: ConsoleSender) {

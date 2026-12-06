@@ -2,6 +2,10 @@
 // Selection of the document, and the selectionchange event. Mutations report to the live ranges
 // through __celeris_range_* (see web_prelude's wrapped DOM methods).
 (function () {
+  // Text nodes get the host id method the elements have (the pointer and selection helpers use it).
+  if (window.Node && typeof Element.prototype.__celeris_node === 'function' && typeof window.Node.prototype.__celeris_node !== 'function') {
+    Object.defineProperty(window.Node.prototype, '__celeris_node', { configurable: true, writable: true, value: Element.prototype.__celeris_node });
+  }
   var live = [];
   var selectionRange = null;
   var selectionKind = 'None';

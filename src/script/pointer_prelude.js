@@ -177,6 +177,81 @@
     }
   };
 
+  // Caret placement from the page's text positions (the host calls these with a text node or a
+  // field, and a character offset). The anchor is where the press began; a drag extends from it.
+  var caretAnchor = null;
+  function wordBounds(text, offset) {
+    var start = offset, end = offset;
+    while (start > 0 && !/\s/.test(text.charAt(start - 1))) start--;
+    while (end < text.length && !/\s/.test(text.charAt(end))) end++;
+    return { start: start, end: end };
+  }
+  // Publishes the selection for the host: the caret (node id and offset) when collapsed, and the
+  // selected text.
+  function publishSelection() {
+    var range = window.__celeris_selection_range ? window.__celeris_selection_range() : null;
+    var field = focused && isFieldElement(focused) ? focused : null;
+    if (field) {
+      var c = caretOf(field);
+      window.__celeris_caret_node = idOf(field);
+      window.__celeris_caret_offset = c.start;
+      window.__celeris_selected_text = field.value ? String(field.value).slice(c.start, c.end) : '';
+      return;
+    }
+    if (!range) {
+      window.__celeris_caret_node = 0;
+      window.__celeris_caret_offset = 0;
+      window.__celeris_selected_text = '';
+      return;
+    }
+    window.__celeris_caret_node = range.collapsed ? idOf(range.startContainer) : 0;
+    window.__celeris_caret_offset = range.startOffset;
+    window.__celeris_selected_text = range.toString();
+  }
+  window.__celeris_place_caret = function (node, offset, clicks) {
+    var target = node ? document.__celeris_wrap(node) : null;
+    if (!target) return;
+    caretAnchor = { node: target, offset: offset };
+    if (isFieldElement(target)) {
+      var value = valueOf(target);
+      var bounds = clicks >= 2 ? wordBounds(value, offset) : { start: offset, end: offset };
+      setCaret(target, bounds.start, bounds.end, 'none');
+    } else if (target.nodeType === 3) {
+      var bounds2 = clicks >= 2 ? wordBounds(target.data, offset) : { start: offset, end: offset };
+      var range = new Range();
+      range.setStart(target, bounds2.start);
+      range.setEnd(target, bounds2.end);
+      window.__celeris_set_selection_range(range);
+    } else {
+      window.__celeris_caret(target, offset);
+    }
+    publishSelection();
+  };
+  window.__celeris_extend_selection = function (node, offset) {
+    var target = node ? document.__celeris_wrap(node) : null;
+    if (!target || !caretAnchor) return;
+    if (isFieldElement(caretAnchor.node) && caretAnchor.node === target) {
+      var fieldCaret = caretAnchor.offset;
+      setCaret(target, Math.min(fieldCaret, offset), Math.max(fieldCaret, offset), offset < fieldCaret ? 'backward' : 'forward');
+    } else if (!isFieldElement(caretAnchor.node) && !isFieldElement(target)) {
+      var range = new Range();
+      var a = { node: caretAnchor.node, offset: caretAnchor.offset };
+      var f = { node: target, offset: offset };
+      var first = a, second = f;
+      var order = (function () {
+        var r = new Range();
+        r.setStart(a.node, a.offset);
+        r.setEnd(a.node, a.offset);
+        return r;
+      })();
+      if (order.comparePoint(f.node, f.offset) < 0) { first = f; second = a; }
+      range.setStart(first.node, first.offset);
+      range.setEnd(second.node, second.offset);
+      window.__celeris_set_selection_range(range);
+    }
+    publishSelection();
+  };
+
   // A press and release on one element: the convenience for a plain click.
   window.__celeris_click = function (node, x, y) {
     window.__celeris_pointer_down(node, x, y, 0);

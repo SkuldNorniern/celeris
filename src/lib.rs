@@ -74,6 +74,8 @@ pub struct Browser {
     page: Option<Page>,
     viewport: (u32, u32),
     zoom: f32,
+    /// A primary press is held in the page: a drag extends the selection.
+    pressing: bool,
     /// How many frames this browser's document is nested in.
     frame_depth: u32,
     /// The embedder's text measurer, handed on to child frames.
@@ -260,6 +262,7 @@ impl Browser {
             page: None,
             viewport: (1280, 800),
             zoom: 1.0,
+            pressing: false,
             frame_depth: 0,
             measure: None,
             import_tx,
@@ -872,6 +875,12 @@ impl Browser {
     pub fn pointer_move(&mut self, x: f32, y: f32) {
         let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
         self.script.run_host_call(&format!("__celeris_pointer_move({node}, {x}, {y});"));
+        // A drag from a press in text extends the selection to the text under the pointer.
+        if self.pressing {
+            if let Some((text, offset)) = self.hit_text(x, y) {
+                self.script.run_host_call(&format!("__celeris_extend_selection({text}, {offset});"));
+            }
+        }
     }
 
     /// A wheel turn of `(dx, dy)` at `(x, y)`: the element under it gets a wheel event,
@@ -908,11 +917,31 @@ impl Browser {
         self.pointer_down_button(x, y, 0)
     }
 
+    /// The text position under the window point `(x, y)`: the DOM text node (or text field) and
+    /// the character offset in its text, the boundary nearest the point. `None` over no text.
+    pub fn hit_text(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        self.page.as_ref()?.layout.text_offset_at((x, y))
+    }
+
     /// [`Browser::pointer_down`] for the given button: 0 primary, 1 middle, 2 secondary.
     /// Its mousedown and pointerdown carry `button` and `buttons`.
     pub fn pointer_down_button(&mut self, x: f32, y: f32, button: u8) -> PressOutcome {
+        self.pointer_down_clicks(x, y, button, 1)
+    }
+
+    /// [`Browser::pointer_down_button`] with the click count (1 for a single click, 2 for a double
+    /// click). After the page's handlers, a primary press places the caret (or selects the word
+    /// for a double click) at the text under the point, unless the press was prevented.
+    pub fn pointer_down_clicks(&mut self, x: f32, y: f32, button: u8, clicks: u32) -> PressOutcome {
         let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
-        PressOutcome { prevented: self.script.dispatch_pointer_down(node as u32, x, y, button) }
+        let prevented = self.script.dispatch_pointer_down(node as u32, x, y, button);
+        if !prevented && button == 0 {
+            if let Some((text, offset)) = self.hit_text(x, y) {
+                self.script.run_host_call(&format!("__celeris_place_caret({text}, {offset}, {clicks});"));
+            }
+        }
+        self.pressing = !prevented && button == 0;
+        PressOutcome { prevented }
     }
 
     /// Opens the context menu at `(x, y)`: fires a cancelable contextmenu event at the element
@@ -956,7 +985,31 @@ impl Browser {
         if node == 0 {
             return None;
         }
+        // The caret at its text position when the page has one; the whole field otherwise.
+        let (text, offset) = self.caret_position()?;
+        let list = page.layout.current_list();
+        for run in list.text_runs() {
+            if run.node != text || offset < run.start || offset > run.start + run.boundaries.len().saturating_sub(1) {
+                continue;
+            }
+            let x = run.boundaries[offset - run.start];
+            return Some([x, run.y, 1.0, run.height]);
+        }
         page.layout.element_box(node)
+    }
+
+    /// The caret position (text node or field, and character offset) when the selection is collapsed.
+    pub fn caret_position(&self) -> Option<(usize, usize)> {
+        let text = self.script.host_number("__celeris_caret_node");
+        if text == 0 {
+            return None;
+        }
+        Some((text as usize, self.script.host_number("__celeris_caret_offset") as usize))
+    }
+
+    /// The text the selection covers, for copy and cut (empty when nothing is selected).
+    pub fn selected_text(&self) -> String {
+        self.script.host_text("__celeris_selected_text")
     }
 
     /// The CSS `cursor` of the element under the page point `(x, y)`. `cursor` inherits,
@@ -3288,6 +3341,7 @@ document.getElementById('p').addEventListener('mousedown', function (e) { e.prev
         assert!(rect[2] > 0.0 && rect[3] > 0.0, "{rect:?}");
 
         let (x, y) = center_of(&mut browser, "p");
+        assert!(browser.hit_text(x, y).is_some(), "text under the centre of the paragraph at {x},{y}");
         assert!(browser.pointer_down(x, y).prevented, "a prevented mousedown reports prevented");
         browser.pointer_up(x, y);
         assert_eq!(browser.caret_rect(), Some(rect), "a prevented mousedown does not move focus");
@@ -3718,6 +3772,7 @@ window.__log = log;
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         browser.load_html(html, "https://example.test/hit").await.unwrap();
         let (x, y) = center_of(&mut browser, "p");
+        assert!(browser.hit_text(x, y).is_some(), "text under the centre of the paragraph at {x},{y}");
         let page = browser.page.as_ref().unwrap();
         let (node, offset) = page.layout.text_offset_at((x, y)).expect("text under the pointer");
         let root = page.root.borrow();
@@ -3725,6 +3780,28 @@ window.__log = log;
         drop(root);
         assert_eq!(node, text, "the run belongs to the paragraph's text node");
         assert!(offset <= 11, "offset {offset} is within the text");
+    }
+
+    #[tokio::test]
+    async fn clicks_place_the_caret_and_double_clicks_select_words() {
+        let html = r##"<html><body style="margin:0"><p id="p" style="margin:0;font-size:20px;width:300px">hello world</p><input id="f" value="abc def" style="margin:0"></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/click").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let (x, y) = center_of(&mut browser, "p");
+        assert!(browser.hit_text(x, y).is_some(), "text under the centre of the paragraph at {x},{y}");
+        browser.pointer_down_button(x, y, 0);
+        browser.pointer_up_button(x, y, 0);
+        let caret = page_log(&mut browser, &rx, "console.log('CARET ' + (window.__celeris_caret_node > 0) + ' ' + window.__celeris_caret_offset + ' [' + window.__celeris_selected_text + ']');");
+        assert_eq!(caret.len(), 1);
+        assert!(caret[0].starts_with("CARET true "), "{caret:?}");
+        let (x2, y2) = center_of(&mut browser, "p");
+        browser.pointer_down_clicks(x2, y2, 0, 2);
+        browser.pointer_up_button(x2, y2, 0);
+        let word = page_log(&mut browser, &rx, "console.log('WORD [' + window.__celeris_selected_text + ']');");
+        assert!(word[0] == "WORD [hello]" || word[0] == "WORD [world]", "{word:?}");
+        assert!(browser.hit_text(x2, y2).is_some());
     }
 
     #[tokio::test]
