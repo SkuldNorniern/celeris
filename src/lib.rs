@@ -539,7 +539,12 @@ impl Browser {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
+                    let url = entry.clone();
                     let result = gather_module_graph(manager, entry).await;
+                    match &result {
+                        Ok(modules) => log::info!(target: "network", "import {url}: {} module(s)", modules.len()),
+                        Err(error) => log::info!(target: "network", "import {url} failed: {error}"),
+                    }
                     let _ = tx.send((id, result));
                 });
             }

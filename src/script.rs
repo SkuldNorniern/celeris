@@ -798,7 +798,9 @@ impl ScriptEngine for LioraEngine {
             });
             self.realm
                 .finish_import(&host, liora::host::ImportRequestId(id), result)
-                .map_err(|e| plain(&e.to_string()))
+                .map_err(|e| plain(&e.to_string()))?;
+            // The module ran; its then-callbacks wait in the job queue until a script run drains it.
+            self.run_script_on_stack("", "import completion")
         }
 
         fn set_viewport(&mut self, width: u32, height: u32) {
