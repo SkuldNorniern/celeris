@@ -1772,11 +1772,39 @@
       insertedFailed(element, entry, 'Failed to load stylesheet ' + entry.url + ': ' + error);
     });
   }
+  // A link that is not a stylesheet (modulepreload, preload, prefetch, icon, ...) is fetched and
+  // fires load or error once, on the element; without an href it fires error at once.
+  function insertedOtherLink(element) {
+    var href = element.getAttribute('href');
+    var fired = false;
+    function fire(ok) {
+      if (fired) return;
+      fired = true;
+      insertedFire(element, ok);
+    }
+    if (!href) {
+      setTimeout(function () { fire(false); }, 0);
+      return;
+    }
+    var url;
+    try { url = new URL(href, location.href).href; } catch (e) { setTimeout(function () { fire(false); }, 0); return; }
+    fetch(url).then(function (response) {
+      fire(response.ok);
+    }, function () {
+      fire(false);
+    });
+  }
   function insertedNode(child) {
-    if (!child || child.nodeType !== 1 || document.readyState !== 'complete') return;
+    if (!child || child.nodeType !== 1) return;
     var tag = child.tagName ? child.tagName.toUpperCase() : '';
+    if (tag === 'LINK') {
+      var rel = (child.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+      if (rel.indexOf('stylesheet') >= 0) { if (document.readyState === 'complete') insertedLink(child); }
+      else insertedOtherLink(child);
+      return;
+    }
+    if (document.readyState !== 'complete') return;
     if (tag === 'SCRIPT') insertedScript(child);
-    else if (tag === 'LINK') insertedLink(child);
   }
   var appendToNode = nodeProto.appendChild;
   nodeProto.appendChild = function (child) {
