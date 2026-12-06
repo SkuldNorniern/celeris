@@ -415,6 +415,14 @@
     };
   }
 
+  // Element.localName: the lowercase tag name without a prefix. Polymer's template parser decides
+  // what a node is (a template, a slot, a textarea) by it, so without it insertion points are missed.
+  if (typeof Element !== 'undefined' && !Object.prototype.hasOwnProperty.call(Element.prototype, 'localName')) {
+    Object.defineProperty(Element.prototype, 'localName', {
+      configurable: true,
+      get: function () { return String(this.tagName).toLowerCase(); }
+    });
+  }
   // Element.hasAttributes(): whether the element has any attribute (Polymer's template parser checks it
   // before reading ids, so a missing method leaves a template's `$` map empty).
   if (typeof Element !== 'undefined' && typeof Element.prototype.hasAttributes !== 'function') {
