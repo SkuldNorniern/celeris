@@ -67,6 +67,7 @@
 
   // Tells the host what is hovered, pressed and focused, so the cascade can match them.
   function publish() {
+    window.__celeris_focused = idOf(focused);
     document.__celerisSetState(idOf(hovered), idOf(pressed), idOf(focused), keyboardFocus);
   }
 
@@ -133,6 +134,32 @@
       var link = linkOf(target);
       if (link) __celeris_click_navigate = new URL(link.getAttribute('href'), location.href).href;
     }
+  };
+
+  // The button went down: :active applies, pointerdown and mousedown fire, and focus moves
+  // unless mousedown is prevented. __celeris_pointer_prevented reports it.
+  window.__celeris_pointer_down = function (node, x, y) {
+    __celeris_pointer_prevented = false;
+    var target = node ? document.__celeris_wrap(node) : null;
+    if (!target || isDisabled(target)) return;
+    pressed = target;
+    keyboardFocus = false;
+    publish();
+    pointerEvent('pointerdown', target, x, y, 1, 1, true);
+    var pressedMouse = mouseEvent('mousedown', target, x, y, 1, 1, true);
+    __celeris_pointer_prevented = pressedMouse.defaultPrevented;
+    if (!pressedMouse.defaultPrevented) setFocus(focusTargetOf(target));
+  };
+
+  // The button went up: pointerup and mouseup fire on the element under the pointer and
+  // :active ends. No click is sent here.
+  window.__celeris_pointer_up = function (node, x, y) {
+    var target = node ? document.__celeris_wrap(node) : null;
+    pressed = null;
+    publish();
+    if (!target) return;
+    pointerEvent('pointerup', target, x, y, 0, 1, true);
+    mouseEvent('mouseup', target, x, y, 0, 1, true);
   };
 
   window.__celeris_pointer_move = function (node, x, y) {

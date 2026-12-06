@@ -105,6 +105,21 @@ impl Modifiers {
     }
 }
 
+/// What a wheel turn did: a listener may prevent the scroll, and a scroll may not move
+/// the document (already at its end).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct WheelOutcome {
+    pub prevented: bool,
+    pub scrolled: bool,
+}
+
+/// What a pointer press did on the page.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PressOutcome {
+    /// Whether a listener prevented the mousedown (so focus did not move).
+    pub prevented: bool,
+}
+
 /// What a key event did on the page.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct KeyOutcome {
@@ -657,18 +672,46 @@ impl Browser {
     }
 
     /// A wheel turn of `(dx, dy)` at `(x, y)`: the element under it gets a wheel event,
-    /// and unless a listener prevents it the document scrolls by that amount. Reports
-    /// whether the document scrolled.
-    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+    /// and unless a listener prevents it the document scrolls by that amount.
+    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> WheelOutcome {
         let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
         self.script.run_host_call(&format!("__celeris_wheel({node}, {x}, {y}, {dx}, {dy});"));
         if self.script.host_flag("__celeris_wheel_prevented") {
-            return false;
+            return WheelOutcome { prevented: true, scrolled: false };
         }
-        let (scroll_x, scroll_y) = self.scroll_offset();
-        let before = (scroll_x, scroll_y);
-        self.scroll_to(scroll_x + dx, scroll_y + dy);
-        self.scroll_offset() != before
+        let before = self.scroll_offset();
+        self.scroll_to(before.0 + dx, before.1 + dy);
+        WheelOutcome { prevented: false, scrolled: self.scroll_offset() != before }
+    }
+
+    /// The button went down at `(x, y)`: `:active` applies to the element under it,
+    /// pointerdown and mousedown fire, and focus moves unless mousedown is prevented.
+    /// Pair it with [`Browser::pointer_up`] (drags, press-and-hold). A plain click still
+    /// goes through [`Browser::click`], which runs the whole sequence.
+    pub fn pointer_down(&mut self, x: f32, y: f32) -> PressOutcome {
+        let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
+        self.script.run_host_call(&format!("__celeris_pointer_down({node}, {x}, {y});"));
+        PressOutcome { prevented: self.script.host_flag("__celeris_pointer_prevented") }
+    }
+
+    /// The button went up at `(x, y)`: pointerup and mouseup fire on the element under it and
+    /// `:active` ends. This does not send a click.
+    pub fn pointer_up(&mut self, x: f32, y: f32) {
+        let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
+        self.script.run_host_call(&format!("__celeris_pointer_up({node}, {x}, {y});"));
+    }
+
+    /// Where the input method's candidate window should sit: the focused element's border
+    /// box in page coordinates, as `[x, y, width, height]`. Until the engine tracks the caret
+    /// inside a field this is the whole field. `None` when nothing is focused or the element
+    /// is not laid out.
+    pub fn caret_rect(&self) -> Option<[f32; 4]> {
+        let page = self.page.as_ref()?;
+        let node = self.script.host_number("__celeris_focused");
+        if node == 0 {
+            return None;
+        }
+        page.layout.element_box(node)
     }
 
     /// The CSS `cursor` of the element under the page point `(x, y)`. `cursor` inherits,
@@ -2979,6 +3022,30 @@ document.getElementById('t').addEventListener('keydown', function (e) {
         );
     }
 
+    #[tokio::test]
+    async fn pointer_down_reports_a_prevented_mousedown_and_the_caret_rect_follows_focus() {
+        let html = r##"<html><body style="margin:0">
+<input id="i" style="width:100px;height:20px;margin:0">
+<div id="p" style="width:100px;height:20px">p</div>
+<script>
+document.getElementById('p').addEventListener('mousedown', function (e) { e.preventDefault(); });
+</script></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/caret").await.unwrap();
+        assert_eq!(browser.caret_rect(), None, "nothing focused yet");
+        let (x, y) = center_of(&mut browser, "i");
+        let press = browser.pointer_down(x, y);
+        browser.pointer_up(x, y);
+        assert!(!press.prevented);
+        let rect = browser.caret_rect().expect("the focused field has a rect");
+        assert!(rect[2] > 0.0 && rect[3] > 0.0, "{rect:?}");
+
+        let (x, y) = center_of(&mut browser, "p");
+        assert!(browser.pointer_down(x, y).prevented, "a prevented mousedown reports prevented");
+        browser.pointer_up(x, y);
+        assert_eq!(browser.caret_rect(), Some(rect), "a prevented mousedown does not move focus");
+    }
+
     fn page_log(browser: &mut super::Browser, rx: &std::sync::mpsc::Receiver<(String, String)>, script: &str) -> Vec<String> {
         while rx.try_recv().is_ok() {}
         browser.evaluate_script(script, "probe").unwrap();
@@ -3112,10 +3179,10 @@ document.addEventListener('wheel', function (e) { if (e.target.id === 'np') e.pr
         assert_ne!(width_of(&browser, "i"), unfocused, ":focus after a click on the input");
 
         let (x, y) = center_of(&mut browser, "np");
-        assert!(!browser.wheel(x, y, 0.0, 50.0), "a prevented wheel does not scroll");
+        assert!(browser.wheel(x, y, 0.0, 50.0).prevented, "a prevented wheel reports prevented");
         assert_eq!(browser.scroll_offset().1, 0.0);
         let (x, y) = center_of(&mut browser, "h");
-        assert!(browser.wheel(x, y, 0.0, 50.0), "an unprevented wheel scrolls the document");
+        assert!(browser.wheel(x, y, 0.0, 50.0).scrolled, "an unprevented wheel scrolls the document");
         assert_eq!(browser.scroll_offset().1, 50.0);
     }
 
