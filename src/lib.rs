@@ -3547,6 +3547,16 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn cloning_a_template_copies_its_content_at_any_depth() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html("<html><body></body></html>", "https://example.test/template").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let seen = page_log(&mut browser, &rx, "var t = document.createElement('template'); t.innerHTML = '<template><b>deep</b></template><i>x</i>'; var c = t.cloneNode(true); var w = document.createElement('div'); w.innerHTML = '<template><span>s</span></template>'; var f = document.createDocumentFragment(); f.appendChild(w); var fc = f.cloneNode(true); console.log('TPL ' + c.content.childNodes.length + ' ' + c.content.firstChild.content.childNodes.length + ' ' + fc.firstChild.firstChild.content.childNodes.length);");
+        assert_eq!(seen, ["TPL 2 1 1"], "template content survives cloneNode, including nested templates");
+    }
+
+    #[tokio::test]
     async fn query_lists_have_item() {
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         browser.load_html("<html><body><p id=\"a\"></p><p id=\"b\"></p></body></html>", "https://example.test/item").await.unwrap();

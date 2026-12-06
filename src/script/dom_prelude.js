@@ -390,6 +390,31 @@
     document.adoptNode = function (node) { return node; };
   }
 
+  // cloneNode(true) copies a template's content with it: the content is kept beside the template
+  // (see web_prelude's `content`), so the host's clone, which copies children, is followed by
+  // copying each template's content, at any depth.
+  if (window.Node && window.Node.prototype && typeof window.Node.prototype.cloneNode === 'function') {
+    var nativeClone = window.Node.prototype.cloneNode;
+    var copyTemplateContents = function (source, copy) {
+      if (source.nodeName === 'TEMPLATE' && source.__celerisContent) {
+        Object.defineProperty(copy, '__celerisContent', {
+          value: cloneWithContents(source.__celerisContent, true), configurable: true
+        });
+      }
+      var from = source.childNodes;
+      var to = copy.childNodes;
+      for (var i = 0; i < from.length && i < to.length; i++) copyTemplateContents(from[i], to[i]);
+    };
+    var cloneWithContents = function (node, deep) {
+      var copy = nativeClone.call(node, deep);
+      if (deep) copyTemplateContents(node, copy);
+      return copy;
+    };
+    window.Node.prototype.cloneNode = function (deep) {
+      return cloneWithContents(this, !!deep);
+    };
+  }
+
   // The `__proto__` accessor: reading gives the prototype, and assigning an object or null sets it
   // (polyfills rely on `obj.__proto__ = Proto`). Object literals with `__proto__:` are the parser's.
   if (!Object.prototype.hasOwnProperty('__proto__')) {
