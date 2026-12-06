@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::selector::{Selector, SelectorComponent};
+use super::container::{ContainerBox, ContainerCondition, holds as container_query_holds};
 use super::{Declaration, Rule, StyleSheet};
 use crate::dom::{Node, NodeType};
 
@@ -74,6 +75,8 @@ struct Candidate<'a> {
     /// For a `::before` or `::after` rule: the pseudo and the compound it applies to. Worked out
     /// once here, not for every element the rule is tried on.
     pseudo: Option<(Pseudo, Vec<SelectorComponent>)>,
+    /// The `@container` conditions the rule sits under, outermost first; `None` outside any.
+    containers: Option<Arc<Vec<ContainerCondition>>>,
 }
 
 /// Where a declaration's layer puts it in the cascade: unlayered beats every
@@ -95,6 +98,10 @@ struct RuleIndex<'a> {
     by_class: HashMap<String, Vec<Candidate<'a>>>,
     by_tag: HashMap<String, Vec<Candidate<'a>>>,
     other: Vec<Candidate<'a>>,
+    /// The `@container` conditions new rules are added under.
+    containers: Option<Arc<Vec<ContainerCondition>>>,
+    /// The laid-out size of each query container, by element.
+    sizes: HashMap<usize, ContainerBox>,
 }
 
 impl<'a> RuleIndex<'a> {
@@ -113,7 +120,7 @@ impl<'a> RuleIndex<'a> {
             .rposition(|c| matches!(c, SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent | SelectorComponent::Sibling))
             .map_or(0, |i| i + 1);
         let right = &components[start..];
-        let candidate = Candidate { selector, declarations, order, layer, pseudo: pseudo_target(selector) };
+        let candidate = Candidate { selector, declarations, order, layer, pseudo: pseudo_target(selector), containers: self.containers.clone() };
         if let Some(id) = right.iter().find_map(|c| match c { SelectorComponent::Id(id) => Some(id), _ => None }) {
             self.by_id.entry(id.clone()).or_default().push(candidate);
         } else if let Some(class) = right.iter().find_map(|c| match c { SelectorComponent::Class(c) => Some(c), _ => None }) {
@@ -301,6 +308,7 @@ struct Walk<'a, 'm> {
     index: RuleIndex<'a>,
     order: usize,
     layers: Layers,
+    conditions: Vec<ContainerCondition>,
 }
 
 fn walk_rules<'a>(rules: &mut dyn Iterator<Item = &'a Rule>, walk: &mut Walk<'a, '_>, layer: Option<&str>) {
@@ -308,6 +316,7 @@ fn walk_rules<'a>(rules: &mut dyn Iterator<Item = &'a Rule>, walk: &mut Walk<'a,
         match rule {
             Rule::StyleRule { selectors, declarations } => {
                 let position = layer.map(|name| walk.layers.position(name));
+                walk.index.containers = (!walk.conditions.is_empty()).then(|| Arc::new(walk.conditions.clone()));
                 for selector in selectors {
                     walk.index.add(selector, declarations, walk.order, position);
                 }
@@ -318,6 +327,11 @@ fn walk_rules<'a>(rules: &mut dyn Iterator<Item = &'a Rule>, walk: &mut Walk<'a,
             }
             Rule::AtRule(super::AtRule::Supports { condition, rules }) if supports_matches(condition) => {
                 walk_rules(&mut rules.iter().map(|r| r.as_ref()), walk, layer);
+            }
+            Rule::AtRule(super::AtRule::Container { name, condition, rules }) => {
+                walk.conditions.push(ContainerCondition { name: name.clone(), condition: condition.clone() });
+                walk_rules(&mut rules.iter().map(|r| r.as_ref()), walk, layer);
+                walk.conditions.pop();
             }
             Rule::AtRule(super::AtRule::Layer { name, rules }) => {
                 let full = walk.layers.nested(layer, name.trim());
@@ -525,23 +539,46 @@ impl StyleEngine {
     /// Each element's own winning declarations (inheritance is the layout's
     /// job), with `@media` rules applied for `media`.
     pub fn cascade(&self, root: &Node, media: &Media) -> Cascade {
-        let parallel = crate::parallel::threads() > 1
-            && element_count(root, PARALLEL_MIN_ELEMENTS) >= PARALLEL_MIN_ELEMENTS;
-        self.cascade_with(root, media, parallel)
+        self.cascade_sized(root, media, &HashMap::new())
     }
 
-    fn cascade_with(&self, root: &Node, media: &Media, parallel: bool) -> Cascade {
+    /// [`StyleEngine::cascade`] with the laid-out size of each query container (by element), so
+    /// `@container` rules apply where their container matches.
+    pub fn cascade_sized(&self, root: &Node, media: &Media, sizes: &HashMap<usize, ContainerBox>) -> Cascade {
+        let parallel = crate::parallel::threads() > 1
+            && element_count(root, PARALLEL_MIN_ELEMENTS) >= PARALLEL_MIN_ELEMENTS;
+        self.cascade_with(root, media, parallel, sizes)
+    }
+
+    /// Whether the stylesheets have any `@container` rule (a layout that changes a container's
+    /// size may then change the cascade).
+    pub fn has_container_rules(&self) -> bool {
+        fn scan(rules: &[Rule]) -> bool {
+            rules.iter().any(|rule| match rule {
+                Rule::AtRule(super::AtRule::Container { .. }) => true,
+                Rule::AtRule(super::AtRule::Media { rules, .. }) | Rule::AtRule(super::AtRule::Supports { rules, .. }) | Rule::AtRule(super::AtRule::Layer { rules, .. }) | Rule::AtRule(super::AtRule::Container { rules, .. }) => {
+                    scan(&rules.iter().map(|r| r.as_ref().clone()).collect::<Vec<_>>())
+                }
+                _ => false,
+            })
+        }
+        scan(self.stylesheet.rules())
+    }
+
+    fn cascade_with(&self, root: &Node, media: &Media, parallel: bool, sizes: &HashMap<usize, ContainerBox>) -> Cascade {
         let mut properties = Vec::new();
         collect_properties(&mut self.stylesheet.rules().iter(), media, &mut properties);
         let (universal, root_selector) = PROPERTY_SELECTORS.with(|selectors| selectors.clone());
-        let mut walk = Walk { media, index: RuleIndex::default(), order: 0, layers: Layers::default() };
+        let mut walk = Walk { media, index: RuleIndex::default(), order: 0, layers: Layers::default(), conditions: Vec::new() };
         // Registered properties' initial values sit below every layer.
         for (inherits, declaration) in &properties {
             let selector = if *inherits { &root_selector } else { &universal };
             walk.index.add(selector, std::slice::from_ref(declaration), 0, Some(0));
         }
         walk_rules(&mut self.stylesheet.rules().iter(), &mut walk, None);
-        let index = walk.index;
+        let mut index = walk.index;
+        index.sizes = sizes.clone();
+        index.containers = None;
         if super::super::script::profile::enabled() {
             let classes: usize = index.by_class.values().map(Vec::len).sum();
             let tags: usize = index.by_tag.values().map(Vec::len).sum();
@@ -747,12 +784,14 @@ fn cascade_node<'a>(node: &'a Node, ancestors: &mut Vec<&'a Node>, index: &RuleI
     if !matches!(node.node_type(), NodeType::Element { .. }) {
         return;
     }
-    cascade_element(node, ancestors, index, out);
-    ancestors.push(node);
-    for child in node.children() {
-        cascade_node(child, ancestors, index, out);
-    }
-    ancestors.pop();
+    crate::stack::grow(|| {
+        cascade_element(node, ancestors, index, out);
+        ancestors.push(node);
+        for child in node.children() {
+            cascade_node(child, ancestors, index, out);
+        }
+        ancestors.pop();
+    });
 }
 
 /// One element's winning declarations, and its `::before`/`::after` ones.
@@ -764,6 +803,11 @@ fn cascade_element(node: &Node, ancestors: &[&Node], index: &RuleIndex<'_>, out:
     let mut before: HashMap<String, (Rank, Declaration)> = HashMap::new();
     let mut after: HashMap<String, (Rank, Declaration)> = HashMap::new();
     for candidate in index.candidates(node, &tag_name.to_ascii_lowercase()) {
+        if let Some(conditions) = &candidate.containers {
+            if !conditions.iter().all(|condition| container_holds(condition, ancestors, &index.sizes)) {
+                continue;
+            }
+        }
         let s = &candidate.selector.specificity;
         let target = match candidate.pseudo.as_ref() {
             Some((pseudo, rest)) => {
@@ -806,6 +850,17 @@ fn cascade_element(node: &Node, ancestors: &[&Node], index: &RuleIndex<'_>, out:
     let mut own: Vec<(Rank, Declaration)> = winners.into_values().collect();
     own.sort_by_key(|(rank, _)| *rank);
     out.insert(node.id(), own.into_iter().map(|(_, d)| d).collect());
+}
+
+/// Whether a container condition holds for the nearest ancestor that is a matching container.
+fn container_holds(condition: &ContainerCondition, ancestors: &[&Node], sizes: &HashMap<usize, ContainerBox>) -> bool {
+    for ancestor in ancestors.iter().rev() {
+        let Some(size) = sizes.get(&ancestor.id()) else { continue };
+        if condition.name.is_none() || size.name == condition.name {
+            return container_query_holds(&condition.condition, size);
+        }
+    }
+    false
 }
 
 thread_local! {
@@ -1252,8 +1307,8 @@ mod pseudo_tests {
         .parse();
         let engine = StyleEngine::new(sheet);
         let media = Media { width: 800.0, height: 600.0 };
-        let serial = engine.cascade_with(&root, &media, false);
-        let parallel = engine.cascade_with(&root, &media, true);
+        let serial = engine.cascade_with(&root, &media, false, &HashMap::new());
+        let parallel = engine.cascade_with(&root, &media, true, &HashMap::new());
         assert!(serial.len() > 2000);
         assert_eq!(serial, parallel);
     }

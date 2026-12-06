@@ -385,21 +385,29 @@ mod liora_engine {
         document: Option<Rc<DocumentHost>>,
     }
 
+    impl ConsoleHost {
+    fn call_binding(&self, binding: u32, this: &Value, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
+        let started = super::profile::enabled().then(std::time::Instant::now);
+        let result = if binding >= super::web_host::FIRST {
+            super::web_host::call(&self.web, binding, args, heap)
+        } else {
+            self.document.as_ref().ok_or_else(|| Value::String("TypeError: document is unavailable".into()))?
+                .call(binding, this, args, heap)
+        };
+        if let Some(started) = started {
+            super::profile::record(binding, started.elapsed());
+            super::profile::report_if_due(super::profile::label);
+        }
+        result
+    }
+    }
+
     impl HostHooks for ConsoleHost {
         fn call(&self, binding: u32, this: &Value, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
-            let started = super::profile::enabled().then(std::time::Instant::now);
-            let result = if binding >= super::web_host::FIRST {
-                super::web_host::call(&self.web, binding, args, heap)
-            } else {
-                self.document.as_ref().ok_or_else(|| Value::String("TypeError: document is unavailable".into()))?
-                    .call(binding, this, args, heap)
-            };
-            if let Some(started) = started {
-                super::profile::record(binding, started.elapsed());
-                super::profile::report_if_due(super::profile::label);
-            }
-            result
+            // A host call can re-enter the script engine (a listener, a timer), so it may nest.
+            crate::stack::grow(|| self.call_binding(binding, this, args, heap))
         }
+
 
         fn print(&self, args: &[&str]) {
             let message = args.join(" ");
@@ -562,7 +570,53 @@ mod liora_engine {
         }
     }
 
-    impl ScriptEngine for LioraEngine {
+    impl LioraEngine {
+    fn run_script_on_stack(&mut self, source: &str, origin: &str) -> Result<(), String> {
+        // A stop the embedder asked for applies at once, not at the watchdog's next poll.
+        if self.watch.stopped() {
+            self.watch.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let host = ConsoleHost {
+            console: self.console.clone(),
+            web: Rc::clone(&self.web),
+            document: self.document.clone(),
+        };
+        // A realm runs page code on the interpreter only. Every script runs under the
+        // watchdog, so a runaway one is cancelled and named by its origin.
+        let started = std::time::Instant::now();
+        self.watch.begin();
+        // Named, so an error thrown by this script's code can be traced to its URL.
+        let result = self
+            .realm
+            .run_script_named(&host, origin, source)
+            .map_err(|e| format!("{}: {}", origin, plain(&e.to_string())));
+        if let Err(error) = &result {
+            if error.contains("cancel") {
+                self.report_cancel(origin);
+            }
+        }
+        self.watch.end();
+        let took = started.elapsed();
+        if super::profile::enabled() {
+            super::profile::record(super::profile::RUN, took);
+        }
+        if source.len() >= LARGE_SCRIPT {
+            // Under profiling, parsing alone is timed too (the script is parsed a second time for this).
+            let parse = if super::profile::enabled() {
+                let parsing = std::time::Instant::now();
+                let _ = liora::frontend::Parser::new(source).parse();
+                parsing.elapsed().as_millis()
+            } else {
+                0
+            };
+            log::info!(target: "javascript", "ran {origin} ({} KB) in {} ms, parse alone {} ms", source.len() / 1024, took.as_millis(), parse);
+        }
+        self.dispatch_rejections();
+        result
+    }
+}
+
+impl ScriptEngine for LioraEngine {
         fn set_interrupt_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
             // The realm sees the watchdog's flag, which also follows this embedder flag.
             self.watch.set_embedder(flag.clone());
@@ -584,48 +638,9 @@ mod liora_engine {
         }
 
         fn run_script(&mut self, source: &str, origin: &str) -> Result<(), String> {
-            // A stop the embedder asked for applies at once, not at the watchdog's next poll.
-            if self.watch.stopped() {
-                self.watch.flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            let host = ConsoleHost {
-                console: self.console.clone(),
-                web: Rc::clone(&self.web),
-                document: self.document.clone(),
-            };
-            // A realm runs page code on the interpreter only. Every script runs under the
-            // watchdog, so a runaway one is cancelled and named by its origin.
-            let started = std::time::Instant::now();
-            self.watch.begin();
-            // Named, so an error thrown by this script's code can be traced to its URL.
-            let result = self
-                .realm
-                .run_script_named(&host, origin, source)
-                .map_err(|e| format!("{}: {}", origin, plain(&e.to_string())));
-            if let Err(error) = &result {
-                if error.contains("cancel") {
-                    self.report_cancel(origin);
-                }
-            }
-            self.watch.end();
-            let took = started.elapsed();
-            if super::profile::enabled() {
-                super::profile::record(super::profile::RUN, took);
-            }
-            if source.len() >= LARGE_SCRIPT {
-                // Under profiling, parsing alone is timed too (the script is parsed a second time for this).
-                let parse = if super::profile::enabled() {
-                    let parsing = std::time::Instant::now();
-                    let _ = liora::frontend::Parser::new(source).parse();
-                    parsing.elapsed().as_millis()
-                } else {
-                    0
-                };
-                log::info!(target: "javascript", "ran {origin} ({} KB) in {} ms, parse alone {} ms", source.len() / 1024, took.as_millis(), parse);
-            }
-            self.dispatch_rejections();
-            result
+            crate::stack::grow(|| self.run_script_on_stack(source, origin))
         }
+
 
         fn module_requests(&mut self, source: &str) -> Option<Result<Vec<String>, String>> {
             Some(liora::realm::Realm::module_requests(source).map_err(|e| plain(&e.to_string())))

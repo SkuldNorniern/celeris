@@ -399,6 +399,7 @@ impl CssParser {
             "import" => self.parse_import_rule(),
             "layer" => self.parse_layer_rule(),
             "supports" => self.parse_conditional_group(|condition, rules| super::AtRule::Supports { condition, rules }),
+            "container" => self.parse_container_rule(),
             "property" => self.parse_property_rule(),
             _ => {
                 self.skip_at_rule();
@@ -466,6 +467,15 @@ impl CssParser {
         let condition = self.parse_prelude();
         let rules = self.parse_block_rules()?;
         Some(Rule::AtRule(make(condition, rules)))
+    }
+
+    /// `@container name (condition) { rules }`.
+    fn parse_container_rule(&mut self) -> Option<Rule> {
+        self.consume_whitespace();
+        let prelude = self.parse_prelude();
+        let (name, condition) = crate::css::container::split_prelude(&prelude);
+        let rules = self.parse_block_rules()?;
+        Some(Rule::AtRule(super::AtRule::Container { name, condition, rules }))
     }
 
     /// `@property --name { syntax; inherits; initial-value }`.

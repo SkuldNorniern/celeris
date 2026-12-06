@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 log = "0.4.22"
+stacker = "0.1"
 rustls = { version = "0.23.20", features = ["ring"] }
 tokio = { version = "1.40", features = ["full", "macros", "rt-multi-thread"] }
 tokio-rustls = "0.26.1"
@@ -13,7 +14,7 @@ webpki-roots = "0.26.7"
 flate2 = "1.0"
 # OS randomness for crypto.getRandomValues (already built for rustls).
 ring = "0.17"
-liora = { git = "https://github.com/SkuldNorniern/liora", rev = "cd177d0cc33543c9d617b5a911bf19aba3f87182", optional = true }
+liora = { git = "https://github.com/SkuldNorniern/liora", rev = "d8a408502ed540f0a55dc96729499879d4d8450b", optional = true }
 
 [features]
 default = ["liora"]

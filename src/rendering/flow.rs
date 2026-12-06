@@ -381,6 +381,10 @@ fn shift(item: &mut DisplayItem, dx: f32, dy: f32) {
 }
 
 fn flatten(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
+    crate::stack::grow(|| flatten_frag(frag, ox, oy, list));
+}
+
+fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     let (x, y) = (ox + frag.x, oy + frag.y);
     for item in &frag.decoration {
         let mut item = item.clone();
@@ -510,7 +514,7 @@ impl<'a> Context<'a> {
     /// Lays out an element box. `cb` is the containing block width (for
     /// percentages), `avail` the room for the margin box.
     fn layout_box(&self, node: &Node, style: &Style, cb: f32, avail: f32, sizing: Sizing, in_line: bool) -> Laid {
-        let mut laid = self.layout_box_contents(node, style, cb, avail, sizing, in_line);
+        let mut laid = crate::stack::grow(|| self.layout_box_contents(node, style, cb, avail, sizing, in_line));
         // Every rendered element has a box, whether or not it takes pointer input.
         laid.frag.element = Some(node.id());
         if style.visible && !style.no_pointer {

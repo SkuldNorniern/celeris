@@ -1,4 +1,5 @@
 mod css;
+mod stack;
 mod dom;
 mod html;
 pub mod image;
@@ -3504,6 +3505,35 @@ window.__log = log;
         assert!(browser.take_page_requests().iter().any(|r| matches!(r, super::PageRequest::OpenTab { url, .. } if url == "https://example.test/two")), "target=_blank opens a tab");
         browser.evaluate_script("document.getElementById('stopped').click();", "probe").unwrap();
         assert!(!browser.take_page_requests().iter().any(|r| matches!(r, super::PageRequest::Navigate { .. } | super::PageRequest::OpenTab { .. })), "a prevented click does not navigate");
+    }
+
+    #[tokio::test]
+    async fn container_queries_apply_to_the_laid_out_container_size() {
+        let html = r##"<html><head><style>
+#wrap { width: 500px; container-type: inline-size }
+#wrap.narrow { width: 200px }
+#card { width: 100px }
+@container (min-width: 400px) { #card { width: 200px } }
+@container (max-width: 300px) { #card { width: 50px } }
+#named { width: 500px; container-type: inline-size; container-name: side }
+#inner { width: 10px }
+@container side (400px <= width <= 800px) { #inner { width: 77px } }
+@container other (min-width: 0px) { #inner { width: 1px } }
+</style></head><body style="margin:0">
+<div id="wrap"><div id="card"></div></div>
+<div id="named"><div id="inner"></div></div>
+</body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/containers").await.unwrap();
+        let width_of = |browser: &super::Browser, id: &str| -> f32 {
+            let page = browser.page.as_ref().unwrap();
+            let root = page.root.borrow();
+            let node = super::element_with_id(&root, id).unwrap().id();
+            drop(root);
+            page.layout.element_box(node).unwrap()[2]
+        };
+        assert_eq!(width_of(&browser, "card"), 200.0, "a 500px container matches min-width: 400px");
+        assert_eq!(width_of(&browser, "inner"), 77.0, "the named query applies to the side container; the query for another name does not");
     }
 
     #[tokio::test]

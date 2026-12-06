@@ -34,6 +34,12 @@ pub enum AtRule {
         condition: String,
         rules: Vec<Box<Rule>>,
     },
+    /// `@container name (condition) { rules }`: applies where the nearest container matches.
+    Container {
+        name: Option<String>,
+        condition: String,
+        rules: Vec<Box<Rule>>,
+    },
     /// A cascade layer block; an empty name is an anonymous layer.
     Layer {
         name: String,
