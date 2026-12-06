@@ -141,6 +141,7 @@
     __celeris_click_prevented = false;
     __celeris_click_navigate = '';
     __celeris_click_target = 0;
+    __celeris_click_open = '';
     var start = pressTarget;
     pressTarget = null;
     var target = node ? document.__celeris_wrap(node) : null;
@@ -156,7 +157,11 @@
     if (click.defaultPrevented) return;
     __celeris_click_target = idOf(clickTarget);
     var link = linkOf(clickTarget);
-    if (link) __celeris_click_navigate = new URL(link.getAttribute('href'), location.href).href;
+    if (link) {
+      var href = new URL(link.getAttribute('href'), location.href).href;
+      if (opensNewTab(link.getAttribute('target'))) __celeris_click_open = href;
+      else __celeris_click_navigate = href;
+    }
   };
 
   // A press and release on one element: the convenience for a plain click.
@@ -276,6 +281,12 @@
   // back in __celeris_key_submit and __celeris_key_activate (node ids, 0 for none), and
   // __celeris_key_prevented says whether the page prevented the key event.
   var composing = null;
+
+  // Whether a link or form target names a window other than the current one.
+  function opensNewTab(target) {
+    var name = target === null ? '' : target.trim();
+    return name !== '' && ['_self', '_parent', '_top'].indexOf(name) < 0;
+  }
 
   function isTextField(element) {
     if (!element || element.nodeType !== 1 || isDisabled(element)) return false;

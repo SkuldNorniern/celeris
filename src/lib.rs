@@ -121,6 +121,28 @@ pub struct PressOutcome {
 }
 
 /// What a key event did on the page.
+/// Whether a link or form `target` names a window other than the current one (`_self`,
+/// `_parent` and `_top` keep the page's own navigation).
+fn opens_new_tab(target: Option<&str>) -> bool {
+    match target.map(|t| t.trim()) {
+        None | Some("") | Some("_self") | Some("_parent") | Some("_top") => false,
+        Some(_) => true,
+    }
+}
+
+/// The first `<link>` whose `rel` lists `icon`, with a usable `href`.
+fn icon_href(node: &dom::Node) -> Option<String> {
+    if node.is_element("link") {
+        let rel = node.get_attribute("rel").unwrap_or("").to_ascii_lowercase();
+        if rel.split_ascii_whitespace().any(|token| token == "icon") {
+            if let Some(href) = node.get_attribute("href").map(str::trim).filter(|h| !h.is_empty()) {
+                return Some(href.to_string());
+            }
+        }
+    }
+    node.children().iter().find_map(icon_href)
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct KeyOutcome {
     /// Whether a script prevented the key event's default action.
@@ -245,9 +267,8 @@ impl Browser {
             self.control_default(result.target);
         }
         let navigate = if result.prevented { None } else { result.navigate };
-        if let (Some(url), Some(page)) = (navigate.clone(), self.page.as_mut()) {
-            page.requests.push(PageRequest::Navigate { url, replace: false });
-        }
+        let open_tab = if result.prevented { None } else { result.open_tab };
+        self.queue_link_navigation(navigate.clone(), open_tab);
         ClickOutcome { node: Some(node), default_prevented: result.prevented, navigate }
     }
 
@@ -337,14 +358,15 @@ impl Browser {
                 return None;
             }
             let href = element.get_attribute("href")?.trim().to_string();
-            url::Url::parse_with_base(&href, url::Url::parse(&page.base_url).ok().as_ref()).ok().map(|url| url.to_string())
+            let url = url::Url::parse_with_base(&href, url::Url::parse(&page.base_url).ok().as_ref()).ok()?.to_string();
+            Some((url, opens_new_tab(element.get_attribute("target"))))
         });
         if !self.script.dispatch_event(node, "click") {
             return;
         }
         self.control_default(node);
-        if let (Some(url), Some(page)) = (navigate, self.page.as_mut()) {
-            page.requests.push(PageRequest::Navigate { url, replace: false });
+        if let (Some((url, new_tab)), Some(page)) = (navigate, self.page.as_mut()) {
+            page.requests.push(if new_tab { PageRequest::OpenTab { url, background: false } } else { PageRequest::Navigate { url, replace: false } });
         }
     }
 
@@ -616,9 +638,35 @@ impl Browser {
             .collect();
         url.set_search(&query.join("&"));
         url.set_hash("");
+        let new_tab = opens_new_tab(form_node.get_attribute("target"));
         drop(root);
-        page.requests.push(PageRequest::Navigate { url: url.to_string(), replace: false });
+        let url = url.to_string();
+        page.requests.push(if new_tab { PageRequest::OpenTab { url, background: false } } else { PageRequest::Navigate { url, replace: false } });
         true
+    }
+
+    /// Queues where a clicked link leads: this page, or a new tab for a target that names another window.
+    fn queue_link_navigation(&mut self, navigate: Option<String>, open_tab: Option<String>) {
+        let Some(page) = self.page.as_mut() else { return };
+        if let Some(url) = open_tab {
+            page.requests.push(PageRequest::OpenTab { url, background: false });
+        } else if let Some(url) = navigate {
+            page.requests.push(PageRequest::Navigate { url, replace: false });
+        }
+    }
+
+    /// Asks for the page's icon: its `<link rel="icon">` address, else `/favicon.ico`.
+    fn queue_favicon(&mut self) {
+        let Some(page) = self.page.as_mut() else { return };
+        let base = url::Url::parse(&page.base_url).ok();
+        let declared = {
+            let root = page.root.borrow();
+            icon_href(&root)
+        };
+        let href = declared.unwrap_or_else(|| "/favicon.ico".to_string());
+        if let Ok(url) = url::Url::parse_with_base(href.trim(), base.as_ref()) {
+            page.requests.push(PageRequest::Favicon { url: url.to_string() });
+        }
     }
 
     /// Navigates for a form that script asked to submit (`requestSubmit()` or
@@ -705,9 +753,8 @@ impl Browser {
             self.control_default(result.target);
         }
         let navigate = if result.prevented { None } else { result.navigate };
-        if let (Some(url), Some(page)) = (navigate.clone(), self.page.as_mut()) {
-            page.requests.push(PageRequest::Navigate { url, replace: false });
-        }
+        let open_tab = if result.prevented { None } else { result.open_tab };
+        self.queue_link_navigation(navigate.clone(), open_tab);
         ClickOutcome { node: Some(node), default_prevented: result.prevented, navigate }
     }
 
@@ -912,6 +959,7 @@ impl Browser {
             layout,
             child_frames: std::collections::HashMap::new(),
         });
+        self.queue_favicon();
         self.load_frames().await;
         let display_list = self.reflow().ok_or("No loaded document")?;
         self.renderer.paint(&display_list)?;
@@ -1926,7 +1974,7 @@ mod tests {
         let (x, y) = centre(&list, ids["a"]);
         let outcome = browser.click(x, y).await;
         assert_eq!(outcome.navigate.as_deref(), Some("https://example.test/a"), "inline link");
-        assert!(matches!(browser.take_page_requests().as_slice(), [super::PageRequest::Navigate { url, .. }] if url == "https://example.test/a"));
+        assert!(matches!(without_favicon(browser.take_page_requests()).as_slice(), [super::PageRequest::Navigate { url, .. }] if url == "https://example.test/a"));
         let events = logs(&rx);
         assert_eq!(events, ["doc mousedown a", "doc mouseup a", "doc click a"]);
 
@@ -1949,7 +1997,7 @@ mod tests {
         let outcome = browser.click(x, y).await;
         assert!(outcome.default_prevented);
         assert_eq!(outcome.navigate, None, "a prevented click does not follow the link");
-        assert!(browser.take_page_requests().is_empty());
+        assert!(without_favicon(browser.take_page_requests()).is_empty());
         assert!(logs(&rx).contains(&"p prevented".to_string()));
     }
 
@@ -2015,7 +2063,7 @@ mod tests {
         assert_eq!(outcome.navigate, None, "the page itself does not navigate");
         let after: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
         assert!(after.contains(&format!("frame at {base}/dir/next")), "{after:?}");
-        assert!(browser.take_page_requests().is_empty());
+        assert!(without_favicon(browser.take_page_requests()).is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2564,7 +2612,7 @@ mod tests {
         let frame = browser.reflow().unwrap();
         assert!(frame.items().iter().any(|item| matches!(item, DisplayItem::Control { value, .. } if value == "rust 브라우저")));
         assert!(browser.activate(submit));
-        let requests = browser.take_page_requests();
+        let requests = without_favicon(browser.take_page_requests());
         assert!(matches!(requests.as_slice(), [super::PageRequest::Navigate { url, replace: false }]
             if url == "https://fixture.invalid/search?q=rust+%EB%B8%8C%EB%9D%BC%EC%9A%B0%EC%A0%80&safe=1&lang=ko&go=Find"), "{requests:?}");
     }
@@ -3079,6 +3127,65 @@ document.getElementById('b').addEventListener('click', function () { console.log
         assert_eq!(up.navigate, None, "a release elsewhere shares only the body with the press");
         let clicks: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
         assert!(!clicks.contains(&"b click".to_string()), "the button gets no click: {clicks:?}");
+    }
+
+    #[tokio::test]
+    async fn new_tabs_and_favicons_reach_the_requests() {
+        let html = r##"<html><head><link rel="shortcut icon" href="/icons/app.png"></head><body style="margin:0">
+<a id="blank" href="/blank" target="_blank" style="display:block;width:100px;height:20px">blank</a>
+<a id="same" href="/same" style="display:block;width:100px;height:20px">same</a>
+<form id="f" action="/tab" target="_blank"><button id="go" type="submit" style="display:block;width:100px;height:20px">Go</button></form>
+<script>
+window.__opened = window.open('/popup', 'other');
+</script></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/tabs").await.unwrap();
+        let requests = browser.take_page_requests();
+        assert!(
+            requests.iter().any(|r| matches!(r, super::PageRequest::Favicon { url } if url == "https://example.test/icons/app.png")),
+            "the declared icon is requested: {requests:?}"
+        );
+
+        assert!(requests.iter().any(|r| matches!(r, super::PageRequest::OpenTab { url, .. } if url == "https://example.test/popup")), "window.open(url, name) opens a tab: {requests:?}");
+
+        click_element(&mut browser, "blank").await;
+        let requests = browser.take_page_requests();
+        assert!(
+            requests.iter().any(|r| matches!(r, super::PageRequest::OpenTab { url, .. } if url == "https://example.test/blank")),
+            "a link with target=_blank opens a tab: {requests:?}"
+        );
+
+        click_element(&mut browser, "same").await;
+        let requests = browser.take_page_requests();
+        assert!(
+            requests.iter().any(|r| matches!(r, super::PageRequest::Navigate { url, .. } if url == "https://example.test/same")),
+            "a plain link navigates: {requests:?}"
+        );
+
+        click_element(&mut browser, "go").await;
+        let requests = browser.take_page_requests();
+        assert!(
+            requests.iter().any(|r| matches!(r, super::PageRequest::OpenTab { url, .. } if url.starts_with("https://example.test/tab"))),
+            "a form with target=_blank opens a tab: {requests:?}"
+        );
+
+        let opened = browser.evaluate_script("window.__opened && window.__opened.name", "probe");
+        assert!(opened.is_ok(), "window.open returned a window-like object");
+    }
+
+    #[tokio::test]
+    async fn a_page_without_an_icon_link_asks_for_favicon_ico() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html("<html><body>x</body></html>", "https://example.test/plain").await.unwrap();
+        let requests = browser.take_page_requests();
+        assert!(
+            requests.iter().any(|r| matches!(r, super::PageRequest::Favicon { url } if url == "https://example.test/favicon.ico")),
+            "the default icon is requested: {requests:?}"
+        );
+    }
+
+    fn without_favicon(requests: Vec<super::PageRequest>) -> Vec<super::PageRequest> {
+        requests.into_iter().filter(|r| !matches!(r, super::PageRequest::Favicon { .. })).collect()
     }
 
     fn page_log(browser: &mut super::Browser, rx: &std::sync::mpsc::Receiver<(String, String)>, script: &str) -> Vec<String> {

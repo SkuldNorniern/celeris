@@ -70,6 +70,8 @@ const DYNAMIC_MODULE: u32 = FIRST + 46;
 /// `__celeris_module_requests(text)`: the specifiers a module imports, one per line.
 const MODULE_REQUESTS: u32 = FIRST + 47;
 /// Bytes as hex text, and hex text as bytes, natively (no per-byte page loops).
+const OPEN_TAB: u32 = FIRST + 48;
+const FAVICON: u32 = FIRST + 49;
 const HEX_ENCODE: u32 = FIRST + 38;
 const HEX_DECODE: u32 = FIRST + 39;
 const LATIN1_DECODE: u32 = FIRST + 40;
@@ -249,6 +251,8 @@ pub(super) fn install(realm: &mut Realm) {
         (NAVIGATE, "__celeris_navigate", 2),
         (URL_CHANGED, "__celeris_url_changed", 2),
         (TRAVERSE, "__celeris_traverse", 1),
+        (OPEN_TAB, "__celeris_open_tab", 2),
+        (FAVICON, "__celeris_favicon", 1),
         (COOKIE_GET, "__celeris_cookie_get", 1),
         (COOKIE_SET, "__celeris_cookie_set", 2),
         (UTF8_ENCODE, "__celeris_utf8_encode", 1),
@@ -502,6 +506,17 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             let replace = matches!(args.get(1), Some(Value::Bool(true)));
             let request = if binding == NAVIGATE { PageRequest::Navigate { url, replace } } else { PageRequest::UrlChanged { url, replace } };
             host.requests.borrow_mut().push(request);
+            Ok(Value::Undefined)
+        }
+        OPEN_TAB => {
+            let url = text(0).unwrap_or_default();
+            let background = matches!(args.get(1), Some(Value::Bool(true)));
+            host.requests.borrow_mut().push(PageRequest::OpenTab { url, background });
+            Ok(Value::Undefined)
+        }
+        FAVICON => {
+            let url = text(0).unwrap_or_default();
+            host.requests.borrow_mut().push(PageRequest::Favicon { url });
             Ok(Value::Undefined)
         }
         TRAVERSE => {

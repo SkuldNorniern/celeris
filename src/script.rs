@@ -42,6 +42,8 @@ pub struct PointerOutcome {
     pub navigate: Option<String>,
     /// The node the click fired on (its default action runs there); 0 when no click fired.
     pub target: usize,
+    /// The address a link the click was on leads to in a new tab, when it was not prevented.
+    pub open_tab: Option<String>,
 }
 
 /// Something a page asked of the browser it runs in.
@@ -56,6 +58,11 @@ pub enum PageRequest {
     /// Move through session history by `delta` entries beyond the ones
     /// this document created (`history.back()` to the previous page).
     Traverse { delta: i32 },
+    /// Open `url` in a new tab: `window.open`, or a link or form whose `target` names a
+    /// window other than the current one. `background` asks that the tab not take focus.
+    OpenTab { url: String, background: bool },
+    /// The page's icon: the address of its `<link rel="icon">`, or `/favicon.ico`.
+    Favicon { url: String },
 }
 
 pub trait ScriptEngine {
@@ -350,7 +357,11 @@ mod liora_engine {
             Value::Int(n) if n > 0 => n as usize,
             _ => 0,
         };
-        super::PointerOutcome { prevented, navigate, target }
+        let open_tab = match realm.get_global("__celeris_click_open") {
+            Value::String(url) if !url.is_empty() => Some(url),
+            _ => None,
+        };
+        super::PointerOutcome { prevented, navigate, target, open_tab }
     }
 
     fn page_realm() -> Realm {

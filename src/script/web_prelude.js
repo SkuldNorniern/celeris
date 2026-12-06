@@ -430,7 +430,23 @@
   window.alert = function (message) { console.log('alert: ' + message); };
   window.confirm = function () { return false; };
   window.prompt = function () { return null; };
-  window.open = function () { return null; };
+  // window.open: a window name other than _self, _parent and _top opens a new tab (the host
+  // is asked for it). The return value is a small stand-in that takes the calls pages make.
+  window.open = function (url, target) {
+    var href = url === undefined || url === '' ? 'about:blank' : new URL(String(url), location.href).href;
+    var name = target === undefined ? '_blank' : String(target);
+    if (name === '_self' || name === '_parent' || name === '_top') {
+      __celeris_navigate(href, false);
+      return window;
+    }
+    __celeris_open_tab(href, false);
+    var proxy = {
+      closed: false, opener: window, name: name, location: { href: href },
+      focus: function () {}, blur: function () {}, postMessage: function () {},
+      close: function () { proxy.closed = true; }
+    };
+    return proxy;
+  };
   window.close = function () {};
   window.stop = function () {};
   window.postMessage = function (data) {
