@@ -510,6 +510,18 @@ impl Browser {
         }
     }
 
+    /// The document's scroll offset (x, y) in page pixels.
+    pub fn scroll_offset(&self) -> (f32, f32) {
+        self.page.as_ref().map(|page| page.layout.scroll()).unwrap_or((0.0, 0.0))
+    }
+
+    /// Scrolls the document to (x, y) in page pixels, kept within the page.
+    pub fn scroll_to(&mut self, x: f32, y: f32) {
+        if let Some(page) = self.page.as_ref() {
+            page.layout.set_scroll(x, y);
+        }
+    }
+
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
     }
@@ -622,6 +634,15 @@ impl Browser {
             }
             self.run_inserted_scripts(&shared_dom_root, base_uri.as_ref(), &mut prefetch).await;
             self.script.run_tasks();
+        }
+
+        // A URL with a fragment opens at the element of that id, as a browser does.
+        let fragment = url::Url::parse(base_url).ok().and_then(|u| u.fragment().map(str::to_string));
+        if let Some(fragment) = fragment.filter(|f| !f.is_empty()) {
+            let target = element_with_id(&shared_dom_root.borrow(), &fragment).map(|n| n.id());
+            if let Some([_, top, _, _]) = target.and_then(|id| layout.element_box(id)) {
+                layout.set_scroll(0.0, top);
+            }
         }
 
         // Use the shared DOM root for rendering (may have been modified by JS)
@@ -2622,6 +2643,42 @@ document.getElementById('pd').addEventListener('mousedown', function (e) { e.pre
         browser.evaluate_script("console.log('active ' + document.activeElement.id);", "probe").unwrap();
         let after = messages(&rx);
         assert_eq!(before.last(), after.last(), "a prevented mousedown must not move focus");
+    }
+
+    #[tokio::test]
+    async fn the_document_scrolls_with_scroll_to_scroll_by_into_view_and_fragments() {
+        let html = r##"<html><body style="margin:0">
+<div style="height:2000px">top</div>
+<div id="target" style="height:50px">T</div>
+<div style="height:3000px"></div>
+<script>
+console.log('start ' + window.scrollY + ' ' + window.pageYOffset);
+</script></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.set_viewport_size(800, 600);
+        browser.load_html(html, "https://example.test/page").await.unwrap();
+        let messages = |rx: &std::sync::mpsc::Receiver<(String, String)>| rx.try_iter().map(|(_, m)| m).collect::<Vec<_>>();
+        let started = messages(&rx);
+        assert!(started.contains(&"start 0 0".to_string()), "{started:?}");
+
+        browser.evaluate_script("window.scrollTo(0, 300); console.log('to ' + window.scrollY);", "probe").unwrap();
+        assert_eq!(browser.scroll_offset(), (0.0, 300.0));
+        browser.evaluate_script("window.scrollBy(0, 50); console.log('by ' + window.scrollY);", "probe").unwrap();
+        let after_by = messages(&rx);
+        assert!(after_by.contains(&"to 300".to_string()), "{after_by:?}");
+        assert!(after_by.contains(&"by 350".to_string()), "{after_by:?}");
+
+        browser.evaluate_script("document.getElementById('target').scrollIntoView(); console.log('into ' + window.scrollY);", "probe").unwrap();
+        assert!(messages(&rx).contains(&"into 2000".to_string()));
+        assert_eq!(browser.scroll_offset().1, 2000.0);
+
+        browser.scroll_to(0.0, 99999.0);
+        assert!(browser.scroll_offset().1 < 99999.0, "scrolling clamps to the page");
+
+        browser.load_html(html, "https://example.test/page#target").await.unwrap();
+        assert_eq!(browser.scroll_offset().1, 2000.0, "a fragment opens at its element");
     }
 
     #[tokio::test]

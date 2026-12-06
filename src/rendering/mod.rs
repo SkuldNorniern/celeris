@@ -308,6 +308,8 @@ pub struct LayoutService {
     sheets: std::cell::RefCell<Vec<SheetEntry>>,
     /// The text of the stylesheet links inserted after load, by element.
     link_texts: std::cell::RefCell<std::collections::HashMap<usize, String>>,
+    /// The document's scroll offset, in page pixels, kept within the page.
+    scroll: std::cell::Cell<(f32, f32)>,
     /// The rules adopted sheets add, after the page's own.
     adopted: std::cell::RefCell<Vec<crate::css::rules::Rule>>,
 }
@@ -382,6 +384,7 @@ impl LayoutService {
             cascade: std::cell::RefCell::new(Default::default()),
             sheets: std::cell::RefCell::new(Vec::new()),
             link_texts: std::cell::RefCell::new(std::collections::HashMap::new()),
+            scroll: std::cell::Cell::new((0.0, 0.0)),
             adopted: std::cell::RefCell::new(Vec::new()),
         })
     }
@@ -473,6 +476,29 @@ impl LayoutService {
             crate::script::profile::record(crate::script::profile::DIRTY, std::time::Duration::ZERO);
         }
         self.dirty.set(true);
+    }
+
+    /// The document's scroll offset (x, y) in page pixels.
+    pub fn scroll(&self) -> (f32, f32) {
+        self.scroll.get()
+    }
+
+    /// Scrolls the document to (x, y), kept within the page: the offset stays at or
+    /// after the top-left and no further than the page's height past the viewport.
+    pub fn set_scroll(&self, x: f32, y: f32) {
+        if self.dirty.get() || self.current.borrow().is_none() {
+            self.relayout();
+        }
+        let (width, height) = self.viewport.get();
+        let content = self
+            .current
+            .borrow()
+            .as_ref()
+            .map(|list| list.element_boxes().iter().map(|(_, [_, top, _, h])| top + h).fold(0.0f32, f32::max))
+            .unwrap_or(0.0);
+        let max_y = (content - height as f32).max(0.0);
+        let max_x = (width as f32).max(0.0);
+        self.scroll.set((x.clamp(0.0, max_x), y.clamp(0.0, max_y)));
     }
 
     pub fn set_viewport(&self, width: u32, height: u32) {

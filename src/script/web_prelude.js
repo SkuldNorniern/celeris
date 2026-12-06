@@ -417,8 +417,6 @@
   window.outerWidth = viewportWidth;
   window.outerHeight = viewportHeight;
   window.devicePixelRatio = 1;
-  window.scrollX = window.pageXOffset = 0;
-  window.scrollY = window.pageYOffset = 0;
   window.screenX = window.screenLeft = 0;
   window.screenY = window.screenTop = 0;
   window.screen = {
@@ -427,7 +425,6 @@
     orientation: { type: 'landscape-primary', angle: 0, addEventListener: function () {}, removeEventListener: function () {} }
   };
   window.visualViewport = { width: viewportWidth, height: viewportHeight, scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0, addEventListener: function () {}, removeEventListener: function () {} };
-  window.scrollTo = window.scroll = window.scrollBy = function () {};
   window.focus = window.blur = function () {};
   window.print = function () {};
   window.alert = function (message) { console.log('alert: ' + message); };
