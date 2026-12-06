@@ -319,13 +319,30 @@
     get: function () {
       var names = this.getAttributeNames();
       var map = { length: names.length };
+      var list = [];
       for (var i = 0; i < names.length; i++) {
         var value = this.getAttribute(names[i]);
         var attr = { name: names[i], localName: names[i], nodeName: names[i], nodeValue: value, value: value, specified: true, nodeType: 2 };
+        list.push(attr);
         map[i] = attr;
-        map[names[i]] = attr;
+        if (!(names[i] in map)) map[names[i]] = attr;
       }
+      Object.defineProperty(map, 'item', { value: function (index) { return list[index] || null; } });
+      Object.defineProperty(map, 'getNamedItem', {
+        value: function (name) {
+          for (var j = 0; j < list.length; j++) if (list[j].name === name) return list[j];
+          return null;
+        }
+      });
       return map;
     }
   });
+
+  // Nodes live in one document here, so importing and adopting keep the node as it is.
+  if (typeof document.importNode !== 'function') {
+    document.importNode = function (node, deep) { return node.cloneNode(!!deep); };
+  }
+  if (typeof document.adoptNode !== 'function') {
+    document.adoptNode = function (node) { return node; };
+  }
 })();
