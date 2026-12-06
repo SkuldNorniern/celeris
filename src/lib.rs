@@ -3489,6 +3489,24 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn element_click_follows_links() {
+        let html = r##"<html><body>
+<a id="plain" href="/one">one</a><a id="tab" href="/two" target="_blank">two</a>
+<a id="stopped" href="/three">three</a>
+<script>document.getElementById('stopped').addEventListener('click', function (e) { e.preventDefault(); });</script>
+</body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/clicks").await.unwrap();
+        browser.take_page_requests();
+        browser.evaluate_script("document.getElementById('plain').click();", "probe").unwrap();
+        assert!(browser.take_page_requests().iter().any(|r| matches!(r, super::PageRequest::Navigate { url, .. } if url == "https://example.test/one")), "a link's click() navigates");
+        browser.evaluate_script("document.getElementById('tab').click();", "probe").unwrap();
+        assert!(browser.take_page_requests().iter().any(|r| matches!(r, super::PageRequest::OpenTab { url, .. } if url == "https://example.test/two")), "target=_blank opens a tab");
+        browser.evaluate_script("document.getElementById('stopped').click();", "probe").unwrap();
+        assert!(!browser.take_page_requests().iter().any(|r| matches!(r, super::PageRequest::Navigate { .. } | super::PageRequest::OpenTab { .. })), "a prevented click does not navigate");
+    }
+
+    #[tokio::test]
     async fn query_lists_have_item() {
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         browser.load_html("<html><body><p id=\"a\"></p><p id=\"b\"></p></body></html>", "https://example.test/item").await.unwrap();

@@ -291,8 +291,17 @@
 
   // element.click(): a click event on the element. Its activation behavior (following a
   // link, toggling a checkbox) is not run from script yet.
+  // element.click(): a click event, and a link the element is in follows its href (or opens a tab)
+  // unless the click was prevented, as a click from the pointer does.
   elementProto.click = function () {
-    if (!isDisabled(this)) mouseEvent('click', this, 0, 0, 0, 1, true);
+    if (isDisabled(this)) return;
+    var event = mouseEvent('click', this, 0, 0, 0, 1, true);
+    if (event.defaultPrevented) return;
+    var link = linkOf(this);
+    if (!link) return;
+    var href = new URL(link.getAttribute('href'), location.href).href;
+    if (opensNewTab(link.getAttribute('target'))) __celeris_open_tab(href, false);
+    else __celeris_navigate(href, false);
   };
   elementProto.blur = function () {
     if (focused === this) setFocus(null);
