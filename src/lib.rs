@@ -3472,6 +3472,23 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn document_base_uri_resolves_relative_urls() {
+        let html = r##"<html><head><base href="/sub/"></head><body></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/page").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let seen = page_log(&mut browser, &rx, "console.log(document.baseURI + ' ' + new URL('x', document.baseURI).href);");
+        assert_eq!(seen, ["https://example.test/sub/ https://example.test/sub/x"], "baseURI follows the <base> element");
+        let mut plain = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        plain.load_html("<html><body></body></html>", "https://example.test/page").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        plain.set_console_log_sender(tx);
+        let seen = page_log(&mut plain, &rx, "console.log(document.baseURI);");
+        assert_eq!(seen, ["https://example.test/page"]);
+    }
+
+    #[tokio::test]
     async fn query_lists_have_item() {
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         browser.load_html("<html><body><p id=\"a\"></p><p id=\"b\"></p></body></html>", "https://example.test/item").await.unwrap();

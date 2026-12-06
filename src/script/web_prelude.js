@@ -194,6 +194,16 @@
     document.documentURI = current.href;
   }
 
+  // document.baseURI: the page's address, or the first <base href> resolved against it.
+  Object.defineProperty(document, 'baseURI', {
+    configurable: true,
+    get: function () {
+      var base = document.querySelector('base[href]');
+      var href = base ? base.getAttribute('href') : '';
+      try { return new URL(href, current.href).href; } catch (e) { return current.href; }
+    }
+  });
+
   function navigate(target, replace) {
     var next;
     try { next = new URL(String(target), current.href); } catch (e) {
