@@ -92,22 +92,28 @@
     publish();
   }
 
-  function pointerEvent(type, target, x, y, buttons, detail, bubbles) {
+  // Buttons as the DOM numbers them (0 primary, 1 middle, 2 secondary) and the bit each
+  // holds in `buttons`.
+  function buttonBit(button) {
+    return button === 1 ? 4 : button === 2 ? 2 : 1;
+  }
+
+  function pointerEvent(type, target, x, y, buttons, detail, bubbles, button) {
     var event = new PointerEvent(type, {
       bubbles: bubbles, cancelable: bubbles,
       clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y,
-      button: 0, buttons: buttons, detail: detail, view: window,
+      button: button || 0, buttons: buttons, detail: detail, view: window,
       pointerId: 1, pointerType: 'mouse', isPrimary: true,
     });
     target.dispatchEvent(event);
     return event;
   }
 
-  function mouseEvent(type, target, x, y, buttons, detail, bubbles) {
+  function mouseEvent(type, target, x, y, buttons, detail, bubbles, button) {
     var event = new MouseEvent(type, {
       bubbles: bubbles, cancelable: bubbles,
       clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y,
-      button: 0, buttons: buttons, detail: detail, view: window,
+      button: button || 0, buttons: buttons, detail: detail, view: window,
     });
     target.dispatchEvent(event);
     return event;
@@ -118,17 +124,18 @@
   // the click when it lands on the press's element or a related one.
   var pressTarget = null;
 
-  window.__celeris_pointer_down = function (node, x, y) {
+  window.__celeris_pointer_down = function (node, x, y, button) {
     __celeris_pointer_prevented = false;
     pressTarget = null;
     var target = node ? document.__celeris_wrap(node) : null;
     if (!target || isDisabled(target)) return;
+    var b = button | 0;
     pressTarget = target;
     pressed = target;
     keyboardFocus = false;
     publish();
-    pointerEvent('pointerdown', target, x, y, 1, 1, true);
-    var pressedMouse = mouseEvent('mousedown', target, x, y, 1, 1, true);
+    pointerEvent('pointerdown', target, x, y, buttonBit(b), 1, true, b);
+    var pressedMouse = mouseEvent('mousedown', target, x, y, buttonBit(b), 1, true, b);
     __celeris_pointer_prevented = pressedMouse.defaultPrevented;
     if (!pressedMouse.defaultPrevented) setFocus(focusTargetOf(target));
   };
@@ -137,7 +144,7 @@
   // click fires on the nearest common ancestor of the press and release elements. The results
   // are in __celeris_click_prevented, __celeris_click_navigate (a link's address, when not
   // prevented) and __celeris_click_target (the click's node id, 0 when no click fired).
-  window.__celeris_pointer_up = function (node, x, y) {
+  window.__celeris_pointer_up = function (node, x, y, button) {
     __celeris_click_prevented = false;
     __celeris_click_navigate = '';
     __celeris_click_target = 0;
@@ -148,11 +155,17 @@
     pressed = null;
     publish();
     if (!target) return;
-    pointerEvent('pointerup', target, x, y, 0, 1, true);
-    mouseEvent('mouseup', target, x, y, 0, 1, true);
+    var b = button | 0;
+    pointerEvent('pointerup', target, x, y, 0, 1, true, b);
+    mouseEvent('mouseup', target, x, y, 0, 1, true, b);
     var clickTarget = start ? commonAncestor(start, target) : null;
     if (!clickTarget || isDisabled(clickTarget)) return;
-    var click = mouseEvent('click', clickTarget, x, y, 0, 1, true);
+    // Only the primary button clicks; the others send auxclick, which has no default action.
+    if (b !== 0) {
+      mouseEvent('auxclick', clickTarget, x, y, 0, 1, true, b);
+      return;
+    }
+    var click = mouseEvent('click', clickTarget, x, y, 0, 1, true, 0);
     __celeris_click_prevented = click.defaultPrevented;
     if (click.defaultPrevented) return;
     __celeris_click_target = idOf(clickTarget);
@@ -166,8 +179,22 @@
 
   // A press and release on one element: the convenience for a plain click.
   window.__celeris_click = function (node, x, y) {
-    window.__celeris_pointer_down(node, x, y);
-    window.__celeris_pointer_up(node, x, y);
+    window.__celeris_pointer_down(node, x, y, 0);
+    window.__celeris_pointer_up(node, x, y, 0);
+  };
+
+  // The context menu request: a cancelable contextmenu MouseEvent (button 2) at the target.
+  // __celeris_context_prevented reports whether the page cancelled it, and
+  // __celeris_context_link is the absolute address of the nearest link ('' when none).
+  window.__celeris_context_menu = function (node, x, y) {
+    __celeris_context_prevented = false;
+    __celeris_context_link = '';
+    var target = node ? document.__celeris_wrap(node) : null;
+    if (!target) return;
+    var event = mouseEvent('contextmenu', target, x, y, 2, 1, true, 2);
+    __celeris_context_prevented = event.defaultPrevented;
+    var link = linkOf(target);
+    if (link) __celeris_context_link = new URL(link.getAttribute('href'), location.href).href;
   };
 
   // The nearest element that is `a` or contains it and also contains `b`, or null.

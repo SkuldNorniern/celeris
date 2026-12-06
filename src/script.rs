@@ -106,14 +106,20 @@ pub trait ScriptEngine {
 
     /// Presses the pointer on DOM node `node` at page point `(x, y)`: pointerdown and
     /// mousedown fire. Returns whether mousedown was prevented.
-    fn dispatch_pointer_down(&mut self, _node: u32, _x: f32, _y: f32) -> bool {
+    fn dispatch_pointer_down(&mut self, _node: u32, _x: f32, _y: f32, _button: u8) -> bool {
         false
     }
 
     /// Releases the pointer on `node`: pointerup and mouseup fire, then click on the common
     /// ancestor of the press and release elements when the press began on a related one.
-    fn dispatch_pointer_up(&mut self, _node: u32, _x: f32, _y: f32) -> PointerOutcome {
+    fn dispatch_pointer_up(&mut self, _node: u32, _x: f32, _y: f32, _button: u8) -> PointerOutcome {
         PointerOutcome::default()
+    }
+
+    /// Fires contextmenu at `node`: whether the page cancelled it, and the absolute address of the
+    /// nearest link.
+    fn dispatch_context_menu(&mut self, _node: u32, _x: f32, _y: f32) -> (bool, Option<String>) {
+        (false, None)
     }
 
     /// Marks this engine as an iframe's: its page sees a parent window.
@@ -678,18 +684,30 @@ mod liora_engine {
             pointer_outcome(&self.realm)
         }
 
-        fn dispatch_pointer_down(&mut self, node: u32, x: f32, y: f32) -> bool {
-            if self.run_script(&format!("__celeris_pointer_down({node}, {x}, {y});"), "pointer down").is_err() {
+        fn dispatch_pointer_down(&mut self, node: u32, x: f32, y: f32, button: u8) -> bool {
+            if self.run_script(&format!("__celeris_pointer_down({node}, {x}, {y}, {button});"), "pointer down").is_err() {
                 return false;
             }
             self.realm.get_global("__celeris_pointer_prevented") == Value::Bool(true)
         }
 
-        fn dispatch_pointer_up(&mut self, node: u32, x: f32, y: f32) -> super::PointerOutcome {
-            if self.run_script(&format!("__celeris_pointer_up({node}, {x}, {y});"), "pointer up").is_err() {
+        fn dispatch_pointer_up(&mut self, node: u32, x: f32, y: f32, button: u8) -> super::PointerOutcome {
+            if self.run_script(&format!("__celeris_pointer_up({node}, {x}, {y}, {button});"), "pointer up").is_err() {
                 return super::PointerOutcome::default();
             }
             pointer_outcome(&self.realm)
+        }
+
+        fn dispatch_context_menu(&mut self, node: u32, x: f32, y: f32) -> (bool, Option<String>) {
+            if self.run_script(&format!("__celeris_context_menu({node}, {x}, {y});"), "context menu").is_err() {
+                return (false, None);
+            }
+            let prevented = self.realm.get_global("__celeris_context_prevented") == Value::Bool(true);
+            let link = match self.realm.get_global("__celeris_context_link") {
+                Value::String(url) if !url.is_empty() => Some(url),
+                _ => None,
+            };
+            (prevented, link)
         }
 
         fn take_frame_messages(&mut self) -> Vec<(u32, String)> {

@@ -98,6 +98,14 @@ impl Fetcher {
     }
 }
 
+/// What a context-menu request did: whether the page cancelled it, and the absolute address of the
+/// nearest link under the pointer, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextMenuOutcome {
+    pub prevented: bool,
+    pub link: Option<String>,
+}
+
 /// The loaded document stays owned by the browser after its first frame.
 /// What a click on the page did.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -810,8 +818,23 @@ impl Browser {
     /// Pair it with [`Browser::pointer_up`], which sends the click. [`Browser::click`] is the
     /// same press and release at one point.
     pub fn pointer_down(&mut self, x: f32, y: f32) -> PressOutcome {
+        self.pointer_down_button(x, y, 0)
+    }
+
+    /// [`Browser::pointer_down`] for the given button: 0 primary, 1 middle, 2 secondary.
+    /// Its mousedown and pointerdown carry `button` and `buttons`.
+    pub fn pointer_down_button(&mut self, x: f32, y: f32, button: u8) -> PressOutcome {
         let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
-        PressOutcome { prevented: self.script.dispatch_pointer_down(node as u32, x, y) }
+        PressOutcome { prevented: self.script.dispatch_pointer_down(node as u32, x, y, button) }
+    }
+
+    /// Opens the context menu at `(x, y)`: fires a cancelable contextmenu event at the element
+    /// there. The page draws no menu itself; `link` is the absolute address of the nearest
+    /// link, for the embedder's menu.
+    pub fn context_menu(&mut self, x: f32, y: f32) -> ContextMenuOutcome {
+        let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
+        let (prevented, link) = self.script.dispatch_context_menu(node as u32, x, y);
+        ContextMenuOutcome { prevented, link }
     }
 
     /// The button went up at `(x, y)`: `:active` ends, pointerup and mouseup fire on the element
@@ -819,8 +842,14 @@ impl Browser {
     /// (on their nearest common ancestor). The click's default action runs unless prevented.
     /// Reports the click's outcome like [`Browser::click`] does.
     pub fn pointer_up(&mut self, x: f32, y: f32) -> ClickOutcome {
+        self.pointer_up_button(x, y, 0)
+    }
+
+    /// [`Browser::pointer_up`] for the given button. Only the primary button clicks; another
+    /// button's release sends auxclick instead, and its outcome has no navigation or target.
+    pub fn pointer_up_button(&mut self, x: f32, y: f32, button: u8) -> ClickOutcome {
         let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
-        let result = self.script.dispatch_pointer_up(node as u32, x, y);
+        let result = self.script.dispatch_pointer_up(node as u32, x, y, button);
         if !result.prevented && result.target != 0 {
             self.control_default(result.target);
         }
@@ -3399,6 +3428,43 @@ document.getElementById('b').addEventListener('click', function () { console.log
     fn fetcher_is_send_clone_and_sync() {
         fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
         assert_send_sync_clone::<super::Fetcher>();
+    }
+
+    #[tokio::test]
+    async fn buttons_and_context_menus_reach_the_page() {
+        let html = r##"<html><body style="margin:0"><a id="l" href="/menu" style="display:block;width:100px;height:20px">link</a>
+<div id="d" style="width:100px;height:20px"></div>
+<script>
+var log = [];
+document.addEventListener('mousedown', function (e) { log.push('down' + e.button + '/' + e.buttons); });
+document.addEventListener('mouseup', function (e) { log.push('up' + e.button + '/' + e.buttons); });
+document.addEventListener('click', function (e) { log.push('click' + e.button); });
+document.addEventListener('auxclick', function (e) { log.push('aux' + e.button); });
+document.addEventListener('contextmenu', function (e) { log.push('menu' + e.button + '/' + e.buttons); if (e.target.id === 'd') e.preventDefault(); });
+window.__log = log;
+</script></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/buttons").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let (x, y) = center_of(&mut browser, "l");
+
+        browser.pointer_down_button(x, y, 1);
+        let up = browser.pointer_up_button(x, y, 1);
+        assert!(up.navigate.is_none(), "a middle click does not follow the link");
+        let seen = page_log(&mut browser, &rx, "console.log(window.__log.join(' '));");
+        assert_eq!(seen, ["down1/4 up1/0 aux1"], "middle button: buttons bit 4, auxclick, no click");
+
+        let (x, y) = center_of(&mut browser, "d");
+        let menu = browser.context_menu(x, y);
+        assert!(menu.prevented, "the page cancelled the menu on #d");
+        assert_eq!(menu.link, None);
+        let (x, y) = center_of(&mut browser, "l");
+        let menu = browser.context_menu(x, y);
+        assert!(!menu.prevented);
+        assert_eq!(menu.link.as_deref(), Some("https://example.test/menu"));
+        let seen = page_log(&mut browser, &rx, "console.log(window.__log.slice(-2).join(' '));");
+        assert_eq!(seen, ["menu2/2 menu2/2"], "contextmenu carries button 2 and buttons 2");
     }
 
     #[tokio::test]
