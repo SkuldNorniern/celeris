@@ -72,6 +72,7 @@ pub struct Browser {
     console: Option<std::sync::mpsc::Sender<(String, String)>>,
     page: Option<Page>,
     viewport: (u32, u32),
+    zoom: f32,
     /// How many frames this browser's document is nested in.
     frame_depth: u32,
     /// The embedder's text measurer, handed on to child frames.
@@ -194,6 +195,7 @@ impl Browser {
             console: None,
             page: None,
             viewport: (1280, 800),
+            zoom: 1.0,
             frame_depth: 0,
             measure: None,
         };
@@ -212,10 +214,36 @@ impl Browser {
     pub fn set_viewport_size(&mut self, width: u32, height: u32) {
         self.viewport = (width, height);
         self.renderer.set_viewport_size(width, height);
-        self.script.set_viewport(width, height);
+        let (css_width, css_height) = self.css_viewport();
+        self.script.set_viewport(css_width, css_height);
         if let Some(page) = self.page.as_ref() {
             page.layout.set_viewport(width, height);
         }
+    }
+
+    /// The viewport in CSS pixels: the window size divided by the page zoom.
+    fn css_viewport(&self) -> (u32, u32) {
+        let zoom = self.zoom;
+        ((self.viewport.0 as f32 / zoom).round() as u32, (self.viewport.1 as f32 / zoom).round() as u32)
+    }
+
+    /// Sets the page zoom: the page lays out at the window size divided by `factor`, its
+    /// display list and hit regions are in window pixels, and `window.devicePixelRatio` is
+    /// `factor`. Clamped to 0.25 through 5.0.
+    pub fn set_zoom(&mut self, factor: f32) {
+        let factor = if factor.is_finite() { factor.clamp(0.25, 5.0) } else { 1.0 };
+        self.zoom = factor;
+        if let Some(page) = self.page.as_ref() {
+            page.layout.set_zoom(factor);
+        }
+        let (css_width, css_height) = self.css_viewport();
+        self.script.set_viewport(css_width, css_height);
+        self.script.run_host_call(&format!("window.devicePixelRatio = {factor};"));
+    }
+
+    /// The page zoom factor.
+    pub fn zoom(&self) -> f32 {
+        self.zoom
     }
 
     /// Stops page bytecode at interpreter checkpoints when the host sets the
@@ -746,7 +774,7 @@ impl Browser {
             if let Some(container) = page.layout.scroll_container_at((x, y)) {
                 let before = page.layout.container_scroll(container.node);
                 let reach = (container.content_height - container.height).max(0.0);
-                let after = (before + dy).clamp(0.0, reach);
+                let after = (before + dy / page.layout.zoom()).clamp(0.0, reach);
                 if after != before {
                     page.layout.set_container_scroll(container.node, after);
                     return WheelOutcome { prevented: false, scrolled: true };
@@ -928,10 +956,11 @@ impl Browser {
             self.renderer.measure_handle(),
             self.viewport,
         );
+        layout.set_zoom(self.zoom);
         self.script.set_layout_service(std::rc::Rc::clone(&layout));
         if self.config.enable_javascript {
             self.script.begin_page();
-            self.script.set_page(url, self.viewport);
+            self.script.set_page(url, self.css_viewport());
             self.script.bind_document(Rc::clone(&shared_dom_root));
 
             let scripts = page_scripts(&shared_dom_root.borrow());
@@ -3335,6 +3364,36 @@ document.getElementById('b').addEventListener('click', function () { console.log
         let outcome = browser.wheel(x, y, 0.0, 40.0);
         assert!(outcome.scrolled);
         assert_eq!(browser.scroll_offset(), (0.0, 40.0), "outside the box the page scrolls");
+    }
+
+    #[tokio::test]
+    async fn zoom_scales_layout_hits_and_the_device_pixel_ratio() {
+        let html = r##"<html><body style="margin:0"><div id="box" style="width:100px;height:50px"></div>
+<script>window.__viewport = [window.innerWidth, window.devicePixelRatio];</script></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.set_viewport_size(800, 600);
+        browser.load_html(html, "https://example.test/zoom").await.unwrap();
+        let box_width = |browser: &super::Browser| {
+            let page = browser.page.as_ref().unwrap();
+            let root = page.root.borrow();
+            let node = super::element_with_id(&root, "box").unwrap().id();
+            drop(root);
+            page.layout.element_box(node).unwrap()[2]
+        };
+        assert_eq!(box_width(&browser), 100.0);
+
+        browser.set_zoom(2.0);
+        assert_eq!(browser.zoom(), 2.0);
+        assert_eq!(box_width(&browser), 200.0, "boxes come back in window pixels");
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let seen = page_log(&mut browser, &rx, "console.log('ZOOM ' + window.devicePixelRatio + ' ' + window.innerWidth);");
+        assert_eq!(seen, ["ZOOM 2 400"], "the page sees the zoom as its pixel ratio and a half-size CSS viewport");
+        // The 200px box covers window x 0..200, so a point at x=150 is on it.
+        let (x, y) = (150.0, 25.0);
+        assert!(browser.page.as_ref().unwrap().layout.hit_test((x, y)).is_some(), "hits use window pixels");
+        browser.set_zoom(1.0);
+        assert_eq!(box_width(&browser), 100.0);
     }
 
     #[tokio::test]

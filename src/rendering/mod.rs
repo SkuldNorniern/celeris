@@ -327,6 +327,8 @@ pub struct LayoutService {
     link_texts: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     /// The document's scroll offset, in page pixels, kept within the page.
     scroll: std::cell::Cell<(f32, f32)>,
+    /// The page zoom: layout runs at the viewport divided by this, and the display list is scaled by it.
+    zoom: std::cell::Cell<f32>,
     /// The rules adopted sheets add, after the page's own.
     adopted: std::cell::RefCell<Vec<crate::css::rules::Rule>>,
 }
@@ -403,6 +405,7 @@ impl LayoutService {
             sheets: std::cell::RefCell::new(Vec::new()),
             link_texts: std::cell::RefCell::new(std::collections::HashMap::new()),
             scroll: std::cell::Cell::new((0.0, 0.0)),
+            zoom: std::cell::Cell::new(1.0),
             adopted: std::cell::RefCell::new(Vec::new()),
         })
     }
@@ -563,6 +566,18 @@ impl LayoutService {
         self.scroll.set((x.clamp(0.0, max_x), y.clamp(0.0, max_y)));
     }
 
+    /// Sets the page zoom. Layout runs at the viewport divided by `factor` and the result is
+    /// scaled back up, so window coordinates keep working for hits and geometry.
+    pub fn set_zoom(&self, factor: f32) {
+        self.zoom.set(factor);
+        self.mark_dirty();
+    }
+
+    /// The page zoom factor (1.0 unless set).
+    pub fn zoom(&self) -> f32 {
+        self.zoom.get()
+    }
+
     pub fn set_viewport(&self, width: u32, height: u32) {
         self.viewport.set((width, height));
         self.mark_dirty();
@@ -585,6 +600,9 @@ impl LayoutService {
 
     fn relayout_now(&self) -> DisplayList {
         self.refresh_sheets();
+        let zoom = self.zoom.get();
+        let (width, height) = self.viewport.get();
+        let css_viewport = ((width as f32 / zoom).round() as u32, (height as f32 / zoom).round() as u32);
         let (list, cascade) = {
             let root = self.root.borrow();
             let styles = self.styles.borrow();
@@ -592,8 +610,9 @@ impl LayoutService {
             let frames = self.frames.borrow();
             let measure = self.measure.borrow().clone();
             let scrolls = self.scrolls.borrow();
-            layout_page(&root, &styles, &images, &frames, measure.as_ref(), self.viewport.get(), &scrolls)
+            layout_page(&root, &styles, &images, &frames, measure.as_ref(), css_viewport, &scrolls)
         };
+        let list = if zoom == 1.0 { list } else { list.scaled(zoom) };
         let list = {
             let root = self.root.borrow();
             list.without_hits_where(|node| pointer_events_none(&root, &cascade, node))
@@ -699,6 +718,51 @@ impl Color {
 impl DisplayList {
     pub fn new() -> Self {
         Self { items: Vec::new(), hits: Vec::new(), hit_clip: None, boxes: Vec::new(), containers: Vec::new() }
+    }
+
+    /// The same list with every position, size and font scaled by `factor`.
+    pub fn scaled(&self, factor: f32) -> Self {
+        let s = |v: &mut f32| *v *= factor;
+        let mut items = self.items.clone();
+        for item in &mut items {
+            match item {
+                DisplayItem::Text { x, y, style, .. } => {
+                    s(x);
+                    s(y);
+                    let mut scaled_style = (**style).clone();
+                    scaled_style.size *= factor;
+                    scaled_style.line_height *= factor;
+                    *style = Arc::new(scaled_style);
+                }
+                DisplayItem::Rectangle { x, y, width, height, .. }
+                | DisplayItem::Image { x, y, width, height, .. }
+                | DisplayItem::Button { x, y, width, height, .. }
+                | DisplayItem::Mask { x, y, width, height, .. }
+                | DisplayItem::Vector { x, y, width, height, .. }
+                | DisplayItem::Clip { x, y, width, height }
+                | DisplayItem::Link { x, y, width, height, .. }
+                | DisplayItem::Control { x, y, width, height, .. } => {
+                    s(x);
+                    s(y);
+                    s(width);
+                    s(height);
+                }
+                DisplayItem::RoundedBox { x, y, width, height, radius, border, .. } => {
+                    s(x);
+                    s(y);
+                    s(width);
+                    s(height);
+                    s(radius);
+                    s(border);
+                }
+                DisplayItem::Unclip => {}
+            }
+        }
+        let hits = self.hits.iter().map(|h| HitRegion { node: h.node, x: h.x * factor, y: h.y * factor, width: h.width * factor, height: h.height * factor }).collect();
+        let hit_clip = self.hit_clip.map(|(x, y, w, h)| (x * factor, y * factor, w * factor, h * factor));
+        let boxes = self.boxes.iter().map(|(node, [x, y, w, h])| (*node, [x * factor, y * factor, w * factor, h * factor])).collect();
+        let containers = self.containers.iter().map(|c| ScrollContainer { node: c.node, x: c.x * factor, y: c.y * factor, width: c.width * factor, height: c.height * factor, content_height: c.content_height * factor }).collect();
+        Self { items, hits, hit_clip, boxes, containers }
     }
 
     /// Records an overflow container's border box and how far its content reaches.
