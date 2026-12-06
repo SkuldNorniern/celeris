@@ -83,6 +83,11 @@ pub trait ScriptEngine {
         false
     }
 
+    /// A number the page's helpers left in a global, such as a node id; 0 when unset.
+    fn host_number(&self, _name: &str) -> usize {
+        0
+    }
+
     /// Dispatches a click at DOM node `node`, at page point `(x, y)`: pointerdown,
     /// mousedown, pointerup, mouseup and click, then the link default action when the
     /// page did not prevent it.
@@ -616,6 +621,14 @@ mod liora_engine {
 
         fn host_flag(&self, name: &str) -> bool {
             self.realm.get_global(name) == Value::Bool(true)
+        }
+
+        fn host_number(&self, name: &str) -> usize {
+            match self.realm.get_global(name) {
+                Value::Number(n) if n > 0.0 => n as usize,
+                Value::Int(n) if n > 0 => n as usize,
+                _ => 0,
+            }
         }
 
         fn dispatch_click(&mut self, node: u32, x: f32, y: f32) -> super::PointerOutcome {

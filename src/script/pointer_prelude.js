@@ -118,6 +118,7 @@
     var target = document.__celeris_wrap(node);
     if (!target || isDisabled(target)) return;
     pressed = target;
+    keyboardFocus = false;
     publish();
     pointerEvent('pointerdown', target, x, y, 1, 1, true);
     var pressedMouse = mouseEvent('mousedown', target, x, y, 1, 1, true);
@@ -189,6 +190,155 @@
   elementProto.blur = function () {
     if (focused === this) setFocus(null);
   };
+  // Keyboard and text input. The host calls:
+  //   __celeris_key(type, key, code, mods)   'keydown' or 'keyup'; mods: 1 alt, 2 ctrl, 4 meta, 8 shift
+  //   __celeris_text(text)                   committed text that did not come from key events (paste)
+  //   __celeris_composition(phase, text)     IME: 'start', 'update' or 'end'
+  // A key event goes to the focused element, or the body. Default actions: Tab moves focus,
+  // a printable key types into a text field (after keypress), Backspace deletes, Enter in a
+  // text field asks the host to submit its form, Enter on a link or button asks the host to
+  // click it, and Space on a button or checkbox asks for a click on keyup. Those requests come
+  // back in __celeris_key_submit and __celeris_key_activate (node ids, 0 for none), and
+  // __celeris_key_prevented says whether the page prevented the key event.
+  var composing = null;
+
+  function isTextField(element) {
+    if (!element || element.nodeType !== 1 || isDisabled(element)) return false;
+    if (element.hasAttribute('readonly')) return false;
+    if (element.tagName === 'TEXTAREA') return true;
+    if (element.tagName === 'INPUT') {
+      var type = (element.getAttribute('type') || 'text').toLowerCase();
+      return ['text', 'search', 'url', 'tel', 'email', 'password', 'number'].indexOf(type) >= 0;
+    }
+    var editable = element.getAttribute('contenteditable');
+    return editable === 'true' || editable === '';
+  }
+
+  function valueOf(element) {
+    return element.tagName === 'INPUT' || element.tagName === 'TEXTAREA' ? element.value || '' : element.textContent || '';
+  }
+
+  function setValue(element, value) {
+    if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') element.value = value;
+    else element.textContent = value;
+  }
+
+  function fireInput(target, data, inputType, isComposing) {
+    target.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: false, data: data, inputType: inputType, isComposing: isComposing }));
+  }
+
+  // Appends text at the end of the field: there is no caret model yet.
+  function insertText(target, text, inputType) {
+    if (!isTextField(target)) return;
+    setValue(target, valueOf(target) + text);
+    fireInput(target, text, inputType, false);
+  }
+
+  function deleteBackward(target) {
+    if (!isTextField(target)) return;
+    var chars = Array.from(valueOf(target));
+    if (!chars.length) return;
+    chars.pop();
+    setValue(target, chars.join(''));
+    fireInput(target, null, 'deleteContentBackward', false);
+  }
+
+  function tabbable(element) {
+    if (!isFocusable(element)) return false;
+    var index = element.getAttribute('tabindex');
+    return index === null || parseInt(index, 10) >= 0;
+  }
+
+  function moveFocus(backward) {
+    var list = Array.prototype.filter.call(document.querySelectorAll('*'), tabbable);
+    if (!list.length) return;
+    var index = list.indexOf(focused);
+    var next;
+    if (index < 0) next = backward ? list[list.length - 1] : list[0];
+    else next = list[(index + (backward ? list.length - 1 : 1)) % list.length];
+    setFocus(next);
+  }
+
+  function keyEvent(type, target, key, code, mods) {
+    var event = new KeyboardEvent(type, {
+      bubbles: true, cancelable: true, key: key, code: code,
+      altKey: (mods & 1) !== 0, ctrlKey: (mods & 2) !== 0, metaKey: (mods & 4) !== 0, shiftKey: (mods & 8) !== 0,
+      repeat: false, isComposing: composing !== null,
+    });
+    target.dispatchEvent(event);
+    return event;
+  }
+
+  function resetKeyResults() {
+    __celeris_key_prevented = false;
+    __celeris_key_submit = 0;
+    __celeris_key_activate = 0;
+  }
+
+  window.__celeris_key = function (type, key, code, mods) {
+    resetKeyResults();
+    keyboardFocus = true;
+    var target = focused || document.body;
+    var event = keyEvent(type, target, key, code, mods);
+    if (event.defaultPrevented) {
+      __celeris_key_prevented = true;
+      publish();
+      return;
+    }
+    var tag = target.tagName;
+    var kind = (target.getAttribute('type') || '').toLowerCase();
+    var isButton = tag === 'BUTTON' || (tag === 'INPUT' && ['button', 'submit', 'reset', 'checkbox', 'radio', 'image'].indexOf(kind) >= 0);
+    if (type === 'keydown') {
+      if (key === 'Tab') {
+        moveFocus((mods & 8) !== 0);
+      } else if (key === 'Enter') {
+        if (tag === 'A' && target.hasAttribute('href')) __celeris_key_activate = idOf(target);
+        else if (isButton) __celeris_key_activate = idOf(target);
+        else if (tag === 'INPUT' && isTextField(target)) __celeris_key_submit = idOf(target);
+        else if (tag === 'TEXTAREA') insertText(target, '\n', 'insertLineBreak');
+      } else if (key === 'Backspace') {
+        deleteBackward(target);
+      } else if (key.length === 1 && (mods & 6) === 0 && composing === null) {
+        var press = keyEvent('keypress', target, key, code, mods);
+        if (!press.defaultPrevented) insertText(target, key, 'insertText');
+      }
+    } else if (key === ' ' && isButton) {
+      __celeris_key_activate = idOf(target);
+    }
+    publish();
+  };
+
+  // Committed text that did not come through key events, such as a paste.
+  window.__celeris_text = function (text) {
+    resetKeyResults();
+    if (composing !== null) return;
+    insertText(focused || document.body, text, 'insertText');
+    publish();
+  };
+
+  function beginComposition(target) {
+    composing = { target: target, base: valueOf(target) };
+    target.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, cancelable: false, data: '' }));
+  }
+
+  // IME composition: each update replaces the composing text after the text the field had
+  // when composition began; 'end' commits it and ends the composition.
+  window.__celeris_composition = function (phase, text) {
+    resetKeyResults();
+    var target = focused || document.body;
+    if (composing === null) beginComposition(target);
+    if (phase === 'start') return publish();
+    var state = composing;
+    var data = text || '';
+    if (phase === 'end') composing = null;
+    state.target.dispatchEvent(new CompositionEvent(phase === 'end' ? 'compositionend' : 'compositionupdate', { bubbles: true, cancelable: false, data: data }));
+    if (isTextField(state.target)) {
+      setValue(state.target, state.base + data);
+      fireInput(state.target, data, 'insertCompositionText', phase !== 'end');
+    }
+    publish();
+  };
+
   Object.defineProperty(document, 'activeElement', {
     configurable: true,
     get: function () { return focused || document.body; },

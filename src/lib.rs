@@ -90,6 +90,28 @@ pub struct ClickOutcome {
     pub navigate: Option<String>,
 }
 
+/// Modifier keys held during a key event.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Modifiers {
+    pub alt: bool,
+    pub ctrl: bool,
+    pub meta: bool,
+    pub shift: bool,
+}
+
+impl Modifiers {
+    fn bits(self) -> u32 {
+        (self.alt as u32) | (self.ctrl as u32) << 1 | (self.meta as u32) << 2 | (self.shift as u32) << 3
+    }
+}
+
+/// What a key event did on the page.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct KeyOutcome {
+    /// Whether a script prevented the key event's default action.
+    pub prevented: bool,
+}
+
 struct Page {
     root: std::rc::Rc<std::cell::RefCell<dom::Node>>,
     /// Navigations started by the user's form submissions.
@@ -211,6 +233,102 @@ impl Browser {
             page.requests.push(PageRequest::Navigate { url, replace: false });
         }
         ClickOutcome { node: Some(node), default_prevented: result.prevented, navigate }
+    }
+
+    /// Sends a key event to the focused element (or the body): `kind` is "keydown" or
+    /// "keyup", `key` and `code` are the DOM key and code (for example "a" and "KeyA",
+    /// "Enter" and "Enter"). The page's default actions run here too: Tab moves focus,
+    /// a printable key types into a text field, Backspace deletes, Enter submits a text
+    /// field's form or clicks a link or button, and Space clicks a button on keyup.
+    /// Do not also send the typed character through [`Browser::text_input`].
+    pub fn key_down(&mut self, key: &str, code: &str, modifiers: Modifiers) -> KeyOutcome {
+        self.key_event("keydown", key, code, modifiers)
+    }
+
+    /// The keyup counterpart of [`Browser::key_down`].
+    pub fn key_up(&mut self, key: &str, code: &str, modifiers: Modifiers) -> KeyOutcome {
+        self.key_event("keyup", key, code, modifiers)
+    }
+
+    /// Committed text that did not come from key events, such as a paste. It is typed
+    /// into the focused text field, at its end.
+    pub fn text_input(&mut self, text: &str) {
+        if self.page.is_none() {
+            return;
+        }
+        self.script.run_host_call(&format!("__celeris_text({});", crate::indexed_db::json_string(text)));
+    }
+
+    /// An IME composition started in the focused field: `compositionstart` fires.
+    pub fn ime_start(&mut self) {
+        self.ime_call("start", "")
+    }
+
+    /// The IME's uncommitted text is now `text`: `compositionupdate` fires and the field
+    /// shows `text` after the text it had when the composition started.
+    pub fn ime_update(&mut self, text: &str) {
+        self.ime_call("update", text)
+    }
+
+    /// The composition committed `text`: `compositionend` fires and the field keeps `text`.
+    pub fn ime_end(&mut self, text: &str) {
+        self.ime_call("end", text)
+    }
+
+    fn ime_call(&mut self, phase: &str, text: &str) {
+        if self.page.is_none() {
+            return;
+        }
+        let call = format!("__celeris_composition({}, {});", crate::indexed_db::json_string(phase), crate::indexed_db::json_string(text));
+        self.script.run_host_call(&call);
+    }
+
+    fn key_event(&mut self, kind: &str, key: &str, code: &str, modifiers: Modifiers) -> KeyOutcome {
+        if self.page.is_none() {
+            return KeyOutcome::default();
+        }
+        let call = format!(
+            "__celeris_key({}, {}, {}, {});",
+            crate::indexed_db::json_string(kind),
+            crate::indexed_db::json_string(key),
+            crate::indexed_db::json_string(code),
+            modifiers.bits()
+        );
+        self.script.run_host_call(&call);
+        let prevented = self.script.host_flag("__celeris_key_prevented");
+        let submit = self.script.host_number("__celeris_key_submit");
+        let activate = self.script.host_number("__celeris_key_activate");
+        if !prevented {
+            if submit != 0 {
+                self.submit(submit);
+            }
+            if activate != 0 {
+                self.key_activate(activate);
+            }
+        }
+        KeyOutcome { prevented }
+    }
+
+    /// The click a key press asks for (Enter on a link or button, Space on a button): the
+    /// click event fires and the control's default action runs. A link navigates unless a
+    /// listener prevents the click.
+    fn key_activate(&mut self, node: usize) {
+        let navigate = self.page.as_ref().and_then(|page| {
+            let root = page.root.borrow();
+            let element = find_node(&root, node)?;
+            if !element.is_element("a") {
+                return None;
+            }
+            let href = element.get_attribute("href")?.trim().to_string();
+            url::Url::parse_with_base(&href, url::Url::parse(&page.base_url).ok().as_ref()).ok().map(|url| url.to_string())
+        });
+        if !self.script.dispatch_event(node, "click") {
+            return;
+        }
+        self.control_default(node);
+        if let (Some(url), Some(page)) = (navigate, self.page.as_mut()) {
+            page.requests.push(PageRequest::Navigate { url, replace: false });
+        }
     }
 
     /// Runs the page's due work: timers (including zero-delay ones), posted
@@ -2666,6 +2784,86 @@ document.getElementById('pd').addEventListener('mousedown', function (e) { e.pre
         browser.evaluate_script("console.log('active ' + document.activeElement.id);", "probe").unwrap();
         let after = messages(&rx);
         assert_eq!(before.last(), after.last(), "a prevented mousedown must not move focus");
+    }
+
+    fn page_log(browser: &mut super::Browser, rx: &std::sync::mpsc::Receiver<(String, String)>, script: &str) -> Vec<String> {
+        while rx.try_recv().is_ok() {}
+        browser.evaluate_script(script, "probe").unwrap();
+        rx.try_iter().map(|(_, m)| m).collect()
+    }
+
+    #[tokio::test]
+    async fn keys_text_and_ime_reach_the_focused_field_and_its_defaults() {
+        let html = r##"<html><body>
+<form action="/go"><input id="q" name="q" style="width:100px;height:20px"><input type="submit" id="s" value="Go" style="width:60px;height:20px"></form>
+<textarea id="t" style="width:100px;height:40px"></textarea>
+<button id="b" style="width:60px;height:20px">B</button>
+<a id="ln" href="/next" style="width:60px;height:20px">Next</a>
+<input id="x" style="width:100px;height:20px">
+<script>
+['keydown', 'keyup', 'keypress', 'input', 'compositionstart', 'compositionupdate', 'compositionend'].forEach(function (t) {
+  document.addEventListener(t, function (e) {
+    console.log(t + ' ' + (e.target.id || e.target.tagName) + ' ' + (e.key || '') + ' comp' + e.isComposing + (e.data != null ? ' d=' + e.data : '') + (e.inputType ? ' it=' + e.inputType : ''));
+  });
+});
+document.getElementById('b').addEventListener('click', function () { console.log('b click'); });
+</script></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(html, "https://example.test/keys").await.unwrap();
+        let value_of = |browser: &mut super::Browser, id: &str| -> String {
+            page_log(browser, &rx, &format!("console.log('V ' + document.getElementById('{id}').value);")).pop().unwrap_or_default()
+        };
+
+        click_element(&mut browser, "q").await;
+        let outcome = browser.key_down("a", "KeyA", super::Modifiers::default());
+        browser.key_up("a", "KeyA", super::Modifiers::default());
+        assert!(!outcome.prevented);
+        assert_eq!(value_of(&mut browser, "q"), "V a", "a printable key types into the focused field");
+
+        browser.ime_start();
+        browser.ime_update("ㅎ");
+        browser.ime_update("하");
+        browser.ime_end("하");
+        assert_eq!(value_of(&mut browser, "q"), "V a하", "IME end keeps the composed text");
+        let composition = page_log(&mut browser, &rx, "console.log('done');");
+        assert_eq!(composition, ["done"]);
+
+        browser.key_down("Enter", "Enter", super::Modifiers::default());
+        let requests = browser.take_page_requests();
+        assert!(
+            requests.iter().any(|r| matches!(r, super::PageRequest::Navigate { url, .. } if url.starts_with("https://example.test/go?q="))),
+            "Enter submits the form: {requests:?}"
+        );
+
+        click_element(&mut browser, "q").await;
+        browser.key_down("Tab", "Tab", super::Modifiers::default());
+        let focused = page_log(&mut browser, &rx, "console.log('F ' + document.activeElement.id);");
+        assert_eq!(focused, ["F s"], "Tab moves focus to the next focusable element");
+
+        click_element(&mut browser, "t").await;
+        browser.key_down("x", "KeyX", super::Modifiers::default());
+        browser.key_down("Enter", "Enter", super::Modifiers::default());
+        assert_eq!(value_of(&mut browser, "t"), "V x\n", "Enter in a textarea breaks the line");
+
+        browser.evaluate_script("document.getElementById('ln').focus();", "probe").unwrap();
+        browser.key_down("Enter", "Enter", super::Modifiers::default());
+        let requests = browser.take_page_requests();
+        assert!(
+            requests.iter().any(|r| matches!(r, super::PageRequest::Navigate { url, .. } if url == "https://example.test/next")),
+            "Enter follows a focused link: {requests:?}"
+        );
+
+        browser.evaluate_script("document.getElementById('b').focus();", "probe").unwrap();
+        browser.key_up(" ", "Space", super::Modifiers::default());
+        let clicks: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(clicks.contains(&"b click".to_string()), "Space clicks a focused button: {clicks:?}");
+
+        browser.evaluate_script("document.getElementById('x').addEventListener('keydown', function (e) { e.preventDefault(); }); document.getElementById('x').focus();", "probe").unwrap();
+        let outcome = browser.key_down("z", "KeyZ", super::Modifiers::default());
+        assert!(outcome.prevented, "a prevented keydown reports prevented");
+        assert_eq!(value_of(&mut browser, "x"), "V ", "a prevented keydown types nothing");
     }
 
     fn center_of(browser: &mut super::Browser, id: &str) -> (f32, f32) {

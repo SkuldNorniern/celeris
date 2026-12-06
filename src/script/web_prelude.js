@@ -1750,7 +1750,7 @@
   try { Object.setPrototypeOf(window, Window.prototype); } catch (error) { /* keep the plain global */ }
   define(window, 'Window', Window);
   ['UIEvent', 'MouseEvent', 'KeyboardEvent', 'FocusEvent', 'InputEvent', 'PointerEvent', 'TouchEvent',
-    'WheelEvent', 'ErrorEvent', 'MessageEvent', 'PopStateEvent', 'HashChangeEvent', 'StorageEvent',
+    'WheelEvent', 'CompositionEvent', 'ErrorEvent', 'MessageEvent', 'PopStateEvent', 'HashChangeEvent', 'StorageEvent',
     'ProgressEvent', 'AnimationEvent', 'TransitionEvent', 'SubmitEvent', 'PageTransitionEvent'].forEach(function (name) {
     var Sub = function (type, init) {
       Event.call(this, type, init);
