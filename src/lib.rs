@@ -1,6 +1,7 @@
 mod css;
 mod stack;
 mod dom;
+mod forms;
 mod html;
 pub mod image;
 pub mod indexed_db;
@@ -830,6 +831,13 @@ impl Browser {
             form_of(&root, node)
         };
         let Some(form) = form else { return false };
+        let invalid = self.page.as_ref().map(|page| page.layout.invalid_controls(form)).unwrap_or_default();
+        if !invalid.is_empty() {
+            for control in invalid {
+                self.script.dispatch_event(control, "invalid");
+            }
+            return true;
+        }
         if !self.script.dispatch_event(form, "submit") {
             return true;
         }
@@ -3862,6 +3870,35 @@ window.__log = log;
         drop(root);
         assert_eq!(node, text, "the run belongs to the paragraph's text node");
         assert!(offset <= 11, "offset {offset} is within the text");
+    }
+
+    #[tokio::test]
+    async fn invalid_controls_match_fire_events_and_block_submit() {
+        let html = r##"<html><body><form id="f" action="/go"><input id="a" name="q" required><input id="b" type="email" value="nope"><input id="c" name="ok" value="x"><button id="s" type="submit">Go</button></form></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/validity").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let matches = page_log(&mut browser, &rx, "console.log([document.getElementById('a').matches(':invalid'), document.getElementById('b').matches(':invalid'), document.getElementById('c').matches(':valid'), document.getElementById('f').checkValidity()].join(' '));");
+        assert_eq!(matches, vec!["true true true false"]);
+        let events = page_log(&mut browser, &rx, "var n = 0; document.getElementById('a').addEventListener('invalid', function () { n++; }); document.getElementById('b').addEventListener('invalid', function () { n++; }); document.getElementById('f').checkValidity(); console.log('events ' + n + ' ' + document.getElementById('a').validity.valueMissing + ' ' + document.getElementById('c').validity.valid);");
+        assert_eq!(events, vec!["events 2 true true"]);
+        let _ = page_log(&mut browser, &rx, "document.getElementById('f').addEventListener('submit', function () { console.log('submitted'); });");
+        let _ = browser.take_page_requests();
+        let submit = page_log(&mut browser, &rx, "console.log('ID ' + document.getElementById('s').__celeris_node());");
+        let id: usize = submit[0].trim_start_matches("ID ").parse().unwrap();
+        assert!(browser.submit(id));
+        let requests = browser.take_page_requests();
+        assert!(!requests.iter().any(|r| matches!(r, super::PageRequest::Navigate { .. })), "{requests:?}");
+        let by_script = page_log(&mut browser, &rx, "document.getElementById('f').requestSubmit(); console.log('after requestSubmit');");
+        assert_eq!(by_script, vec!["after requestSubmit"], "requestSubmit does not fire submit while invalid");
+        browser.evaluate_script("document.getElementById('a').value = 'filled'; document.getElementById('b').value = 'me@example.com';", "probe").unwrap();
+        let _ = browser.take_page_requests();
+        let fixed = page_log(&mut browser, &rx, "console.log(document.getElementById('f').checkValidity());");
+        assert_eq!(fixed, vec!["true"]);
+        assert!(browser.submit(id));
+        let requests = browser.take_page_requests();
+        assert!(requests.iter().any(|r| matches!(r, super::PageRequest::Navigate { .. })), "{requests:?}");
     }
 
     #[tokio::test]

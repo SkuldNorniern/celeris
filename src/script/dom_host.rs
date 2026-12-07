@@ -100,6 +100,8 @@ const NODE_ID: u32 = 7000;
 const WRAP_NODE: u32 = 7001;
 /// `element.__celerisDeclared(property)`: the value the page declares for it, as CSS text.
 const DECLARED: u32 = 7002;
+/// `element.__celerisIsInvalid()`: whether the element fails a form constraint.
+const INVALID: u32 = 7007;
 /// `document.__celerisSetAdoptedCss(text)`: adds the rules of CSS text to the page.
 const SET_ADOPTED_CSS: u32 = 7003;
 /// `document.__celerisParseCss(text)`: the rules of CSS text as JSON, for the CSSOM.
@@ -396,6 +398,7 @@ impl DocumentHost {
             (NOTHING, "scrollIntoView", 0),
             (RECT, "getBoundingClientRect", 0),
             (DECLARED, "__celerisDeclared", 1),
+            (INVALID, "__celerisIsInvalid", 0),
         ]);
         accessors(heap, element_proto, &[
             ("innerText", TEXT_GET, Some(TEXT_SET)),
@@ -996,6 +999,7 @@ impl DocumentHost {
                     None => Value::Undefined,
                 })
             }
+            INVALID => Ok(Value::Bool(self.layout.as_ref().is_some_and(|layout| layout.is_invalid(id)))),
             RECT => {
                 let [x, y, width, height] = self.layout.as_ref().and_then(|layout| layout.element_box(id)).unwrap_or([0.0; 4]);
                 let rect = heap.alloc_object();

@@ -744,6 +744,16 @@ impl LayoutService {
     /// the form `getComputedStyle` reports: named colors as `rgb()`, `em` and
     /// `rem` lengths in pixels, and `currentcolor` as the element's color.
     /// `None` when no rule sets the property (or it is `inherit`).
+    /// Whether the element fails a constraint of its form control (see `forms`).
+    pub fn is_invalid(&self, node: usize) -> bool {
+        crate::forms::is_invalid_by_id(&self.root.borrow(), node)
+    }
+
+    /// The invalid controls a form would check on submit.
+    pub fn invalid_controls(&self, form: usize) -> Vec<usize> {
+        crate::forms::invalid_controls(&self.root.borrow(), form)
+    }
+
     pub fn computed_text(&self, node: usize, property: &str) -> Option<String> {
         use crate::css::values::{Color, Unit, Value};
         let value = self.cascade_value(node, property)?;

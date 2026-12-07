@@ -1038,6 +1038,8 @@ fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
         "optional" => matches!(tag.as_str(), "input" | "select" | "textarea") && node.get_attribute("required").is_none(),
         "read-only" => node.get_attribute("readonly").is_some(),
         "placeholder-shown" => node.get_attribute("placeholder").is_some() && node.get_attribute("value").is_none_or(str::is_empty),
+        "invalid" => crate::forms::is_candidate(node) && crate::forms::is_invalid(node, ancestors),
+        "valid" => crate::forms::is_candidate(node) && !crate::forms::is_invalid(node, ancestors),
         "defined" | "scope" => true,
         "not" | "is" | "where" | "matches" | "-webkit-any" => {
             let Some(argument) = argument else { return false };

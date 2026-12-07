@@ -500,6 +500,7 @@
   window.__celeris_form_request = 0;
   elementProto.requestSubmit = function () {
     if (this.tagName !== 'FORM') throw new TypeError('requestSubmit is only defined on form elements');
+    if (!this.hasAttribute('novalidate') && !this.checkValidity()) return;
     var event = new Event('submit', { bubbles: true, cancelable: true });
     this.dispatchEvent(event);
     if (!event.defaultPrevented) window.__celeris_form_request = idOf(this);
@@ -524,6 +525,49 @@
   elementProto.submit = function () {
     if (this.tagName === 'FORM') window.__celeris_form_request = idOf(this);
   };
+
+  // Constraint validation. A form's controls are checked with the host's rules (required,
+  // pattern, type=email|url|number, min, max); each failing control gets a cancelable
+  // "invalid" event. reportValidity() also focuses the first failing control.
+  var VALIDATED = 'input,select,textarea';
+  function invalidOf(form) {
+    if (form.hasAttribute('novalidate')) return [];
+    return Array.prototype.slice.call(form.querySelectorAll(VALIDATED)).filter(function (c) {
+      return c.__celerisIsInvalid();
+    });
+  }
+  function fireInvalid(control) {
+    control.dispatchEvent(new Event('invalid', { cancelable: true }));
+  }
+  function validate(element, report) {
+    var bad = element.tagName === 'FORM' ? invalidOf(element) : (element.__celerisIsInvalid() ? [element] : []);
+    bad.forEach(fireInvalid);
+    if (report && bad.length) bad[0].focus();
+    return bad.length === 0;
+  }
+  elementProto.checkValidity = function () { return validate(this, false); };
+  elementProto.reportValidity = function () { return validate(this, true); };
+  Object.defineProperty(elementProto, 'willValidate', {
+    configurable: true,
+    get: function () {
+      if (!/^(INPUT|SELECT|TEXTAREA)$/.test(this.tagName) || this.disabled || this.readOnly) return false;
+      return !/^(hidden|submit|reset|button|image|color|range|file)$/.test(this.type || 'text');
+    }
+  });
+  Object.defineProperty(elementProto, 'validity', {
+    configurable: true,
+    get: function () {
+      var valid = !this.__celerisIsInvalid();
+      var empty = this.tagName === 'INPUT' && (this.type === 'checkbox' || this.type === 'radio') ? !this.checked : !this.value;
+      return { valid: valid, valueMissing: this.hasAttribute('required') && empty, customError: false };
+    }
+  });
+  Object.defineProperty(elementProto, 'validationMessage', {
+    configurable: true,
+    get: function () {
+      return this.__celerisIsInvalid() ? 'Please fill out this field.' : '';
+    }
+  });
 
   // element.click(): a click event on the element. Its activation behavior (following a
   // link, toggling a checkbox) is not run from script yet.
