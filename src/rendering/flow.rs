@@ -537,38 +537,21 @@ impl<'a> Context<'a> {
     /// A textarea's value as the visual lines it wraps to in `width`: each line's first character
     /// index and its text. Breaks come after a space when one fits, else inside the word. Also the
     /// vertical scroll (px) that keeps the caret's line in view in `height`, remembered for the field.
-    fn textarea_view(&self, node: usize, value: &str, text_style: &TextStyle, width: f32, height: f32, line: f32) -> (Vec<(usize, String)>, f32) {
+    fn textarea_view(&self, node: usize, value: &str, style: &Style, width: f32, height: f32, line: f32) -> (Vec<(usize, String)>, f32) {
+        let text_style = style.text_style();
         let mut lines: Vec<(usize, String)> = Vec::new();
         let mut index = 0usize;
         for logical in value.split('\n') {
-            let mut start = index;
-            let mut current = String::new();
-            let mut current_start = start;
-            let mut break_at: Option<(usize, usize)> = None;
-            for c in logical.chars() {
-                current.push(c);
-                if c == ' ' {
-                    break_at = Some((current.chars().count(), current_start + current.chars().count()));
-                }
-                if self.text_width(&current, text_style) > width && current.chars().count() > 1 {
-                    let (cut_chars, next_start) = match break_at {
-                        Some((cut, next)) if cut < current.chars().count() => (cut, next),
-                        _ => {
-                            let cut = current.chars().count() - 1;
-                            (cut, current_start + cut)
-                        }
-                    };
-                    let head: String = current.chars().take(cut_chars).collect();
-                    let tail: String = current.chars().skip(cut_chars).collect();
-                    lines.push((current_start, head));
-                    current = tail;
-                    current_start = next_start;
-                    break_at = None;
-                }
+            let chars: Vec<char> = logical.chars().collect();
+            let measure = |s: &str| self.text_width(s, &text_style);
+            let segments = crate::rendering::linebreak::wrap(&chars, width, style.word_break, style.overflow_anywhere, &measure);
+            if segments.is_empty() {
+                lines.push((index, String::new()));
             }
-            lines.push((current_start, current));
-            start += logical.chars().count();
-            index = start + 1;
+            for (a, b) in segments {
+                lines.push((index + a, chars[a..b].iter().collect()));
+            }
+            index += chars.len() + 1;
         }
         let visible = (height / line).floor().max(1.0) as usize;
         let (caret, stored) = FIELD_VIEW.with(|cell| {
@@ -594,7 +577,7 @@ impl<'a> Context<'a> {
     fn textarea_runs(&self, node: usize, value: &str, style: &Style, width: f32, height: f32) -> Vec<crate::rendering::TextRun> {
         let text_style = style.text_style();
         let line = style.line_px();
-        let (lines, scroll) = self.textarea_view(node, value, &text_style, width, height, line);
+        let (lines, scroll) = self.textarea_view(node, value, style, width, height, line);
         lines
             .iter()
             .enumerate()
@@ -1366,7 +1349,7 @@ impl<'a> Context<'a> {
                         .collect()
                 } else {
                     // The value wraps to the field's width and shows from the scroll that keeps the caret in view.
-                    let (lines, scroll) = self.textarea_view(node.id(), &text, &text_style, w, h, line);
+                    let (lines, scroll) = self.textarea_view(node.id(), &text, style, w, h, line);
                     let mut paint = vec![DisplayItem::Clip { x: 0.0, y: 0.0, width: w, height: h }];
                     for (i, (_, segment)) in lines.iter().enumerate() {
                         let y = i as f32 * line - scroll;
@@ -1754,7 +1737,25 @@ impl<'a> Context<'a> {
                 out.push(Atom::Space { width: space_width, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), owner, source: (node, start.saturating_sub(1)) });
             }
             first = false;
-            out.push(Atom::Word { width: self.text_width(word, &text_style), text: word.to_string(), style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), glue: style.nowrap, owner, source: (node, start) });
+            if style.nowrap {
+                out.push(Atom::Word { width: self.text_width(word, &text_style), text: word.to_string(), style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), glue: true, owner, source: (node, start) });
+                continue;
+            }
+            // The word's pieces between break opportunities (CJK, hyphens, overflow-wrap); a zero-width
+            // space between two pieces is where a line may break.
+            let chars: Vec<char> = word.chars().collect();
+            let mut piece_start = 0usize;
+            for i in 1..=chars.len() {
+                if i < chars.len() && !crate::rendering::linebreak::may_break_at(&chars, i, style.word_break, style.overflow_anywhere) {
+                    continue;
+                }
+                let piece: String = chars[piece_start..i].iter().collect();
+                out.push(Atom::Word { width: self.text_width(&piece, &text_style), text: piece, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), glue: false, owner, source: (node, start + piece_start) });
+                if i < chars.len() {
+                    out.push(Atom::Space { width: 0.0, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), owner, source: (node, start + i) });
+                }
+                piece_start = i;
+            }
         }
         if !first && text.ends_with(char::is_whitespace) {
             out.push(Atom::Space { width: space_width, style: Rc::clone(style), href, owners: owners.to_vec(), owner, source: (node, text.chars().count()) });

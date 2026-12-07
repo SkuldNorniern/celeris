@@ -4142,6 +4142,34 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn cjk_text_breaks_between_characters_unless_keep_all() {
+        let html = r##"<html><body style="margin:0;font-size:16px"><div id="a" style="width:60px">漢字漢字漢字漢字漢字漢字</div><div id="k" style="width:60px;word-break:keep-all">漢字漢字漢字漢字漢字漢字</div><div id="w" style="width:60px;overflow-wrap:anywhere">abcdefghijklmnopqrstuvwxyz</div></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: false }).unwrap();
+        browser.load_html(html, "https://example.test/linebreak").await.unwrap();
+        let list = browser.reflow().unwrap();
+        let rows: Vec<usize> = ["a", "k", "w"].iter().map(|id| {
+            let node = { let page = browser.page.as_ref().unwrap(); let root = page.root.borrow(); super::element_with_id(&root, id).map(|n| n.id()).unwrap() };
+            let mut ys: Vec<i64> = list.text_runs().iter().filter(|r| r.node > 0 && text_node_under(&browser, r.node, node)).map(|r| r.y as i64).collect();
+            ys.sort();
+            ys.dedup();
+            ys.len()
+        }).collect();
+        assert!(rows[0] >= 2, "CJK wraps between characters: {rows:?}");
+        assert_eq!(rows[1], 1, "keep-all keeps the CJK run on one line (it overflows): {rows:?}");
+        assert!(rows[2] >= 2, "overflow-wrap breaks the long word: {rows:?}");
+    }
+
+    fn text_node_under(browser: &super::Browser, text: usize, owner: usize) -> bool {
+        let page = browser.page.as_ref().unwrap();
+        let root = page.root.borrow();
+        let Some(owner_node) = super::find_node(&root, owner) else { return false };
+        fn contains(node: &crate::dom::Node, id: usize) -> bool {
+            node.children().iter().any(|c| c.id() == id || contains(c, id))
+        }
+        contains(owner_node, text)
+    }
+
+    #[tokio::test]
     async fn clicks_place_the_caret_and_double_clicks_select_words() {
         let html = r##"<html><body style="margin:0"><p id="p" style="margin:0;font-size:20px;width:300px">hello world</p><input id="f" value="abc def" style="margin:0"></body></html>"##;
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();

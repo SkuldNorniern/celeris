@@ -2,6 +2,7 @@ use crate::css::style::StyledNode;
 use std::collections::HashMap;
 use std::error::Error;
 
+pub mod linebreak;
 pub mod computed;
 pub mod flow;
 pub mod layout;

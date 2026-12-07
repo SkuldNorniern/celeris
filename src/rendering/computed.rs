@@ -209,6 +209,10 @@ pub struct Style {
     pub align: Align,
     pub pre: bool,
     pub nowrap: bool,
+    /// `word-break`: where Han, kana and Hangul may break (inherited).
+    pub word_break: super::linebreak::WordBreak,
+    /// `overflow-wrap: anywhere | break-word`: a line may break between any two characters (inherited).
+    pub overflow_anywhere: bool,
     pub underline: bool,
     pub strike: bool,
     pub list_style: ListStyle,
@@ -294,6 +298,8 @@ impl Style {
             align: Align::Start,
             pre: false,
             nowrap: false,
+            word_break: super::linebreak::WordBreak::Normal,
+            overflow_anywhere: false,
             underline: false,
             strike: false,
             list_style: ListStyle::Disc,
@@ -338,6 +344,8 @@ impl Style {
             center_blocks: self.center_blocks,
             pre: self.pre,
             nowrap: self.nowrap,
+            word_break: self.word_break,
+            overflow_anywhere: self.overflow_anywhere,
             underline: self.underline,
             strike: self.strike,
             list_style: self.list_style,
@@ -1415,6 +1423,7 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
         property,
         "color" | "font" | "font-size" | "font-family" | "font-weight" | "font-style" | "line-height" | "text-align"
             | "white-space" | "text-transform" | "visibility" | "pointer-events" | "list-style" | "list-style-type"
+            | "word-break" | "overflow-wrap" | "word-wrap"
     );
     if k.as_deref() == Some("inherit") || (k.as_deref() == Some("unset") && inherited) {
         inherit_one(property, style, parent);
@@ -1736,6 +1745,14 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                 _ => style.align,
             }
         }
+        "word-break" => {
+            style.word_break = match k.as_deref() {
+                Some("keep-all") => super::linebreak::WordBreak::KeepAll,
+                Some("break-all") => super::linebreak::WordBreak::BreakAll,
+                _ => super::linebreak::WordBreak::Normal,
+            }
+        }
+        "overflow-wrap" | "word-wrap" => style.overflow_anywhere = matches!(k.as_deref(), Some("anywhere") | Some("break-word")),
         "white-space" | "white-space-collapse" | "text-wrap" | "text-wrap-mode" => {
             match k.as_deref() {
                 Some("pre") | Some("pre-wrap") | Some("break-spaces") | Some("preserve") => {
@@ -1995,6 +2012,8 @@ fn inherit_one(property: &str, style: &mut Style, parent: &Style) {
             style.pre = parent.pre;
             style.nowrap = parent.nowrap;
         }
+        "word-break" => style.word_break = parent.word_break,
+        "overflow-wrap" | "word-wrap" => style.overflow_anywhere = parent.overflow_anywhere,
         "text-transform" => style.uppercase = parent.uppercase,
         "visibility" => style.visible = parent.visible,
         "list-style" | "list-style-type" => style.list_style = parent.list_style,
