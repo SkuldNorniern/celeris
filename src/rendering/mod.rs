@@ -765,6 +765,11 @@ impl LayoutService {
         crate::forms::is_invalid_by_id(&self.root.borrow(), node)
     }
 
+    /// The validation message of the element, empty when it is valid.
+    pub fn validation_message(&self, node: usize) -> String {
+        crate::forms::validation_message_by_id(&self.root.borrow(), node)
+    }
+
     /// The invalid controls a form would check on submit.
     pub fn invalid_controls(&self, form: usize) -> Vec<usize> {
         crate::forms::invalid_controls(&self.root.borrow(), form)

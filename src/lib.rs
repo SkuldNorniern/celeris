@@ -838,10 +838,11 @@ impl Browser {
         };
         let Some(form) = form else { return false };
         let invalid = self.page.as_ref().map(|page| page.layout.invalid_controls(form)).unwrap_or_default();
-        if !invalid.is_empty() {
-            for control in invalid {
-                self.script.dispatch_event(control, "invalid");
+        if let Some(&first) = invalid.first() {
+            for control in &invalid {
+                self.script.dispatch_event(*control, "invalid");
             }
+            self.script.run_host_call(&format!("__celeris_focus_node({first});"));
             return true;
         }
         if !self.script.dispatch_event(form, "submit") {
@@ -937,6 +938,12 @@ impl Browser {
         let rect = page.layout.element_box(node).unwrap_or([0.0; 4]);
         page.requests.push(PageRequest::SelectPopup { options, selected, rect });
         self.select_popup = Some(node);
+    }
+
+    /// Sets the language of the engine's own strings (control labels and validation messages),
+    /// as a BCP 47 tag such as `ko-KR`. Without it the system's first language is used.
+    pub fn set_language(&mut self, tag: &str) {
+        locale::set_language(tag);
     }
 
     /// Chooses option `index` of the `<select>` whose popup is open: it becomes the selected
@@ -4078,6 +4085,23 @@ window.__log = log;
         browser.key_down("Home", "Home", super::Modifiers { ctrl: true, ..Default::default() });
         let top = browser.caret_rect().expect("caret at the start");
         assert!(top[1] >= -0.5 && top[1] <= 40.0, "{top:?}");
+    }
+
+    #[tokio::test]
+    async fn validation_messages_follow_the_language_and_a_submit_focuses_the_first_invalid_control() {
+        let html = r##"<html><body><form id="f" action="/go"><input id="a" name="q" required><input id="b" type="email" value="nope"><button id="s" type="submit">Go</button></form></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/messages").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.set_language("en-US");
+        assert_eq!(page_log(&mut browser, &rx, "console.log(document.getElementById('a').validationMessage + ' | ' + document.getElementById('b').validationMessage);"), vec!["Please fill out this field. | Please enter an email address."]);
+        browser.set_language("ko-KR");
+        assert_eq!(page_log(&mut browser, &rx, "console.log(document.getElementById('a').validationMessage + ' | ' + document.getElementById('b').validationMessage);"), vec!["이 입력란을 작성하세요. | 이메일 주소를 입력하세요."]);
+        let id = page_log(&mut browser, &rx, "console.log('ID ' + document.getElementById('s').__celeris_node());");
+        let submit: usize = id[0].trim_start_matches("ID ").parse().unwrap();
+        browser.submit(submit);
+        assert_eq!(page_log(&mut browser, &rx, "console.log('FOCUS ' + document.activeElement.id);"), vec!["FOCUS a"]);
     }
 
     #[tokio::test]

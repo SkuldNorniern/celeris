@@ -499,6 +499,11 @@
   // it, asks the host to navigate; submit() asks without the event. The host reads the request
   // in __celeris_form_request (the form's node id) and clears it.
   window.__celeris_form_request = 0;
+  // The host focuses a control (the first invalid one, on a native submit).
+  window.__celeris_focus_node = function (node) {
+    var element = document.__celeris_wrap(node);
+    if (element && element.focus) element.focus();
+  };
   elementProto.requestSubmit = function () {
     if (this.tagName !== 'FORM') throw new TypeError('requestSubmit is only defined on form elements');
     if (!this.hasAttribute('novalidate') && !this.checkValidity()) return;
@@ -566,7 +571,7 @@
   Object.defineProperty(elementProto, 'validationMessage', {
     configurable: true,
     get: function () {
-      return this.__celerisIsInvalid() ? 'Please fill out this field.' : '';
+      return this.__celerisValidationMessage();
     }
   });
 

@@ -1,5 +1,5 @@
 //! UI strings the engine draws itself (file input labels, validation messages), in the page's
-//! language. The language follows the `lang` the host sets; English is the default.
+//! language: the host's choice, else the system language. English is the fallback.
 
 use std::cell::Cell;
 
@@ -24,17 +24,21 @@ pub enum Text {
 }
 
 thread_local! {
-    static LANGUAGE: Cell<Language> = const { Cell::new(Language::English) };
+    static OVERRIDE: Cell<Option<Language>> = const { Cell::new(None) };
 }
 
 /// Sets the language from a BCP 47 tag such as `ko-KR` or `en-US`. Korean for `ko*`, else English.
 pub fn set_language(tag: &str) {
     let language = if tag.trim().to_ascii_lowercase().starts_with("ko") { Language::Korean } else { Language::English };
-    LANGUAGE.with(|cell| cell.set(language));
+    OVERRIDE.with(|cell| cell.set(Some(language)));
 }
 
+/// The language the engine's strings use: the one set with `set_language`, else the system's first language.
 pub fn language() -> Language {
-    LANGUAGE.with(Cell::get)
+    OVERRIDE.with(Cell::get).unwrap_or_else(|| {
+        let system = crate::networking::languages().first().map(String::as_str).unwrap_or("en");
+        if system.to_ascii_lowercase().starts_with("ko") { Language::Korean } else { Language::English }
+    })
 }
 
 pub fn text(key: Text) -> &'static str {

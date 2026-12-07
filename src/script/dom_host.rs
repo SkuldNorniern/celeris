@@ -102,6 +102,8 @@ const WRAP_NODE: u32 = 7001;
 const DECLARED: u32 = 7002;
 /// `element.__celerisIsInvalid()`: whether the element fails a form constraint.
 const INVALID: u32 = 7007;
+/// `element.__celerisValidationMessage()`: the message for the element's failed constraint, in the page's language.
+const VALIDATION_MESSAGE: u32 = 7023;
 /// `document.__celerisSetAdoptedCss(text)`: adds the rules of CSS text to the page.
 const SET_ADOPTED_CSS: u32 = 7003;
 /// `document.__celerisParseCss(text)`: the rules of CSS text as JSON, for the CSSOM.
@@ -416,6 +418,7 @@ impl DocumentHost {
             (RECT, "getBoundingClientRect", 0),
             (DECLARED, "__celerisDeclared", 1),
             (INVALID, "__celerisIsInvalid", 0),
+            (VALIDATION_MESSAGE, "__celerisValidationMessage", 0),
         ]);
         accessors(heap, element_proto, &[
             ("innerText", TEXT_GET, Some(TEXT_SET)),
@@ -1035,6 +1038,7 @@ impl DocumentHost {
                 })
             }
             INVALID => Ok(Value::Bool(self.layout.as_ref().is_some_and(|layout| layout.is_invalid(id)))),
+            VALIDATION_MESSAGE => Ok(Value::String(self.layout.as_ref().map(|layout| layout.validation_message(id)).unwrap_or_default())),
             RECT => {
                 let [x, y, width, height] = self.layout.as_ref().and_then(|layout| layout.element_box(id)).unwrap_or([0.0; 4]);
                 let rect = heap.alloc_object();

@@ -4,6 +4,7 @@
 mod pattern;
 
 use crate::dom::Node;
+use crate::locale::Text;
 
 /// The lower-cased `type` of an `<input>`, `text` when absent.
 fn input_type(node: &Node) -> String {
@@ -66,22 +67,24 @@ pub fn option_value(option: &Node) -> String {
 /// Whether the control fails one of its constraints. `ancestors` runs from the root down to the
 /// parent. Controls that are not candidates never fail.
 pub fn is_invalid(node: &Node, ancestors: &[&Node]) -> bool {
+    invalid_reason(node, ancestors).is_some()
+}
+
+/// The constraint a control fails, as the message to show for it. None when it is valid.
+pub fn invalid_reason(node: &Node, ancestors: &[&Node]) -> Option<Text> {
     if !is_candidate(node) {
-        return false;
+        return None;
     }
     let tag = node.tag_name().map(str::to_ascii_lowercase).unwrap_or_default();
     if tag == "input" && matches!(input_type(node).as_str(), "checkbox" | "radio") {
-        return node.get_attribute("required").is_some() && !checked_in_group(node, ancestors);
+        return (node.get_attribute("required").is_some() && !checked_in_group(node, ancestors)).then_some(Text::ValueMissing);
     }
     let value = value_of(node);
     if node.get_attribute("required").is_some() && value.is_empty() {
-        return true;
+        return Some(Text::ValueMissing);
     }
-    if value.is_empty() {
-        return false;
-    }
-    if tag == "select" {
-        return false;
+    if value.is_empty() || tag == "select" {
+        return None;
     }
     if tag == "input" {
         match input_type(node).as_str() {
@@ -89,22 +92,25 @@ pub fn is_invalid(node: &Node, ancestors: &[&Node]) -> bool {
                 let multiple = node.get_attribute("multiple").is_some();
                 let addresses: Vec<&str> = if multiple { value.split(',').map(str::trim).collect() } else { vec![value.trim()] };
                 if addresses.iter().any(|a| !valid_email(a)) {
-                    return true;
+                    return Some(Text::TypeMismatchEmail);
                 }
             }
             "url" => {
                 if !valid_url(value.trim()) {
-                    return true;
+                    return Some(Text::TypeMismatchUrl);
                 }
             }
             "number" => {
-                let Ok(n) = value.trim().parse::<f64>() else { return true };
+                let Ok(n) = value.trim().parse::<f64>() else { return Some(Text::BadInput) };
                 if !n.is_finite() {
-                    return true;
+                    return Some(Text::BadInput);
                 }
                 let bound = |name: &str| node.get_attribute(name).and_then(|v| v.trim().parse::<f64>().ok());
-                if bound("min").is_some_and(|min| n < min) || bound("max").is_some_and(|max| n > max) {
-                    return true;
+                if bound("min").is_some_and(|min| n < min) {
+                    return Some(Text::RangeUnderflow);
+                }
+                if bound("max").is_some_and(|max| n > max) {
+                    return Some(Text::RangeOverflow);
                 }
             }
             _ => {}
@@ -112,10 +118,10 @@ pub fn is_invalid(node: &Node, ancestors: &[&Node]) -> bool {
     }
     if let Some(pattern) = node.get_attribute("pattern") {
         if pattern::matches_whole(pattern, &value) == Some(false) {
-            return true;
+            return Some(Text::PatternMismatch);
         }
     }
-    false
+    None
 }
 
 /// A radio button's group (same `name` in the same form, or in the whole document when outside a
@@ -177,6 +183,15 @@ fn path_to<'a>(node: &'a Node, id: usize, path: &mut Vec<&'a Node>) -> Option<&'
     }
     path.pop();
     None
+}
+
+/// The validation message of the node with `id` in the tree at `root`, empty when it is valid.
+pub fn validation_message_by_id(root: &Node, id: usize) -> String {
+    let mut path = Vec::new();
+    match path_to(root, id, &mut path).and_then(|target| invalid_reason(target, &path)) {
+        Some(reason) => crate::locale::text(reason).to_string(),
+        None => String::new(),
+    }
 }
 
 /// Whether the node with `id` in the tree at `root` fails a constraint.
