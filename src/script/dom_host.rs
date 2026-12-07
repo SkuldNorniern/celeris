@@ -112,6 +112,23 @@ const SCROLL_POS: u32 = 7005;
 /// `document.__celerisSetState(hover, active, focus, focusVisible)`: the elements (node ids, 0 for
 /// none) the pointer hovers, the page is pressing and the focus is on, for `:hover`, `:active` and `:focus`.
 const SET_STATE: u32 = 7006;
+/// Select and option accessors: `select.value`, `selectedIndex`, `options`, `selectedOptions`,
+/// `length`; `option.value`, `text`, `label`, `selected` and `defaultSelected`.
+const SELECT_VALUE_GET: u32 = 7008;
+const SELECT_VALUE_SET: u32 = 7009;
+const SELECT_INDEX_GET: u32 = 7010;
+const SELECT_INDEX_SET: u32 = 7011;
+const SELECT_OPTIONS: u32 = 7012;
+const SELECT_SELECTED_OPTIONS: u32 = 7013;
+const SELECT_LENGTH: u32 = 7014;
+const OPTION_VALUE_GET: u32 = 7015;
+const OPTION_VALUE_SET: u32 = 7016;
+const OPTION_TEXT: u32 = 7017;
+const OPTION_LABEL: u32 = 7018;
+const OPTION_SELECTED_GET: u32 = 7019;
+const OPTION_SELECTED_SET: u32 = 7020;
+const OPTION_DEFAULT_SELECTED_GET: u32 = 7021;
+const OPTION_DEFAULT_SELECTED_SET: u32 = 7022;
 
 /// Properties that read and write an attribute of the same meaning.
 const REFLECTED: &[(&str, &str)] = &[
@@ -512,6 +529,24 @@ impl DocumentHost {
             if let Some(proto) = by_tag.get(tag) {
                 heap.set_prototype(*proto, Some(media_proto));
             }
+        }
+        if let Some(&select_proto) = by_tag.get("select") {
+            accessors(heap, select_proto, &[
+                ("value", SELECT_VALUE_GET, Some(SELECT_VALUE_SET)),
+                ("selectedIndex", SELECT_INDEX_GET, Some(SELECT_INDEX_SET)),
+                ("options", SELECT_OPTIONS, None),
+                ("selectedOptions", SELECT_SELECTED_OPTIONS, None),
+                ("length", SELECT_LENGTH, None),
+            ]);
+        }
+        if let Some(&option_proto) = by_tag.get("option") {
+            accessors(heap, option_proto, &[
+                ("value", OPTION_VALUE_GET, Some(OPTION_VALUE_SET)),
+                ("text", OPTION_TEXT, None),
+                ("label", OPTION_LABEL, None),
+                ("selected", OPTION_SELECTED_GET, Some(OPTION_SELECTED_SET)),
+                ("defaultSelected", OPTION_DEFAULT_SELECTED_GET, Some(OPTION_DEFAULT_SELECTED_SET)),
+            ]);
         }
         realm.set_global("document", Value::Object(document));
         for (name, proto) in [
@@ -1178,6 +1213,68 @@ impl DocumentHost {
                 self.set_attribute(id, attribute, Some(string_argument(args, 0)?));
                 Ok(Value::Undefined)
             }
+            SELECT_VALUE_GET => {
+                let options = self.options_of(id);
+                Ok(Value::String(self.selected_index(id).map(|i| self.option_value(options[i])).unwrap_or_default()))
+            }
+            SELECT_VALUE_SET => {
+                let value = string_argument(args, 0)?;
+                let options = self.options_of(id);
+                if let Some(index) = options.iter().position(|o| self.option_value(*o) == value) {
+                    self.choose_option(id, index);
+                }
+                Ok(Value::Undefined)
+            }
+            SELECT_INDEX_GET => Ok(Value::Number(self.selected_index(id).map_or(-1.0, |i| i as f64))),
+            SELECT_INDEX_SET => {
+                let index = match args.first() {
+                    Some(Value::Number(n)) => *n,
+                    Some(Value::Int(n)) => *n as f64,
+                    _ => -1.0,
+                };
+                if index >= 0.0 && (index as usize) < self.options_of(id).len() {
+                    self.choose_option(id, index as usize);
+                }
+                Ok(Value::Undefined)
+            }
+            SELECT_OPTIONS => Ok(self.list(self.options_of(id), heap)),
+            SELECT_SELECTED_OPTIONS => {
+                let selected = self.selected_index(id).map(|i| self.options_of(id)[i]).into_iter().collect();
+                Ok(self.list(selected, heap))
+            }
+            SELECT_LENGTH => Ok(Value::Number(self.options_of(id).len() as f64)),
+            OPTION_VALUE_GET => Ok(Value::String(self.option_value(id))),
+            OPTION_VALUE_SET => {
+                let value = string_argument(args, 0)?;
+                self.set_attribute(id, "value", Some(value));
+                Ok(Value::Undefined)
+            }
+            OPTION_TEXT => Ok(Value::String(self.option_text(id))),
+            OPTION_LABEL => Ok(Value::String(self.attribute(id, "label").unwrap_or_else(|| self.option_text(id)))),
+            OPTION_SELECTED_GET => {
+                let owner = self.owning_select(id);
+                let selected = owner.and_then(|select| self.selected_index(select).map(|i| self.options_of(select)[i] == id));
+                Ok(Value::Bool(selected.unwrap_or(false)))
+            }
+            OPTION_SELECTED_SET => {
+                let on = args.first().is_some_and(truthy);
+                match (on, self.owning_select(id)) {
+                    (true, Some(select)) => {
+                        if let Some(index) = self.options_of(select).iter().position(|o| *o == id) {
+                            self.choose_option(select, index);
+                        }
+                    }
+                    (false, _) => self.set_attribute(id, "selected", None),
+                    _ => {}
+                }
+                Ok(Value::Undefined)
+            }
+            OPTION_DEFAULT_SELECTED_GET => Ok(Value::Bool(self.attribute(id, "selected").is_some())),
+            OPTION_DEFAULT_SELECTED_SET => {
+                let on = args.first().is_some_and(truthy);
+                self.set_attribute(id, "selected", on.then(String::new));
+                Ok(Value::Undefined)
+            }
             b if (FLAG_GET..FLAG_GET + FLAGS.len() as u32).contains(&b) => {
                 Ok(Value::Bool(self.attribute(id, FLAGS[(b - FLAG_GET) as usize].1).is_some()))
             }
@@ -1188,6 +1285,63 @@ impl DocumentHost {
             }
             _ => Err(type_error("Unknown document binding")),
         }
+    }
+
+    /// The options of a select, in tree order (inside optgroups too).
+    fn options_of(&self, select: usize) -> Vec<usize> {
+        fn collect(node: &Node, out: &mut Vec<usize>) {
+            for child in node.children().iter() {
+                if child.is_element("option") {
+                    out.push(child.id());
+                } else if child.is_element("optgroup") {
+                    collect(child, out);
+                }
+            }
+        }
+        self.with_forest(|f| {
+            let mut out = Vec::new();
+            if let Some(node) = f.get_ref(select) {
+                collect(node, &mut out);
+            }
+            out
+        })
+    }
+
+    /// The index of the selected option: the first one marked `selected`, else the first option
+    /// (what a single select shows). None when there are no options.
+    fn selected_index(&self, select: usize) -> Option<usize> {
+        let options = self.options_of(select);
+        options.iter().position(|o| self.attribute(*o, "selected").is_some()).or(if options.is_empty() { None } else { Some(0) })
+    }
+
+    /// Makes option `index` the only selected one of the select.
+    fn choose_option(&self, select: usize, index: usize) {
+        for (i, option) in self.options_of(select).into_iter().enumerate() {
+            self.set_attribute(option, "selected", (i == index).then(String::new));
+        }
+    }
+
+    /// The select an option belongs to (its parent, or its optgroup's parent).
+    fn owning_select(&self, option: usize) -> Option<usize> {
+        let parent = self.with_forest(|f| f.parent_of(option).map(|(p, _)| p))?;
+        let is_group = self.with_forest(|f| f.get_ref(parent).is_some_and(|n| n.is_element("optgroup")));
+        if is_group { self.owning_select(parent) } else { Some(parent) }
+    }
+
+    /// An option's value: its `value` attribute, else its text.
+    fn option_value(&self, option: usize) -> String {
+        self.attribute(option, "value").unwrap_or_else(|| self.option_text(option))
+    }
+
+    /// An option's text with whitespace collapsed, as `option.text` gives it.
+    fn option_text(&self, option: usize) -> String {
+        let mut text = String::new();
+        self.with_forest(|f| {
+            if let Some(node) = f.get_ref(option) {
+                dom_tree::text_content(node, &mut text);
+            }
+        });
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
     /// Whether the node is a `<textarea>`.

@@ -3992,6 +3992,23 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn select_value_index_and_options_follow_the_selection() {
+        let html = r##"<html><body><select id="s"><option value="a">  Apple  </option><optgroup label="g"><option id="o2" value="b">Banana</option></optgroup><option>Cherry</option></select></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/select-native").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let initial = page_log(&mut browser, &rx, "var s = document.getElementById('s'); console.log([s.value, s.selectedIndex, s.length, s.options.length, s.selectedOptions.length, s.options[0].text, document.getElementById('o2').label].join('|'));");
+        assert_eq!(initial, vec!["a|0|3|3|1|Apple|Banana"]);
+        let set = page_log(&mut browser, &rx, "var s = document.getElementById('s'); s.value = 'b'; console.log([s.selectedIndex, s.value, document.getElementById('o2').selected, s.options[0].selected].join('|'));");
+        assert_eq!(set, vec!["1|b|true|false"]);
+        let by_index = page_log(&mut browser, &rx, "var s = document.getElementById('s'); s.selectedIndex = 2; console.log([s.value, s.options[1].selected, s.selectedOptions[0].text].join('|'));");
+        assert_eq!(by_index, vec!["Cherry|false|Cherry"]);
+        let default_flag = page_log(&mut browser, &rx, "var o = document.getElementById('o2'); o.defaultSelected = true; console.log([o.defaultSelected, document.getElementById('s').value].join('|'));");
+        assert_eq!(default_flag, vec!["true|b"]);
+    }
+
+    #[tokio::test]
     async fn clicks_place_the_caret_and_double_clicks_select_words() {
         let html = r##"<html><body style="margin:0"><p id="p" style="margin:0;font-size:20px;width:300px">hello world</p><input id="f" value="abc def" style="margin:0"></body></html>"##;
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
