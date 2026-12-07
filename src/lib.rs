@@ -80,6 +80,10 @@ pub struct Browser {
     pressing: bool,
     /// The `<select>` whose popup is open (its node id), until a choice is made.
     select_popup: Option<usize>,
+    /// Animations whose start was already reported: (element, animation-name).
+    motion_animations: std::collections::HashSet<(usize, String)>,
+    /// The transition-tracked property values of each element at the last layout.
+    motion_transitions: std::collections::HashMap<usize, Vec<(String, Option<String>)>>,
     /// How many frames this browser's document is nested in.
     frame_depth: u32,
     /// The embedder's text measurer, handed on to child frames.
@@ -294,6 +298,8 @@ impl Browser {
             zoom: 1.0,
             pressing: false,
             select_popup: None,
+            motion_animations: std::collections::HashSet::new(),
+            motion_transitions: std::collections::HashMap::new(),
             frame_depth: 0,
             measure: None,
             import_tx,
@@ -359,7 +365,106 @@ impl Browser {
         let page = self.page.as_ref()?;
         let mut list = page.layout.relayout();
         self.paint_selection(&mut list);
+        self.schedule_motion_events();
         Some(list)
+    }
+
+    /// Reports the page's motion as events, with the end state already applied: an animation fires
+    /// `animationstart` and, after its duration times its iterations, `animationend` (none when it
+    /// repeats forever). A property that changed since the last layout, on an element with a
+    /// `transition`, fires `transitionend` after the transition's duration. The events are timers in
+    /// the page, so `pump` delivers them.
+    fn schedule_motion_events(&mut self) {
+        const TRANSITIONED: &[&str] = &[
+            "opacity", "transform", "background-color", "color", "width", "height", "top", "left", "right", "bottom",
+            "margin-top", "margin-left", "padding-top", "padding-left", "visibility", "border-color", "box-shadow", "font-size",
+        ];
+        const TIMING: &[&str] = &[
+            "ease", "linear", "ease-in", "ease-out", "ease-in-out", "step-start", "step-end", "normal", "reverse",
+            "alternate", "alternate-reverse", "forwards", "backwards", "both", "none", "running", "paused", "initial",
+        ];
+        // A time token in milliseconds (`0.3s`, `300ms`).
+        fn time_ms(token: &str) -> Option<f32> {
+            let token = token.to_ascii_lowercase();
+            if let Some(ms) = token.strip_suffix("ms") {
+                ms.parse().ok()
+            } else {
+                token.strip_suffix('s')?.parse::<f32>().ok().map(|s| s * 1000.0)
+            }
+        }
+        // The items of a comma list, each as its whitespace-separated tokens.
+        fn items(text: &str) -> Vec<Vec<String>> {
+            text.split(',').map(|item| item.split_whitespace().map(str::to_string).collect()).collect()
+        }
+        // Each animation of an element: (name, duration ms, iteration count, or None when infinite).
+        fn animations(text: &str) -> Vec<(String, f32, Option<f32>)> {
+            items(text)
+                .into_iter()
+                .filter_map(|tokens| {
+                    let name = tokens.iter().find(|t| time_ms(t).is_none() && !TIMING.contains(&t.as_str()) && t.parse::<f32>().is_err() && t.as_str() != "infinite")?.clone();
+                    let duration = tokens.iter().find_map(|t| time_ms(t)).unwrap_or(0.0);
+                    let repeats = if tokens.iter().any(|t| t == "infinite") { None } else { Some(tokens.iter().find_map(|t| t.parse::<f32>().ok()).unwrap_or(1.0)) };
+                    Some((name, duration, repeats))
+                })
+                .collect()
+        }
+        // Each transition of an element: (property, duration ms).
+        fn transitions(text: &str) -> Vec<(String, f32)> {
+            items(text)
+                .into_iter()
+                .map(|tokens| {
+                    let property = tokens.iter().find(|t| time_ms(t).is_none() && !TIMING.contains(&t.as_str())).cloned().unwrap_or_else(|| "all".into());
+                    (property, tokens.iter().find_map(|t| time_ms(t)).unwrap_or(0.0))
+                })
+                .collect()
+        }
+        let Some(page) = self.page.as_ref() else { return };
+        let mut ids = Vec::new();
+        fn elements(node: &dom::Node, out: &mut Vec<usize>) {
+            for child in node.children().iter() {
+                if child.tag_name().is_some() {
+                    out.push(child.id());
+                }
+                elements(child, out);
+            }
+        }
+        elements(&page.root.borrow(), &mut ids);
+        let layout = &page.layout;
+        let mut calls = String::new();
+        for id in ids {
+            if let Some(shorthand) = layout.computed_text(id, "animation") {
+                for (name, duration, repeats) in animations(&shorthand) {
+                    if self.motion_animations.insert((id, name.clone())) {
+                        calls.push_str(&format!("__celeris_schedule_event({id}, 'animationstart', {}, 0, '');", crate::indexed_db::json_string(&name)));
+                        if let Some(count) = repeats {
+                            calls.push_str(&format!("__celeris_schedule_event({id}, 'animationend', {}, {}, '');", crate::indexed_db::json_string(&name), (duration * count).max(0.0)));
+                        }
+                    }
+                }
+            }
+            let Some(shorthand) = layout.computed_text(id, "transition") else { continue };
+            let tracked = transitions(&shorthand);
+            if tracked.iter().all(|(_, duration)| *duration <= 0.0) {
+                continue;
+            }
+            let snapshot: Vec<(String, Option<String>)> = TRANSITIONED.iter().map(|p| (p.to_string(), layout.computed_text(id, p))).collect();
+            if let Some(previous) = self.motion_transitions.get(&id) {
+                for (property, value) in &snapshot {
+                    let old = previous.iter().find(|(p, _)| p == property).and_then(|(_, v)| v.as_ref());
+                    let changed = old != value.as_ref();
+                    if !changed {
+                        continue;
+                    }
+                    if let Some((_, duration)) = tracked.iter().find(|(p, _)| p == "all" || p == property) {
+                        calls.push_str(&format!("__celeris_schedule_event({id}, 'transitionend', '', {duration}, {});", crate::indexed_db::json_string(property)));
+                    }
+                }
+            }
+            self.motion_transitions.insert(id, snapshot);
+        }
+        if !calls.is_empty() {
+            self.script.run_host_call(&calls);
+        }
     }
 
     /// Adds the selection's highlight and the caret to a display list: a translucent box over each
@@ -1353,6 +1458,8 @@ impl Browser {
         drop(root);
         layout.set_sheets(sheets);
         layout.mark_dirty();
+        self.motion_animations.clear();
+        self.motion_transitions.clear();
         self.page = Some(Page {
             root: std::rc::Rc::clone(&shared_dom_root),
             base_url: url.to_string(),
@@ -4183,6 +4290,34 @@ window.__log = log;
         assert!(round_marks.iter().any(|d| d.abs() < 0.01), "the radio mark is a full circle: {round_marks:?}");
         let frames = items.items().iter().filter(|i| matches!(i, rendering::DisplayItem::RoundedBox { radius, width, .. } if (radius - width / 2.0).abs() < 0.01)).count();
         assert!(frames >= 1, "the radio frame is a circle");
+    }
+
+    #[tokio::test]
+    async fn animations_and_transitions_report_their_end_events() {
+        let html = r##"<html><body><div id="a" style="animation: fade 0.05s; transition: opacity 0.05s">x</div><div id="t" style="transition: opacity 0.05s">y</div><script>
+            var log = [];
+            document.getElementById('a').addEventListener('animationstart', function (e) { log.push('start ' + e.animationName); });
+            document.getElementById('a').addEventListener('animationend', function (e) { log.push('end ' + e.animationName); });
+            document.getElementById('t').addEventListener('transitionend', function (e) { log.push('transition ' + e.propertyName); });
+            window.__log = log;
+        </script></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/motion").await.unwrap();
+        browser.reflow();
+        browser.pump();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.evaluate_script("document.getElementById('t').style.opacity = '0.5';", "probe").unwrap();
+        browser.reflow();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        for _ in 0..4 {
+            browser.pump();
+        }
+        browser.evaluate_script("console.log(window.__log.join(','));", "probe").unwrap();
+        let logged: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        let log = logged.last().cloned().unwrap_or_default();
+        assert!(log.contains("start fade") && log.contains("end fade"), "{logged:?}");
+        assert!(log.contains("transition opacity"), "{log}");
     }
 
     #[tokio::test]

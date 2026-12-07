@@ -499,6 +499,17 @@
   // it, asks the host to navigate; submit() asks without the event. The host reads the request
   // in __celeris_form_request (the form's node id) and clears it.
   window.__celeris_form_request = 0;
+  // Motion events the host schedules (animationstart/end, transitionend): fired after `delay` ms.
+  window.__celeris_schedule_event = function (node, type, name, delay, property) {
+    setTimeout(function () {
+      var target = document.__celeris_wrap(node);
+      if (!target) return;
+      var event = type.indexOf('animation') === 0
+        ? new AnimationEvent(type, { bubbles: true, animationName: name })
+        : new TransitionEvent(type, { bubbles: true, propertyName: property });
+      target.dispatchEvent(event);
+    }, delay);
+  };
   // The host focuses a control (the first invalid one, on a native submit).
   window.__celeris_focus_node = function (node) {
     var element = document.__celeris_wrap(node);
