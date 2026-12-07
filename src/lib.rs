@@ -4350,6 +4350,19 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn light_dark_polyfill_backgrounds_paint() {
+        let html = r##"<html><head><style>:root{--lightningcss-light:initial;--lightningcss-dark:;--c:var(--lightningcss-light, rgb(13,13,13)) var(--lightningcss-dark, rgb(255,255,255))}#b{margin:0;width:50px;height:20px;background:var(--c);background-color:var(--c)}</style></head><body style="margin:0"><button id="b" style="margin:0;border:0;padding:0;width:50px;height:20px">x</button></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: false }).unwrap();
+        browser.load_html(html, "https://example.test/bgvar").await.unwrap();
+        let items = browser.reflow().unwrap();
+        let fills: Vec<(u8, u8, u8, u8)> = items.items().iter().filter_map(|i| match i {
+            rendering::DisplayItem::Rectangle { color, .. } | rendering::DisplayItem::RoundedBox { fill: Some(color), .. } => Some(color.rgba()),
+            _ => None,
+        }).collect();
+        assert!(fills.contains(&(13, 13, 13, 255)), "{fills:?}");
+    }
+
+    #[tokio::test]
     async fn light_dark_polyfill_variables_resolve_to_the_light_colour() {
         let html = r##"<html><head><style>:root{--lightningcss-light:initial;--lightningcss-dark:;--c:var(--lightningcss-light, rgb(13,13,13)) var(--lightningcss-dark, rgb(255,255,255))}body{color:var(--c)}</style></head><body><p id="p" style="margin:0">hi</p></body></html>"##;
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: false }).unwrap();

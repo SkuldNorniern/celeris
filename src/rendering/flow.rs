@@ -301,6 +301,10 @@ struct Frag {
     children: Vec<Frag>,
     /// Painted after in-flow children (positioned boxes).
     overlays: Vec<Frag>,
+    /// The `z-index` of a positioned box (0 for auto): overlays paint in this order.
+    z_index: i32,
+    /// A positioned box with a `z-index`: it paints after the in-flow content around it.
+    stacked: bool,
     /// For a scroll container (`overflow: auto` or `scroll`): how far its content reaches
     /// below the top of the box, the extent a scroll moves within.
     scroll_extent: Option<f32>,
@@ -447,14 +451,25 @@ fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     for (node, [rx, ry, rw, rh]) in &frag.regions {
         list.add_hit(*node, x + rx, y + ry, *rw, *rh);
     }
-    for child in &frag.children {
+    // Positioned boxes with a negative z-index paint behind the in-flow content.
+    let mut behind: Vec<&Frag> = frag.children.iter().filter(|child| child.stacked && child.z_index < 0).collect();
+    behind.extend(frag.overlays.iter().filter(|overlay| overlay.z_index < 0));
+    behind.sort_by_key(|overlay| overlay.z_index);
+    for child in behind {
+        flatten(child, x, y, list);
+    }
+    for child in frag.children.iter().filter(|child| !child.stacked) {
         flatten(child, x, y, list);
     }
     if frag.clip.is_some() {
         list.add_item(DisplayItem::Unclip);
     }
     list.hit_clip = saved_hit_clip;
-    for child in &frag.overlays {
+    // Positioned boxes paint in z-index order, after the in-flow content; equal ones in tree order.
+    let mut late: Vec<&Frag> = frag.children.iter().filter(|child| child.stacked && child.z_index >= 0).collect();
+    late.extend(frag.overlays.iter().filter(|overlay| overlay.z_index >= 0));
+    late.sort_by_key(|overlay| overlay.z_index);
+    for child in late {
         flatten(child, x, y, list);
     }
 }
@@ -1134,6 +1149,8 @@ impl<'a> Context<'a> {
 
     fn offset_relative(&self, frag: &mut Frag, style: &Style, cb: f32) {
         translate(frag, style);
+        frag.stacked = style.position != Position::Static && style.z_index.is_some();
+        frag.z_index = style.z_index.unwrap_or(0);
         if style.position != Position::Relative {
             return;
         }
@@ -1169,6 +1186,7 @@ impl<'a> Context<'a> {
             (None, None) => static_y + laid.margin[0],
         };
         translate(&mut frag, style);
+        frag.z_index = style.z_index.unwrap_or(0);
         if style.position == Position::Fixed && t.is_none() && b.is_none() {
             frag.y = static_y + laid.margin[0];
         }

@@ -199,6 +199,8 @@ pub struct Style {
     pub overflow_scroll: bool,
     /// `appearance: none`: a form control keeps no default look and paints none of its parts.
     pub appearance_none: bool,
+    /// `z-index` (None for `auto`): the stacking order of positioned boxes.
+    pub z_index: Option<i32>,
     // Inherited.
     pub color: Color,
     pub families: Vec<String>,
@@ -289,6 +291,7 @@ impl Style {
             overflow_hidden: false,
             overflow_scroll: false,
             appearance_none: false,
+            z_index: None,
             color: Color::new(0, 0, 0, 255),
             families: vec!["sans-serif".into()],
             font_size: ROOT_FONT,
@@ -1505,6 +1508,7 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
             }
         }
         "visibility" => style.visible = !matches!(k.as_deref(), Some("hidden") | Some("collapse")),
+        "z-index" => style.z_index = if k.as_deref() == Some("auto") { None } else { number(value).map(|n| n.round() as i32) },
         "pointer-events" => style.no_pointer = k.as_deref() == Some("none"),
         "transform" => style.translate = transform_translation(value, font, viewport),
         "translate" => {
