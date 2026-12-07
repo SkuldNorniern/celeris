@@ -1609,12 +1609,15 @@ impl<'a> Context<'a> {
                         frag.text_runs.push(crate::rendering::TextRun { node: source.0, start: source.1, x, y: baseline - style.font_size, height: style.font_size * 1.25, boundaries: vec![x, x + width] });
                     }
                     let joinable = run.as_ref().is_some_and(|(_, rx, rw, rs, rh)| Rc::ptr_eq(rs, style) && rh == href && (rx + rw - x).abs() < 0.5);
+                    // A zero-width space is only a place a line may break: it adds no character.
                     if joinable {
                         if let Some((t, _, w, _, _)) = run.as_mut() {
-                            t.push(' ');
+                            if *width > 0.0 {
+                                t.push(' ');
+                            }
                             *w += width;
                         }
-                    } else if style.underline {
+                    } else if style.underline && *width > 0.0 {
                         // Underlines run under the spaces between words too.
                         flush(&mut run, frag);
                         if !Rc::ptr_eq(style, &Rc::new(parent.clone())) {
