@@ -3968,6 +3968,30 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn typing_advances_the_caret_and_moves_its_rect() {
+        let html = r##"<html><body style="margin:0"><input id="f" style="margin:0;width:200px;height:30px;font-size:20px"></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/caret").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let (x, y) = center_of(&mut browser, "f");
+        browser.pointer_down_button(x, y, 0);
+        browser.pointer_up_button(x, y, 0);
+        let before = browser.caret_rect().expect("a focused field has a caret");
+        browser.text_input("a");
+        browser.text_input("b");
+        assert_eq!(page_log(&mut browser, &rx, "console.log('SS ' + document.getElementById('f').selectionStart + ' ' + document.getElementById('f').value);"), vec!["SS 2 ab"]);
+        assert_eq!(browser.caret_position().map(|(_, offset)| offset), Some(2));
+        let after = browser.caret_rect().expect("the caret is still shown");
+        assert!(after[0] > before[0], "the caret moved right: {before:?} -> {after:?}");
+        browser.key_down("Backspace", "Backspace", super::Modifiers::default());
+        assert_eq!(browser.caret_position().map(|(_, offset)| offset), Some(1));
+        browser.ime_start();
+        browser.ime_end("한");
+        assert_eq!(browser.caret_position().map(|(_, offset)| offset), Some(2), "the committed composition leaves the caret after it");
+    }
+
+    #[tokio::test]
     async fn clicks_place_the_caret_and_double_clicks_select_words() {
         let html = r##"<html><body style="margin:0"><p id="p" style="margin:0;font-size:20px;width:300px">hello world</p><input id="f" value="abc def" style="margin:0"></body></html>"##;
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();

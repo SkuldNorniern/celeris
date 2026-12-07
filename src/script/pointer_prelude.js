@@ -68,6 +68,7 @@
   // Tells the host what is hovered, pressed and focused, so the cascade can match them.
   function publish() {
     window.__celeris_focused = idOf(focused);
+    publishSelection();
     document.__celerisSetState(idOf(hovered), idOf(pressed), idOf(focused), keyboardFocus);
   }
 
@@ -924,6 +925,8 @@
     state.target.dispatchEvent(new CompositionEvent(phase === 'end' ? 'compositionend' : 'compositionupdate', { bubbles: true, cancelable: false, data: data }));
     if (isTextField(state.target)) {
       setValue(state.target, state.base + data);
+      var end = (state.base + data).length;
+      setCaret(state.target, end, end);
       fireInput(state.target, data, 'insertCompositionText', phase !== 'end');
     }
     publish();
