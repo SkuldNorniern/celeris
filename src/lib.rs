@@ -355,6 +355,7 @@ impl Browser {
     /// Rebuilds the current document's frame without fetching resources or
     /// re-running scripts. Returns None before a page has loaded.
     pub fn reflow(&mut self) -> Option<rendering::DisplayList> {
+        self.sync_field_caret();
         let page = self.page.as_ref()?;
         let mut list = page.layout.relayout();
         self.paint_selection(&mut list);
@@ -1030,7 +1031,15 @@ impl Browser {
     /// The text position under the window point `(x, y)`: the DOM text node (or text field) and
     /// the character offset in its text, the boundary nearest the point. `None` over no text.
     pub fn hit_text(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        self.sync_field_caret();
         self.page.as_ref()?.layout.text_offset_at((x, y))
+    }
+
+    /// Gives the layout the focused field's caret, so the field scrolls to keep it in view.
+    fn sync_field_caret(&self) {
+        if let Some(page) = self.page.as_ref() {
+            page.layout.set_field_caret(self.caret_position());
+        }
     }
 
     /// [`Browser::pointer_down`] for the given button: 0 primary, 1 middle, 2 secondary.
@@ -1090,6 +1099,7 @@ impl Browser {
     /// inside a field this is the whole field. `None` when nothing is focused or the element
     /// is not laid out.
     pub fn caret_rect(&self) -> Option<[f32; 4]> {
+        self.sync_field_caret();
         let page = self.page.as_ref()?;
         let node = self.script.host_number("__celeris_focused");
         if node == 0 {
@@ -4028,6 +4038,46 @@ window.__log = log;
         assert!(blue.iter().any(|(w, h)| (*w - 14.0).abs() < 0.5 && (*h - 14.0).abs() < 0.5), "range thumb: {blue:?}");
         let thumbs = blue.iter().filter(|(w, h)| (*w - 14.0).abs() < 0.5 && (*h - 14.0).abs() < 0.5).count();
         assert_eq!(thumbs, 1, "only the default range has a thumb");
+    }
+
+    #[tokio::test]
+    async fn a_field_scrolls_to_keep_its_caret_in_view() {
+        let html = r##"<html><body style="margin:0"><input id="f" style="margin:0;width:60px;height:30px;padding:0;border:0;font-size:20px"></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/scroll").await.unwrap();
+        let (x, y) = center_of(&mut browser, "f");
+        browser.pointer_down_button(x, y, 0);
+        browser.pointer_up_button(x, y, 0);
+        let field = browser.page.as_ref().unwrap().layout.element_box(browser.caret_position().unwrap().0).unwrap();
+        browser.text_input("abcdefghijklmnopqrstuvwxyz");
+        let caret = browser.caret_rect().expect("the caret is shown");
+        assert!(caret[0] >= field[0] - 0.5 && caret[0] <= field[0] + field[2] + 0.5, "caret {caret:?} within field {field:?}");
+        let painted = browser.reflow().unwrap();
+        let shifted = painted.items().iter().any(|i| matches!(i, rendering::DisplayItem::Text { content, x, .. } if content.starts_with("abcdefgh") && *x < 0.0));
+        assert!(shifted, "the value is painted from a negative x, scrolled to the caret");
+        browser.key_down("Home", "Home", super::Modifiers::default());
+        let home = browser.caret_rect().expect("caret after Home");
+        assert!((home[0] - field[0]).abs() < 1.0, "Home brings the caret back to the start: {home:?}");
+    }
+
+    #[tokio::test]
+    async fn a_textarea_wraps_and_scrolls_to_keep_the_caret_visible() {
+        let html = r##"<html><body style="margin:0"><textarea id="t" style="margin:0;width:90px;height:40px;padding:0;border:0;font-size:16px;line-height:20px"></textarea></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/wrap").await.unwrap();
+        let (x, y) = center_of(&mut browser, "t");
+        browser.pointer_down_button(x, y, 0);
+        browser.pointer_up_button(x, y, 0);
+        browser.text_input("one two three four five six seven eight nine ten eleven twelve thirteen fourteen");
+        let painted = browser.reflow().unwrap();
+        let lines = painted.text_runs().len();
+        assert!(lines > 3, "the value wraps onto several lines: {lines}");
+        let caret = browser.caret_rect().expect("the caret is shown");
+        assert!(caret[1] >= -0.5 && caret[1] + caret[3] <= 40.5, "the caret's line is in view: {caret:?}");
+        assert!(caret[0] <= 90.5, "the caret stays inside the width: {caret:?}");
+        browser.key_down("Home", "Home", super::Modifiers { ctrl: true, ..Default::default() });
+        let top = browser.caret_rect().expect("caret at the start");
+        assert!(top[1] >= -0.5 && top[1] <= 40.0, "{top:?}");
     }
 
     #[tokio::test]

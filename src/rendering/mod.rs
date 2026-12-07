@@ -384,6 +384,10 @@ pub struct LayoutService {
     cascade: std::cell::RefCell<crate::css::style::Cascade>,
     /// The scroll offset (y, in page pixels) of each overflow container, by element.
     scrolls: std::cell::RefCell<HashMap<usize, f32>>,
+    /// The focused text field's caret (node, character offset), set by the browser.
+    field_caret: std::cell::Cell<Option<(usize, usize)>>,
+    /// The horizontal scroll of each text field, kept between layouts.
+    field_scrolls: std::cell::RefCell<HashMap<usize, f32>>,
     /// The page's own sheets, in document order.
     sheets: std::cell::RefCell<Vec<SheetEntry>>,
     /// The text of the stylesheet links inserted after load, by element.
@@ -465,6 +469,8 @@ impl LayoutService {
             current: std::cell::RefCell::new(None),
             cascade: std::cell::RefCell::new(Default::default()),
             scrolls: std::cell::RefCell::new(HashMap::new()),
+            field_caret: std::cell::Cell::new(None),
+            field_scrolls: std::cell::RefCell::new(HashMap::new()),
             sheets: std::cell::RefCell::new(Vec::new()),
             link_texts: std::cell::RefCell::new(std::collections::HashMap::new()),
             scroll: std::cell::Cell::new((0.0, 0.0)),
@@ -669,9 +675,19 @@ impl LayoutService {
     }
 
     /// Lays the page out now and keeps the result for geometry reads.
+    /// Sets the focused text field's caret. A change lays the page out again at the next read.
+    pub fn set_field_caret(&self, caret: Option<(usize, usize)>) {
+        if self.field_caret.get() != caret {
+            self.field_caret.set(caret);
+            self.mark_dirty();
+        }
+    }
+
     pub fn relayout(&self) -> DisplayList {
         let started = crate::script::profile::enabled().then(std::time::Instant::now);
-        let list = self.relayout_now();
+        let mut view = flow::FieldView { caret: self.field_caret.get(), scrolls: self.field_scrolls.borrow().clone() };
+        let list = flow::with_field_view(&mut view, || self.relayout_now());
+        *self.field_scrolls.borrow_mut() = view.scrolls;
         if let Some(started) = started {
             crate::script::profile::record(crate::script::profile::LAYOUT, started.elapsed());
         }

@@ -38,6 +38,26 @@ pub struct LoadedImage {
 /// Loaded images by the source written in the page (see [`image_source`]).
 pub type ImageSizes = HashMap<String, LoadedImage>;
 
+/// What a layout needs to know about text fields: the focused field's caret (node, character
+/// offset) and the horizontal scroll each field keeps. Set around a layout by `LayoutService`.
+#[derive(Default)]
+pub struct FieldView {
+    pub caret: Option<(usize, usize)>,
+    pub scrolls: HashMap<usize, f32>,
+}
+
+thread_local! {
+    static FIELD_VIEW: RefCell<FieldView> = RefCell::new(FieldView::default());
+}
+
+/// Runs `work` with the field view of the layout in progress.
+pub fn with_field_view<R>(view: &mut FieldView, work: impl FnOnce() -> R) -> R {
+    FIELD_VIEW.with(|cell| std::mem::swap(&mut *cell.borrow_mut(), view));
+    let result = work();
+    FIELD_VIEW.with(|cell| std::mem::swap(&mut *cell.borrow_mut(), view));
+    result
+}
+
 /// Laid-out child documents of `<iframe>` elements, by the iframe's node ID.
 pub type Frames = HashMap<usize, Arc<DisplayList>>;
 
@@ -487,9 +507,108 @@ impl<'a> Context<'a> {
         style
     }
 
+    /// The horizontal scroll of a text field of content width `inner_w` showing `text`: the
+    /// focused field keeps its caret in view, and the scroll is remembered between layouts.
+    fn field_scroll(&self, node: usize, text: &str, text_style: &TextStyle, inner_w: f32) -> f32 {
+        let (caret, stored) = FIELD_VIEW.with(|cell| {
+            let view = cell.borrow();
+            (view.caret, view.scrolls.get(&node).copied().unwrap_or(0.0))
+        });
+        let total = self.text_width(text, text_style);
+        let scroll = match caret {
+            Some((owner, offset)) if owner == node => {
+                let prefix: String = text.chars().take(offset).collect();
+                let at = self.text_width(&prefix, text_style);
+                let mut scroll = stored;
+                if at - scroll > inner_w {
+                    scroll = at - inner_w;
+                }
+                if at - scroll < 0.0 {
+                    scroll = at;
+                }
+                scroll.max(0.0)
+            }
+            _ => stored.min((total - inner_w).max(0.0)).max(0.0),
+        };
+        FIELD_VIEW.with(|cell| cell.borrow_mut().scrolls.insert(node, scroll));
+        scroll
+    }
+
+    /// A textarea's value as the visual lines it wraps to in `width`: each line's first character
+    /// index and its text. Breaks come after a space when one fits, else inside the word. Also the
+    /// vertical scroll (px) that keeps the caret's line in view in `height`, remembered for the field.
+    fn textarea_view(&self, node: usize, value: &str, text_style: &TextStyle, width: f32, height: f32, line: f32) -> (Vec<(usize, String)>, f32) {
+        let mut lines: Vec<(usize, String)> = Vec::new();
+        let mut index = 0usize;
+        for logical in value.split('\n') {
+            let mut start = index;
+            let mut current = String::new();
+            let mut current_start = start;
+            let mut break_at: Option<(usize, usize)> = None;
+            for c in logical.chars() {
+                current.push(c);
+                if c == ' ' {
+                    break_at = Some((current.chars().count(), current_start + current.chars().count()));
+                }
+                if self.text_width(&current, text_style) > width && current.chars().count() > 1 {
+                    let (cut_chars, next_start) = match break_at {
+                        Some((cut, next)) if cut < current.chars().count() => (cut, next),
+                        _ => {
+                            let cut = current.chars().count() - 1;
+                            (cut, current_start + cut)
+                        }
+                    };
+                    let head: String = current.chars().take(cut_chars).collect();
+                    let tail: String = current.chars().skip(cut_chars).collect();
+                    lines.push((current_start, head));
+                    current = tail;
+                    current_start = next_start;
+                    break_at = None;
+                }
+            }
+            lines.push((current_start, current));
+            start += logical.chars().count();
+            index = start + 1;
+        }
+        let visible = (height / line).floor().max(1.0) as usize;
+        let (caret, stored) = FIELD_VIEW.with(|cell| {
+            let view = cell.borrow();
+            (view.caret, view.scrolls.get(&node).copied().unwrap_or(0.0))
+        });
+        let mut top = (stored / line).round().max(0.0) as usize;
+        if let Some((owner, offset)) = caret && owner == node {
+            let caret_line = lines.iter().rposition(|(start, _)| *start <= offset).unwrap_or(0);
+            if caret_line < top {
+                top = caret_line;
+            } else if caret_line >= top + visible {
+                top = caret_line + 1 - visible;
+            }
+        }
+        top = top.min(lines.len().saturating_sub(visible));
+        let scroll = top as f32 * line;
+        FIELD_VIEW.with(|cell| cell.borrow_mut().scrolls.insert(node, scroll));
+        (lines, scroll)
+    }
+
+    /// The character runs of a textarea: one per visual line, placed at its line and scroll.
+    fn textarea_runs(&self, node: usize, value: &str, style: &Style, width: f32, height: f32) -> Vec<crate::rendering::TextRun> {
+        let text_style = style.text_style();
+        let line = style.line_px();
+        let (lines, scroll) = self.textarea_view(node, value, &text_style, width, height, line);
+        lines
+            .iter()
+            .enumerate()
+            .map(|(i, (start, text))| {
+                let chars: Vec<char> = text.chars().collect();
+                let boundaries = (0..=chars.len()).map(|k| self.text_width(&chars[..k].iter().collect::<String>(), &text_style)).collect();
+                crate::rendering::TextRun { node, start: *start, x: 0.0, y: i as f32 * line - scroll, height: line, boundaries }
+            })
+            .collect()
+    }
+
     /// The character runs of a text field's value: one run per line (a text box has one), each
-    /// with the x of its character boundaries from the field's left edge.
-    fn field_text_runs(&self, node: usize, value: &str, style: &Style, multi_line: bool) -> Vec<crate::rendering::TextRun> {
+    /// with the x of its character boundaries from the field's left edge, moved left by `scroll`.
+    fn field_text_runs(&self, node: usize, value: &str, style: &Style, multi_line: bool, scroll: f32) -> Vec<crate::rendering::TextRun> {
         let text_style = style.text_style();
         let mut runs = Vec::new();
         let mut start = 0usize;
@@ -499,7 +618,7 @@ impl<'a> Context<'a> {
             let mut boundaries = Vec::with_capacity(chars.len() + 1);
             for i in 0..=chars.len() {
                 let prefix: String = chars[..i].iter().collect();
-                boundaries.push(self.text_width(&prefix, &text_style));
+                boundaries.push(self.text_width(&prefix, &text_style) - scroll);
             }
             let y = line_index as f32 * style.line_px();
             runs.push(crate::rendering::TextRun { node, start, x: 0.0, y, height: style.line_px(), boundaries });
@@ -588,7 +707,14 @@ impl<'a> Context<'a> {
                     _ => node.get_attribute("value").unwrap_or("").to_string(),
                 };
                 if matches!(kind, ControlKind::Text | ControlKind::Password | ControlKind::TextArea) {
-                    field_runs = self.field_text_runs(node.id(), &value, style, matches!(kind, ControlKind::TextArea));
+                    // A password's runs are the dots that are painted.
+                    let shown = if matches!(kind, ControlKind::Password) { "•".repeat(value.chars().count()) } else { value.clone() };
+                    field_runs = if matches!(kind, ControlKind::TextArea) {
+                        self.textarea_runs(node.id(), &value, style, rw, rh)
+                    } else {
+                        let scroll = self.field_scroll(node.id(), &shown, &style.text_style(), rw);
+                        self.field_text_runs(node.id(), &shown, style, false, scroll)
+                    };
                 }
                 paint.push(DisplayItem::Control { node: node.id(), kind, value, x: 0.0, y: 0.0, width: rw, height: rh });
             }
@@ -1201,11 +1327,19 @@ impl<'a> Context<'a> {
                             Some(v) => (v.to_string(), style.color),
                             None => (node.get_attribute("placeholder").unwrap_or("").to_string(), PLACEHOLDER),
                         };
-                        let text = self.clip_text(&text, w, &text_style);
+                        let y = (h - style.font_size) / 2.0;
                         let paint = if text.is_empty() {
                             Vec::new()
+                        } else if color == PLACEHOLDER {
+                            vec![DisplayItem::Text { content: self.clip_text(&text, w, &text_style), x: 0.0, y, color, style: Arc::new(text_style) }]
                         } else {
-                            vec![DisplayItem::Text { content: text, x: 0.0, y: (h - style.font_size) / 2.0, color, style: Arc::new(text_style) }]
+                            // The value keeps its full width; the field shows it from its scroll, clipped.
+                            let scroll = self.field_scroll(node.id(), &text, &text_style, w);
+                            vec![
+                                DisplayItem::Clip { x: 0.0, y: 0.0, width: w, height: h },
+                                DisplayItem::Text { content: text, x: -scroll, y, color, style: Arc::new(text_style) },
+                                DisplayItem::Unclip,
+                            ]
                         };
                         Some((w, h, paint))
                     }
@@ -1223,12 +1357,27 @@ impl<'a> Context<'a> {
                 } else {
                     (text, style.color)
                 };
-                let paint = text
-                    .lines()
-                    .take((h / line).max(1.0) as usize)
-                    .enumerate()
-                    .map(|(i, l)| DisplayItem::Text { content: self.clip_text(l, w, &text_style), x: 0.0, y: i as f32 * line + (line - style.font_size) / 2.0, color, style: Arc::new(text_style.clone()) })
-                    .collect();
+                let value_shown = color == style.color;
+                let paint = if !value_shown {
+                    text.lines()
+                        .take((h / line).max(1.0) as usize)
+                        .enumerate()
+                        .map(|(i, l)| DisplayItem::Text { content: self.clip_text(l, w, &text_style), x: 0.0, y: i as f32 * line + (line - style.font_size) / 2.0, color, style: Arc::new(text_style.clone()) })
+                        .collect()
+                } else {
+                    // The value wraps to the field's width and shows from the scroll that keeps the caret in view.
+                    let (lines, scroll) = self.textarea_view(node.id(), &text, &text_style, w, h, line);
+                    let mut paint = vec![DisplayItem::Clip { x: 0.0, y: 0.0, width: w, height: h }];
+                    for (i, (_, segment)) in lines.iter().enumerate() {
+                        let y = i as f32 * line - scroll;
+                        if y + line < 0.0 || y > h {
+                            continue;
+                        }
+                        paint.push(DisplayItem::Text { content: segment.clone(), x: 0.0, y: y + (line - style.font_size) / 2.0, color, style: Arc::new(text_style.clone()) });
+                    }
+                    paint.push(DisplayItem::Unclip);
+                    paint
+                };
                 Some((w, h, paint))
             }
             "select" => {
