@@ -922,6 +922,10 @@ impl CssParser {
         }
 
         self.consume_whitespace();
+        // A custom property may be empty (`--x: ;`), which is a valid value.
+        if property.starts_with("--") && (self.eof() || matches!(self.peek_char(), ';' | '}')) {
+            return Some(Declaration { property, value: Value::None, important: false });
+        }
         let value = self.parse_value()?;
 
         // Check for !important

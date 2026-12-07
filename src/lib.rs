@@ -4321,6 +4321,44 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn light_dark_polyfill_variables_resolve_to_the_light_colour() {
+        let html = r##"<html><head><style>:root{--lightningcss-light:initial;--lightningcss-dark:;--c:var(--lightningcss-light, rgb(13,13,13)) var(--lightningcss-dark, rgb(255,255,255))}body{color:var(--c)}</style></head><body><p id="p" style="margin:0">hi</p></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: false }).unwrap();
+        browser.load_html(html, "https://example.test/var").await.unwrap();
+        let items = browser.reflow().unwrap();
+        let colours: Vec<(u8, u8, u8, u8)> = items.items().iter().filter_map(|i| match i {
+            rendering::DisplayItem::Text { color, .. } => Some(color.rgba()),
+            _ => None,
+        }).collect();
+        assert!(colours.iter().all(|c| *c == (13, 13, 13, 255)), "{colours:?}");
+        assert!(!colours.is_empty());
+    }
+
+    #[tokio::test]
+    async fn escaped_hash_not_selectors_apply() {
+        let html = r##"<html><head><style>.x78:not(##):not(##){display:flex}.y{display:grid}</style></head><body><div id="d" class="x78"><span>a</span></div><div id="e" class="y">b</div></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/escape").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.evaluate_script("console.log('ESC ' + getComputedStyle(document.getElementById('d')).display + ' ' + getComputedStyle(document.getElementById('e')).display);", "probe").unwrap();
+        let logged: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(logged.iter().any(|m| m == "ESC flex grid"), "{logged:?}");
+    }
+
+    #[tokio::test]
+    async fn layer_theme_selectors_apply_to_the_root() {
+        let html = r##"<html data-x="1"><head><link rel="modulepreload" href="/x.js" nonce="n"/><link rel="stylesheet" href="/y.css"/><style>@layer properties, theme;@layer theme {:root:not([data-theme]), [data-theme=""], [data-theme="light"] {--a: red;--b:blue}}</style></head><body><p id="p" style="margin:0;color:var(--a)">x</p></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/layer").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.evaluate_script("console.log('LAYER [' + getComputedStyle(document.documentElement).getPropertyValue('--a') + ']');", "probe").unwrap();
+        let logged: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(logged.iter().any(|m| m == "LAYER [red]"), "{logged:?}");
+    }
+
+    #[tokio::test]
     async fn clicks_place_the_caret_and_double_clicks_select_words() {
         let html = r##"<html><body style="margin:0"><p id="p" style="margin:0;font-size:20px;width:300px">hello world</p><input id="f" value="abc def" style="margin:0"></body></html>"##;
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();

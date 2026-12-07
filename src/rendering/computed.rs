@@ -411,7 +411,12 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
     if !custom.is_empty() {
         let mut vars = (*style.vars).clone();
         for declaration in custom {
-            vars.insert(declaration.property.clone(), declaration.value.clone());
+            // `initial` is the guaranteed-invalid value: references to the property use their fallback.
+            if matches!(&declaration.value, Value::Keyword(k) if k.eq_ignore_ascii_case("initial")) {
+                vars.remove(&declaration.property);
+            } else {
+                vars.insert(declaration.property.clone(), declaration.value.clone());
+            }
         }
         style.vars = Rc::new(vars);
     }
@@ -620,6 +625,8 @@ fn substitute(value: &Value, vars: &HashMap<String, Value>, depth: u8) -> Value 
             for v in values {
                 match substitute(v, vars, depth + 1) {
                     Value::Multiple(inner) => out.extend(inner),
+                    // An empty custom property contributes nothing.
+                    Value::None => {}
                     other => out.push(other),
                 }
             }
