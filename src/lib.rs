@@ -136,6 +136,21 @@ async fn gather_module_graph(manager: std::sync::Arc<networking::NetworkManager>
     Ok(modules)
 }
 
+/// Joins highlight boxes on one line into one box per line (left, right, y, height).
+fn merge(rects: Vec<(f32, f32, f32, f32)>) -> Vec<(f32, f32, f32, f32)> {
+    let mut out: Vec<(f32, f32, f32, f32)> = Vec::new();
+    for (left, right, y, height) in rects {
+        if let Some(last) = out.last_mut() {
+            if (last.2 - y).abs() < 0.5 && (last.1 - left).abs() < 0.5 {
+                last.1 = right;
+                continue;
+            }
+        }
+        out.push((left, right, y, height));
+    }
+    out
+}
+
 /// A clipboard request a key made in the page (see [`Browser::take_clipboard_request`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardRequest {
@@ -336,7 +351,46 @@ impl Browser {
     /// re-running scripts. Returns None before a page has loaded.
     pub fn reflow(&mut self) -> Option<rendering::DisplayList> {
         let page = self.page.as_ref()?;
-        Some(page.layout.relayout())
+        let mut list = page.layout.relayout();
+        self.paint_selection(&mut list);
+        Some(list)
+    }
+
+    /// Adds the selection's highlight and the caret to a display list: a translucent box over each
+    /// selected run of characters, and a thin bar at a collapsed caret (from the page's text runs).
+    fn paint_selection(&mut self, list: &mut rendering::DisplayList) {
+        self.script.run_host_call("__celeris_selection_text = __celeris_geometry();");
+        let geometry = self.script.host_text("__celeris_selection_text");
+        let parts: Vec<usize> = geometry.split(',').filter_map(|p| p.parse().ok()).collect();
+        if parts.len() != 5 || parts[0] == 0 {
+            return;
+        }
+        let (start, end, collapsed) = ((parts[0], parts[1]), (parts[2], parts[3]), parts[4] == 1);
+        let highlight = rendering::Color::new(51, 144, 255, 110);
+        if !collapsed {
+            let mut rects: Vec<(f32, f32, f32, f32)> = Vec::new();
+            for run in list.text_runs() {
+                for (i, pair) in run.boundaries.windows(2).enumerate() {
+                    let position = (run.node, run.start + i);
+                    if position >= start && position < end {
+                        rects.push((pair[0], pair[1], run.y, run.height));
+                    }
+                }
+            }
+            for (left, right, y, height) in merge(rects) {
+                list.add_item(rendering::DisplayItem::Rectangle { x: left, y, width: (right - left).max(0.0), height, color: highlight });
+            }
+        } else {
+            let caret = list.text_runs().iter().find_map(|run| {
+                if run.node != start.0 || start.1 < run.start || start.1 > run.start + run.boundaries.len().saturating_sub(1) {
+                    return None;
+                }
+                Some((run.boundaries[start.1 - run.start], run.y, run.height))
+            });
+            if let Some((x, y, height)) = caret {
+                list.add_item(rendering::DisplayItem::Rectangle { x, y, width: 1.5, height, color: rendering::Color::new(0, 0, 0, 255) });
+            }
+        }
     }
 
     /// A click at `(x, y)` in page content coordinates (the page's scroll offset
@@ -3830,6 +3884,16 @@ window.__log = log;
         let word = page_log(&mut browser, &rx, "console.log('WORD [' + window.__celeris_selected_text + ']');");
         assert!(word[0] == "WORD [hello]" || word[0] == "WORD [world]", "{word:?}");
         assert!(browser.hit_text(x2, y2).is_some());
+        let highlighted = browser.reflow().unwrap().items().iter().any(|item| {
+            matches!(item, rendering::DisplayItem::Rectangle { color, .. } if color.rgba() == (51, 144, 255, 110))
+        });
+        assert!(highlighted, "the selected word is painted with the selection colour");
+        browser.pointer_down_button(x, y, 0);
+        browser.pointer_up_button(x, y, 0);
+        let caret_bar = browser.reflow().unwrap().items().iter().any(|item| {
+            matches!(item, rendering::DisplayItem::Rectangle { width, color, .. } if *width == 1.5 && color.rgba() == (0, 0, 0, 255))
+        });
+        assert!(caret_bar, "a collapsed selection paints a caret bar");
     }
 
     #[tokio::test]

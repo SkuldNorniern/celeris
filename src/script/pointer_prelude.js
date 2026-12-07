@@ -334,6 +334,19 @@
     while (end < text.length && !/\s/.test(text.charAt(end))) end++;
     return { start: start, end: end };
   }
+  // The selection as the painter needs it: "startNode,startOffset,endNode,endOffset,collapsed".
+  // Node ids follow document order, so a position compares by (node, offset).
+  window.__celeris_geometry = function () {
+    var range = window.__celeris_selection_range ? window.__celeris_selection_range() : null;
+    var field = focused && isFieldElement(focused) ? focused : null;
+    if (field) {
+      var c = caretOf(field);
+      var fid = idOf(field);
+      return [fid, c.start, fid, c.end, c.start === c.end ? 1 : 0].join(',');
+    }
+    if (!range) return '';
+    return [idOf(range.startContainer), range.startOffset, idOf(range.endContainer), range.endOffset, range.collapsed ? 1 : 0].join(',');
+  };
   // Publishes the selection for the host: the caret (node id and offset) when collapsed, and the
   // selected text.
   function publishSelection() {
