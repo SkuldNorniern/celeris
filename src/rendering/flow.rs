@@ -1131,16 +1131,32 @@ impl<'a> Context<'a> {
                 match kind.as_str() {
                     "checkbox" | "radio" => {
                         let mut paint = Vec::new();
-                        if node.get_attribute("checked").is_some() {
+                        if node.get_attribute("checked").is_some() && !style.appearance_none {
                             paint.push(rect(2.0, 2.0, 9.0, 9.0, Color::new(0, 117, 255, 255)));
                         }
                         Some((css_w.unwrap_or(13.0), css_h.unwrap_or(13.0), paint))
                     }
-                    "submit" | "button" | "reset" | "image" | "file" => {
+                    "file" => {
+                        // The browser's own button, then the name of the chosen file (none yet).
+                        let label = crate::locale::text(crate::locale::Text::ChooseFile);
+                        let chosen = crate::locale::text(crate::locale::Text::NoFileChosen);
+                        let button_w = self.text_width(label, &text_style) + 12.0;
+                        let chosen_w = self.text_width(chosen, &text_style);
+                        let w = css_w.unwrap_or(button_w + 6.0 + chosen_w + 4.0);
+                        let h = css_h.unwrap_or(line);
+                        let y = (h - style.font_size) / 2.0;
+                        let mut paint = Vec::new();
+                        if !style.appearance_none {
+                            paint.push(rect(1.0, 1.0, button_w, (h - 2.0).max(0.0), Color::new(239, 239, 239, 255)));
+                        }
+                        paint.push(DisplayItem::Text { content: label.into(), x: 6.0, y, color: style.color, style: Arc::new(text_style.clone()) });
+                        paint.push(DisplayItem::Text { content: chosen.into(), x: button_w + 6.0, y, color: style.color, style: Arc::new(text_style) });
+                        Some((w, h, paint))
+                    }
+                    "submit" | "button" | "reset" | "image" => {
                         let label = node.get_attribute("value").map(str::to_string).unwrap_or_else(|| match kind.as_str() {
                             "submit" => "Submit".into(),
                             "reset" => "Reset".into(),
-                            "file" => "Choose File".into(),
                             _ => String::new(),
                         });
                         let text_w = self.text_width(&label, &text_style);
@@ -1155,7 +1171,26 @@ impl<'a> Context<'a> {
                         }];
                         Some((w, h, paint))
                     }
-                    "range" => Some((css_w.unwrap_or(129.0), css_h.unwrap_or(16.0), vec![rect(0.0, 7.0, css_w.unwrap_or(129.0), 2.0, Color::new(118, 118, 118, 255))])),
+                    "range" => {
+                        let (w, h) = (css_w.unwrap_or(129.0), css_h.unwrap_or(16.0));
+                        if style.appearance_none {
+                            return Some((w, h, Vec::new()));
+                        }
+                        // The track, filled up to the thumb, and the thumb at the value's place in [min, max].
+                        let min = attr("min").unwrap_or(0.0);
+                        let max = attr("max").unwrap_or(100.0);
+                        let value = attr("value").unwrap_or((min + max) / 2.0).clamp(min.min(max), min.max(max));
+                        let fraction = if max > min { (value - min) / (max - min) } else { 0.0 };
+                        let thumb = 14.0;
+                        let track_y = h / 2.0 - 2.0;
+                        let thumb_x = fraction * (w - thumb).max(0.0);
+                        let blue = Color::new(0, 117, 255, 255);
+                        Some((w, h, vec![
+                            rect(0.0, track_y, w, 4.0, Color::new(200, 200, 200, 255)),
+                            rect(0.0, track_y, thumb_x + thumb / 2.0, 4.0, blue),
+                            rect(thumb_x, (h - thumb) / 2.0, thumb, thumb, blue),
+                        ]))
+                    }
                     "color" => Some((css_w.unwrap_or(40.0), css_h.unwrap_or(21.0), vec![])),
                     _ => {
                         let size = attr("size").unwrap_or(20.0);
@@ -1210,6 +1245,24 @@ impl<'a> Context<'a> {
                     DisplayItem::Text { content: self.clip_text(&chosen, (w - arrow_w).max(0.0), &text_style), x: 0.0, y, color: style.color, style: Arc::new(text_style.clone()) },
                     DisplayItem::Text { content: arrow.into(), x: w - arrow_w + 4.0, y, color: style.color, style: Arc::new(text_style) },
                 ];
+                Some((w, h, paint))
+            }
+            "progress" | "meter" => {
+                let is_meter = tag == "meter";
+                let (w, h) = (css_w.unwrap_or(if is_meter { 80.0 } else { 160.0 }), css_h.unwrap_or(16.0));
+                let track = Color::new(224, 224, 224, 255);
+                let fill = if is_meter { Color::new(19, 160, 60, 255) } else { Color::new(0, 117, 255, 255) };
+                let mut paint = vec![rect(0.0, 0.0, w, h, track)];
+                let fraction = if is_meter {
+                    let (min, max) = (attr("min").unwrap_or(0.0), attr("max").unwrap_or(1.0));
+                    (max > min).then(|| ((attr("value").unwrap_or(min) - min) / (max - min)).clamp(0.0, 1.0))
+                } else {
+                    // A progress with no value is indeterminate: no fill is drawn.
+                    attr("value").map(|v| (v / attr("max").filter(|m| *m > 0.0).unwrap_or(1.0)).clamp(0.0, 1.0))
+                };
+                if let Some(fraction) = fraction {
+                    paint.push(rect(0.0, 0.0, fraction * w, h, fill));
+                }
                 Some((w, h, paint))
             }
             _ => None,

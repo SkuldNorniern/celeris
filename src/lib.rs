@@ -2,6 +2,7 @@ mod css;
 mod stack;
 mod dom;
 mod forms;
+mod locale;
 mod html;
 pub mod image;
 pub mod indexed_db;
@@ -4006,6 +4007,27 @@ window.__log = log;
         assert_eq!(by_index, vec!["Cherry|false|Cherry"]);
         let default_flag = page_log(&mut browser, &rx, "var o = document.getElementById('o2'); o.defaultSelected = true; console.log([o.defaultSelected, document.getElementById('s').value].join('|'));");
         assert_eq!(default_flag, vec!["true|b"]);
+    }
+
+    #[tokio::test]
+    async fn default_control_parts_paint_unless_appearance_is_none() {
+        let html = r##"<html><body style="margin:0"><input id="file" type="file" style="margin:0"><progress id="p" value="0.5" max="1" style="margin:0;width:100px;height:10px"></progress><input id="r" type="range" value="25" style="margin:0;width:200px;height:16px"><input id="n" type="range" style="margin:0;width:200px;height:16px;appearance:none"></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: false }).unwrap();
+        browser.load_html(html, "https://example.test/parts").await.unwrap();
+        let items = browser.reflow().unwrap();
+        let texts: Vec<String> = items.items().iter().filter_map(|i| match i {
+            rendering::DisplayItem::Text { content, .. } => Some(content.to_string()),
+            _ => None,
+        }).collect();
+        assert!(texts.iter().any(|t| t == "No file chosen"), "{texts:?}");
+        let blue: Vec<(f32, f32)> = items.items().iter().filter_map(|i| match i {
+            rendering::DisplayItem::Rectangle { width, height, color, .. } if color.rgba() == (0, 117, 255, 255) => Some((*width, *height)),
+            _ => None,
+        }).collect();
+        assert!(blue.iter().any(|(w, h)| (*w - 50.0).abs() < 0.5 && (*h - 10.0).abs() < 0.5), "half-filled progress: {blue:?}");
+        assert!(blue.iter().any(|(w, h)| (*w - 14.0).abs() < 0.5 && (*h - 14.0).abs() < 0.5), "range thumb: {blue:?}");
+        let thumbs = blue.iter().filter(|(w, h)| (*w - 14.0).abs() < 0.5 && (*h - 14.0).abs() < 0.5).count();
+        assert_eq!(thumbs, 1, "only the default range has a thumb");
     }
 
     #[tokio::test]

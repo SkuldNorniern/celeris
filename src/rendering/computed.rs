@@ -197,6 +197,8 @@ pub struct Style {
     pub overflow_hidden: bool,
     /// `overflow: auto` or `scroll` (on either axis): the box scrolls its content with the wheel.
     pub overflow_scroll: bool,
+    /// `appearance: none`: a form control keeps no default look and paints none of its parts.
+    pub appearance_none: bool,
     // Inherited.
     pub color: Color,
     pub families: Vec<String>,
@@ -282,6 +284,7 @@ impl Style {
             mask_image: None,
             overflow_hidden: false,
             overflow_scroll: false,
+            appearance_none: false,
             color: Color::new(0, 0, 0, 255),
             families: vec!["sans-serif".into()],
             font_size: ROOT_FONT,
@@ -385,6 +388,16 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
     };
     user_agent(&tag, node, &mut style, parent);
     presentational_hints(&tag, node, &mut style, parent, viewport);
+    // `appearance: none` drops the control's default box; author declarations below still apply.
+    let appearance_none = own.iter().any(|d| {
+        matches!(d.property.as_str(), "appearance" | "-webkit-appearance") && matches!(&d.value, crate::css::values::Value::Keyword(k) if k.eq_ignore_ascii_case("none"))
+    });
+    if appearance_none && matches!(tag.as_str(), "input" | "button" | "select" | "textarea") {
+        style.background = None;
+        style.border = [0.0; 4];
+        style.radius = 0.0;
+    }
+    style.appearance_none = appearance_none;
     // Custom properties first: they may be used by any other declaration.
     let custom: Vec<&Declaration> = own.iter().filter(|d| d.property.starts_with("--")).collect();
     if !custom.is_empty() {
@@ -1187,7 +1200,7 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
         style.border = [1.0; 4];
         style.border_color = [control_border; 4];
         style.radius = 2.0;
-        let is_button = tag == "button" || matches!(kind.as_str(), "submit" | "button" | "reset" | "image" | "file") || tag == "select";
+        let is_button = tag == "button" || matches!(kind.as_str(), "submit" | "button" | "reset" | "image") || tag == "select";
         if is_button {
             style.padding = [Len::px(1.0), Len::px(6.0), Len::px(1.0), Len::px(6.0)];
             style.background = Some(Color::new(239, 239, 239, 255));
