@@ -812,6 +812,18 @@
     __celeris_key_activate = 0;
   }
 
+  // A <select>'s choice: option `index` becomes the selected one (the others are deselected), and
+  // input and change fire. False when the node is not a select or the index is not an option.
+  window.__celeris_select_index = function (node, index) {
+    var select = document.__celeris_wrap(node);
+    if (!select || select.tagName !== 'SELECT') return false;
+    var options = Array.prototype.slice.call(select.querySelectorAll('option'));
+    if (index < 0 || index >= options.length || options[index].disabled) return false;
+    options.forEach(function (option, i) { option.selected = i === index; });
+    select.dispatchEvent(new Event('input', { bubbles: true }));
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  };
   window.__celeris_key = function (type, key, code, mods) {
     resetKeyResults();
     keyboardFocus = true;
@@ -838,6 +850,12 @@
         else if (tag === 'INPUT' && isTextField(target)) __celeris_key_submit = idOf(target);
         else if (tag === 'TEXTAREA') insertText(target, '\n', 'insertLineBreak');
         else if (isTextField(target)) insertParagraph(target);
+      } else if ((key === 'ArrowDown' || key === 'ArrowUp') && tag === 'SELECT') {
+        var options = Array.prototype.slice.call(target.querySelectorAll('option'));
+        var current = 0;
+        options.forEach(function (option, i) { if (option.selected) current = i; });
+        var next = Math.max(0, Math.min(options.length - 1, current + (key === 'ArrowDown' ? 1 : -1)));
+        if (next !== current) window.__celeris_select_index(idOf(target), next);
       } else if (key === 'Backspace') {
         deleteBackward(target);
       } else if (key.length === 1 && (mods & 6) === 0 && composing === null) {

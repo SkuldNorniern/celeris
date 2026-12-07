@@ -77,6 +77,8 @@ pub struct Browser {
     zoom: f32,
     /// A primary press is held in the page: a drag extends the selection.
     pressing: bool,
+    /// The `<select>` whose popup is open (its node id), until a choice is made.
+    select_popup: Option<usize>,
     /// How many frames this browser's document is nested in.
     frame_depth: u32,
     /// The embedder's text measurer, handed on to child frames.
@@ -290,6 +292,7 @@ impl Browser {
             viewport: (1280, 800),
             zoom: 1.0,
             pressing: false,
+            select_popup: None,
             frame_depth: 0,
             measure: None,
             import_tx,
@@ -789,6 +792,7 @@ impl Browser {
             ("input", "submit" | "image") | ("button", "submit" | "") => {
                 self.submit(node);
             }
+            ("select", _) => self.open_select(node),
             ("label", _) => {
                 if let Some(control) = self.label_control(node) {
                     self.activate(control);
@@ -908,6 +912,38 @@ impl Browser {
         }
         self.script.run_host_call("__celeris_form_request = 0;");
         self.navigate_form(form, form);
+    }
+
+    /// Asks the host for the popup of a `<select>`: its option labels and the selected one.
+    fn open_select(&mut self, node: usize) {
+        let Some(page) = self.page.as_mut() else { return };
+        let (options, selected) = {
+            let root = page.root.borrow();
+            let Some(select) = find_node(&root, node) else { return };
+            let mut options = Vec::new();
+            let mut selected = 0;
+            for option in select.children().iter().filter(|c| c.is_element("option")) {
+                if option.get_attribute("selected").is_some() {
+                    selected = options.len();
+                }
+                let mut label = String::new();
+                option.collect_text(&mut label);
+                options.push(label);
+            }
+            (options, selected)
+        };
+        let rect = page.layout.element_box(node).unwrap_or([0.0; 4]);
+        page.requests.push(PageRequest::SelectPopup { options, selected, rect });
+        self.select_popup = Some(node);
+    }
+
+    /// Chooses option `index` of the `<select>` whose popup is open: it becomes the selected
+    /// option, and `input` and `change` fire. Returns false when no popup is open or the index
+    /// is not a choosable option.
+    pub fn select_choose(&mut self, index: usize) -> bool {
+        let Some(node) = self.select_popup.take() else { return false };
+        self.script.run_host_call(&format!("__celeris_select_ok = __celeris_select_index({node}, {index});"));
+        self.script.host_flag("__celeris_select_ok")
     }
 
     /// The control a `<label>` names: its `for` target, else its first control.
@@ -3899,6 +3935,36 @@ window.__log = log;
         assert!(browser.submit(id));
         let requests = browser.take_page_requests();
         assert!(requests.iter().any(|r| matches!(r, super::PageRequest::Navigate { .. })), "{requests:?}");
+    }
+
+    #[tokio::test]
+    async fn a_select_click_asks_for_a_popup_and_choices_fire_change() {
+        let html = r##"<html><body style="margin:0"><select id="s" style="width:120px;height:24px"><option>one</option><option selected>two</option><option>three</option></select></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/select").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        assert!(!browser.select_choose(0), "no popup is open yet");
+        let _ = page_log(&mut browser, &rx, "document.getElementById('s').addEventListener('change', function () { console.log('change ' + this.value); });");
+        let (x, y) = center_of(&mut browser, "s");
+        browser.pointer_down_button(x, y, 0);
+        browser.pointer_up_button(x, y, 0);
+        let requests = browser.take_page_requests();
+        let popup = requests.iter().find_map(|r| match r {
+            super::PageRequest::SelectPopup { options, selected, rect } => Some((options.clone(), *selected, *rect)),
+            _ => None,
+        });
+        let (options, selected, rect) = popup.expect("a click on a select asks for its popup");
+        assert_eq!(options, vec!["one", "two", "three"]);
+        assert_eq!(selected, 1);
+        assert!(rect[2] > 0.0 && rect[3] > 0.0, "{rect:?}");
+        assert!(browser.select_choose(2));
+        assert!(!browser.select_choose(2), "the popup closes after a choice");
+        assert_eq!(page_log(&mut browser, &rx, "console.log('chosen ' + Array.prototype.map.call(document.getElementById('s').querySelectorAll('option'), function (o) { return o.selected ? 1 : 0; }).join(''));"), vec!["chosen 001"]);
+        let _ = page_log(&mut browser, &rx, "document.getElementById('s').focus();");
+        let shift_free = super::Modifiers::default();
+        browser.key_down("ArrowUp", "ArrowUp", shift_free);
+        assert_eq!(page_log(&mut browser, &rx, "console.log('arrow ' + Array.prototype.map.call(document.getElementById('s').querySelectorAll('option'), function (o) { return o.selected ? 1 : 0; }).join(''));"), vec!["arrow 010"]);
     }
 
     #[tokio::test]

@@ -47,7 +47,7 @@ pub struct PointerOutcome {
 }
 
 /// Something a page asked of the browser it runs in.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PageRequest {
     /// Load `url` (`location.href = ...`, `location.assign/replace/reload`).
     /// With `replace`, the new page takes the current history entry.
@@ -63,6 +63,10 @@ pub enum PageRequest {
     OpenTab { url: String, background: bool },
     /// The page's icon: the address of its `<link rel="icon">`, or `/favicon.ico`.
     Favicon { url: String },
+    /// A `<select>` was clicked: the host shows a popup of `options` (their labels) with the
+    /// option at `selected` marked. `rect` is the select's box in page coordinates. The chosen
+    /// index goes to `Browser::select_choose`.
+    SelectPopup { options: Vec<String>, selected: usize, rect: [f32; 4] },
 }
 
 pub trait ScriptEngine {
