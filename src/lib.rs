@@ -136,6 +136,17 @@ async fn gather_module_graph(manager: std::sync::Arc<networking::NetworkManager>
     Ok(modules)
 }
 
+/// A clipboard request a key made in the page (see [`Browser::take_clipboard_request`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardRequest {
+    /// Put this text on the clipboard.
+    Copy(String),
+    /// Put this text on the clipboard; the selection was removed from the page.
+    Cut(String),
+    /// Read the clipboard and insert its text with [`Browser::text_input`].
+    Paste,
+}
+
 /// What a context-menu request did: whether the page cancelled it, and the absolute address of the
 /// nearest link under the pointer, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1005,6 +1016,23 @@ impl Browser {
             return None;
         }
         Some((text as usize, self.script.host_number("__celeris_caret_offset") as usize))
+    }
+
+    /// The clipboard request the page made with its last key (copy, cut or paste), taken once. A copy
+    /// or cut carries the text to put on the clipboard (the page may have changed it through its copy
+    /// event). A paste asks the embedder to read the clipboard and call `text_input`.
+    pub fn take_clipboard_request(&mut self) -> Option<ClipboardRequest> {
+        let kind = self.script.host_text("__celeris_clipboard_kind");
+        if kind.is_empty() {
+            return None;
+        }
+        let text = self.script.host_text("__celeris_clipboard_text");
+        self.script.run_host_call("__celeris_clipboard_kind = ; __celeris_clipboard_text = ;");
+        Some(match kind.as_str() {
+            "copy" => ClipboardRequest::Copy(text),
+            "cut" => ClipboardRequest::Cut(text),
+            _ => ClipboardRequest::Paste,
+        })
     }
 
     /// The text the selection covers, for copy and cut (empty when nothing is selected).
@@ -3802,6 +3830,32 @@ window.__log = log;
         let word = page_log(&mut browser, &rx, "console.log('WORD [' + window.__celeris_selected_text + ']');");
         assert!(word[0] == "WORD [hello]" || word[0] == "WORD [world]", "{word:?}");
         assert!(browser.hit_text(x2, y2).is_some());
+    }
+
+    #[tokio::test]
+    async fn arrows_select_copy_and_cut_in_fields_and_editable_text() {
+        let html = r##"<html><body><input id="f" value="abc def"><div id="e" contenteditable="true">a<b>b</b>c</div></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/keys").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.evaluate_script("document.getElementById('f').focus(); document.getElementById('f').setSelectionRange(0, 0);", "probe").unwrap();
+        let shift = super::Modifiers { shift: true, ..Default::default() };
+        browser.key_down("ArrowRight", "ArrowRight", shift);
+        browser.key_down("ArrowRight", "ArrowRight", shift);
+        assert_eq!(browser.selected_text(), "ab");
+        let ctrl = super::Modifiers { ctrl: true, ..Default::default() };
+        browser.key_down("c", "KeyC", ctrl);
+        assert_eq!(browser.take_clipboard_request(), Some(super::ClipboardRequest::Copy("ab".to_string())));
+        browser.key_down("a", "KeyA", ctrl);
+        browser.key_down("x", "KeyX", ctrl);
+        assert_eq!(browser.take_clipboard_request(), Some(super::ClipboardRequest::Cut("abc def".to_string())));
+        let value = page_log(&mut browser, &rx, "console.log('VAL [' + document.getElementById('f').value + ']');");
+        assert_eq!(value, ["VAL []"]);
+        browser.evaluate_script("var t = document.getElementById('e').lastChild; var sel = window.getSelection(); var r = document.createRange(); r.setStart(t, 0); r.collapse(true); sel.removeAllRanges(); sel.addRange(r); document.getElementById('e').focus();", "probe").unwrap();
+        browser.key_down("Backspace", "Backspace", super::Modifiers::default());
+        let text = page_log(&mut browser, &rx, "console.log('EDIT ' + document.getElementById('e').textContent);");
+        assert_eq!(text, ["EDIT ac"], "Backspace at the start of a text node removes the previous node's last character");
     }
 
     #[tokio::test]

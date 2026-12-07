@@ -177,6 +177,154 @@
     }
   };
 
+  // Clipboard requests the host reads back after a key: { kind: 'copy' | 'cut' | 'paste', text }.
+  window.__celeris_clipboard_kind = '';
+  window.__celeris_clipboard_text = '';
+  function clipboardEvent(type, target, text) {
+    var data = {};
+    var transfer = {
+      getData: function (format) { var key = String(format).toLowerCase(); return data[key] === undefined ? '' : data[key]; },
+      setData: function (format, value) { data[String(format).toLowerCase()] = String(value); },
+      clearData: function () { data = {}; },
+      get types() { return Object.keys(data); }
+    };
+    var event = new Event(type, { bubbles: true, cancelable: true });
+    event.clipboardData = transfer;
+    target.dispatchEvent(event);
+    return { prevented: event.defaultPrevented, text: data['text/plain'] };
+  }
+  // Moves the caret (or the focus of a selection) by a key: arrows, Home and End; with Shift it extends.
+  function moveCaretByKey(target, key, extend) {
+    if (isFieldElement(target)) {
+      var value = valueOf(target);
+      var c = caretOf(target);
+      var backward = c.direction === 'backward';
+      var collapsed = c.start === c.end;
+      // The moving end: the focus of a selection (or the caret). Its anchor stays put when extending.
+      var base = extend ? (backward ? c.start : c.end) : (key === 'ArrowLeft' ? c.start : c.end);
+      var anchor = extend ? (backward ? c.end : c.start) : null;
+      var at;
+      if (key === 'Home') at = 0;
+      else if (key === 'End') at = value.length;
+      else if (!extend && !collapsed) at = key === 'ArrowLeft' ? c.start : c.end;
+      else at = key === 'ArrowLeft' ? base - 1 : base + 1;
+      at = Math.max(0, Math.min(value.length, at));
+      if (extend) {
+        setCaret(target, Math.min(anchor, at), Math.max(anchor, at), at < anchor ? 'backward' : 'forward');
+      } else {
+        setCaret(target, at, at, 'none');
+      }
+      return true;
+    }
+    var range = window.__celeris_selection_range ? window.__celeris_selection_range() : null;
+    if (!range) return false;
+    var node = range.endContainer;
+    var offset = range.endOffset;
+    if (node.nodeType === 3) {
+      if (key === 'Home') offset = 0;
+      else if (key === 'End') offset = node.data.length;
+      else if (key === 'ArrowLeft') offset = Math.max(0, offset - 1);
+      else if (key === 'ArrowRight') offset = Math.min(node.data.length, offset + 1);
+    }
+    var next = new Range();
+    if (extend) {
+      next.setStart(range.startContainer, range.startOffset);
+      next.setEnd(node, offset);
+    } else {
+      next.setStart(node, offset);
+      next.setEnd(node, offset);
+    }
+    window.__celeris_set_selection_range(next);
+    return true;
+  }
+  function selectAllIn(target) {
+    if (isFieldElement(target)) { setCaret(target, 0, valueOf(target).length, 'forward'); return; }
+    var range = new Range();
+    range.selectNodeContents(target);
+    window.__celeris_set_selection_range(range);
+  }
+  // The previous text node before a position inside a host (in document order), or null.
+  function previousText(node, host) {
+    var current = node;
+    while (current && current !== host) {
+      var prev = current.previousSibling;
+      while (prev) {
+        var inner = prev;
+        while (inner.lastChild) inner = inner.lastChild;
+        if (inner.nodeType === 3) return inner;
+        prev = prev.previousSibling;
+      }
+      current = current.parentNode;
+    }
+    return null;
+  }
+  // Handles the editing keys for the focused element; true when it acted.
+  function editingKey(target, key, mods, type) {
+    var shift = (mods & 8) !== 0;
+    var ctrl = (mods & 6) !== 0;
+    if (type !== 'keydown') return false;
+    if (ctrl && (key === 'a' || key === 'A')) {
+      var host = isFieldElement(target) || isTextField(target) ? target : (document.body || target);
+      selectAllIn(host);
+      publishSelection();
+      return true;
+    }
+    if (ctrl && (key === 'c' || key === 'C' || key === 'x' || key === 'X')) {
+      var kind = (key === 'c' || key === 'C') ? 'copy' : 'cut';
+      var selected = isFieldElement(target) ? valueOf(target).slice(caretOf(target).start, caretOf(target).end) : (window.__celeris_selection_range && window.__celeris_selection_range() ? window.__celeris_selection_range().toString() : '');
+      var result = clipboardEvent(kind, target, selected);
+      if (!result.prevented) {
+        var text = result.text !== undefined ? result.text : selected;
+        window.__celeris_clipboard_kind = kind;
+        window.__celeris_clipboard_text = text;
+        if (kind === 'cut' && selected && isTextField(target)) {
+          var cut = caretOf(target);
+          if (cut.start !== cut.end) {
+            var value = valueOf(target);
+            if (beforeInput(target, 'deleteByCut', null)) {
+              setValue(target, value.slice(0, cut.start) + value.slice(cut.end));
+              setCaret(target, cut.start, cut.start, 'none');
+              fireInput(target, null, 'deleteByCut', false);
+            }
+          }
+        } else if (kind === 'cut' && selected) {
+          var sel = window.__celeris_selection_range && window.__celeris_selection_range();
+          if (sel && isTextField(sel.startContainer.nodeType === 1 ? sel.startContainer : sel.startContainer.parentNode)) {
+            sel.deleteContents();
+          }
+        }
+      }
+      publishSelection();
+      return true;
+    }
+    if (ctrl && (key === 'v' || key === 'V')) {
+      var pasted = clipboardEvent('paste', target, '');
+      if (!pasted.prevented) { window.__celeris_clipboard_kind = 'paste'; window.__celeris_clipboard_text = ''; }
+      return true;
+    }
+    if (key === 'ArrowLeft' || key === 'ArrowRight' || key === 'Home' || key === 'End') {
+      if (ctrl) return false;
+      var moved = moveCaretByKey(target, key, shift);
+      publishSelection();
+      return moved;
+    }
+    if (key === 'Delete' && !ctrl) {
+      if (isFieldElement(target) && isTextField(target)) {
+        var del = caretOf(target);
+        var len = valueOf(target);
+        var end = del.start === del.end ? Math.min(len.length, del.end + 1) : del.end;
+        if (end === del.start) return true;
+        if (!beforeInput(target, 'deleteContentForward', null)) return true;
+        setValue(target, len.slice(0, del.start) + len.slice(end));
+        setCaret(target, del.start, del.start, 'none');
+        fireInput(target, null, 'deleteContentForward', false);
+        publishSelection();
+        return true;
+      }
+    }
+    return false;
+  }
+
   // Caret placement from the page's text positions (the host calls these with a text node or a
   // field, and a character offset). The anchor is where the press began; a drag extends from it.
   var caretAnchor = null;
@@ -516,7 +664,7 @@
     var range = selectionIn(host) || caretAtEnd(host);
     if (!range) return;
     if (range.collapsed) {
-      // The character before the caret: in its text node, or the previous text node.
+      // The character before the caret: in its text node, or the last character of the previous text node.
       var node = range.startContainer;
       var offset = range.startOffset;
       if (node.nodeType !== 3) {
@@ -525,10 +673,13 @@
         node = before;
         offset = before.nodeType === 3 ? before.data.length : before.childNodes.length;
       }
-      if (node.nodeType !== 3 || offset === 0) {
-        if (node.nodeType !== 3) return;
-        return;
+      if (node.nodeType === 3 && offset === 0) {
+        var previous = previousText(node, host);
+        if (!previous || previous.data.length === 0) return;
+        node = previous;
+        offset = previous.data.length;
       }
+      if (node.nodeType !== 3 || offset === 0) return;
       if (!beforeInput(host, 'deleteContentBackward', null)) return;
       node.data = node.data.slice(0, offset - 1) + node.data.slice(offset);
       window.__celeris_caret(node, offset - 1);
@@ -611,6 +762,10 @@
     var event = keyEvent(type, target, key, code, mods);
     if (event.defaultPrevented) {
       __celeris_key_prevented = true;
+      publish();
+      return;
+    }
+    if (editingKey(target, key, mods, type)) {
       publish();
       return;
     }
