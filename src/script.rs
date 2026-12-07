@@ -63,10 +63,21 @@ pub enum PageRequest {
     OpenTab { url: String, background: bool },
     /// The page's icon: the address of its `<link rel="icon">`, or `/favicon.ico`.
     Favicon { url: String },
-    /// A `<select>` was clicked: the host shows a popup of `options` (their labels) with the
-    /// option at `selected` marked. `rect` is the select's box in page coordinates. The chosen
-    /// index goes to `Browser::select_choose`.
-    SelectPopup { options: Vec<String>, selected: usize, rect: [f32; 4] },
+    /// A `<select>` was clicked: the host shows a popup of `options`, in order, with the option at
+    /// `selected` marked. `rect` is the select's box in page coordinates. The chosen index is an
+    /// index into `options`, for `Browser::select_choose`.
+    SelectPopup { options: Vec<SelectOptionInfo>, selected: usize, rect: [f32; 4] },
+}
+
+/// One option of a `<select>` popup.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectOptionInfo {
+    /// The option's text, whitespace collapsed.
+    pub label: String,
+    /// Disabled by its own `disabled` attribute or by its `<optgroup>`'s.
+    pub disabled: bool,
+    /// The `label` of the `<optgroup>` the option is in, if any.
+    pub group: Option<String>,
 }
 
 pub trait ScriptEngine {

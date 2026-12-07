@@ -14,7 +14,7 @@ pub mod rendering;
 pub mod storage;
 pub mod url;
 
-pub use script::PageRequest;
+pub use script::{PageRequest, SelectOptionInfo};
 #[cfg(feature = "legacy-js")]
 mod javascript;
 mod script;
@@ -917,7 +917,8 @@ impl Browser {
         self.navigate_form(form, form);
     }
 
-    /// Asks the host for the popup of a `<select>`: its option labels and the selected one.
+    /// Asks the host for the popup of a `<select>`: its options in order (optgroups included) and
+    /// the selected one.
     fn open_select(&mut self, node: usize) {
         let Some(page) = self.page.as_mut() else { return };
         let (options, selected) = {
@@ -925,13 +926,27 @@ impl Browser {
             let Some(select) = find_node(&root, node) else { return };
             let mut options = Vec::new();
             let mut selected = 0;
-            for option in select.children().iter().filter(|c| c.is_element("option")) {
+            let mut visit = |option: &dom::Node, group: Option<&dom::Node>, options: &mut Vec<SelectOptionInfo>| {
                 if option.get_attribute("selected").is_some() {
                     selected = options.len();
                 }
-                let mut label = String::new();
-                option.collect_text(&mut label);
-                options.push(label);
+                let mut text = String::new();
+                option.collect_text(&mut text);
+                let group_disabled = group.is_some_and(|g| g.get_attribute("disabled").is_some());
+                options.push(SelectOptionInfo {
+                    label: text.split_whitespace().collect::<Vec<_>>().join(" "),
+                    disabled: group_disabled || option.get_attribute("disabled").is_some(),
+                    group: group.map(|g| g.get_attribute("label").unwrap_or("").to_string()),
+                });
+            };
+            for child in select.children().iter() {
+                if child.is_element("option") {
+                    visit(child, None, &mut options);
+                } else if child.is_element("optgroup") {
+                    for option in child.children().iter().filter(|c| c.is_element("option")) {
+                        visit(option, Some(child), &mut options);
+                    }
+                }
             }
             (options, selected)
         };
@@ -3969,7 +3984,7 @@ window.__log = log;
         browser.pointer_up_button(x, y, 0);
         let requests = browser.take_page_requests();
         let popup = requests.iter().find_map(|r| match r {
-            super::PageRequest::SelectPopup { options, selected, rect } => Some((options.clone(), *selected, *rect)),
+            super::PageRequest::SelectPopup { options, selected, rect } => Some((options.iter().map(|o| o.label.clone()).collect::<Vec<_>>(), *selected, *rect)),
             _ => None,
         });
         let (options, selected, rect) = popup.expect("a click on a select asks for its popup");
@@ -4102,6 +4117,28 @@ window.__log = log;
         let submit: usize = id[0].trim_start_matches("ID ").parse().unwrap();
         browser.submit(submit);
         assert_eq!(page_log(&mut browser, &rx, "console.log('FOCUS ' + document.activeElement.id);"), vec!["FOCUS a"]);
+    }
+
+    #[tokio::test]
+    async fn select_popup_options_say_which_are_disabled_and_their_group() {
+        let html = r##"<html><body style="margin:0"><select id="s" style="width:120px;height:24px"><option>  Apple </option><optgroup label="Fruit" disabled><option>Banana</option></optgroup><option disabled>Cherry</option><optgroup label="Veg"><option>Kale</option></optgroup></select></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/select-info").await.unwrap();
+        let (x, y) = center_of(&mut browser, "s");
+        browser.pointer_down_button(x, y, 0);
+        browser.pointer_up_button(x, y, 0);
+        let popup = browser.take_page_requests().into_iter().find_map(|r| match r {
+            super::PageRequest::SelectPopup { options, .. } => Some(options),
+            _ => None,
+        }).expect("popup");
+        let shape: Vec<(String, bool, Option<String>)> = popup.iter().map(|o| (o.label.clone(), o.disabled, o.group.clone())).collect();
+        assert_eq!(shape, vec![
+            ("Apple".to_string(), false, None),
+            ("Banana".to_string(), true, Some("Fruit".to_string())),
+            ("Cherry".to_string(), true, None),
+            ("Kale".to_string(), false, Some("Veg".to_string())),
+        ]);
+        assert!(browser.select_choose(3), "index 3 is Kale in the flattened list");
     }
 
     #[tokio::test]
