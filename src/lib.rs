@@ -4263,6 +4263,21 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn break_word_only_splits_words_that_cannot_fit() {
+        let html = r##"<html><body style="margin:0;font-size:16px"><div id="b" style="width:90px;overflow-wrap:break-word">tailored you</div><div id="a" style="width:90px;overflow-wrap:anywhere">tailored you</div></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: false }).unwrap();
+        browser.load_html(html, "https://example.test/break-word").await.unwrap();
+        let items = browser.reflow().unwrap();
+        let texts: Vec<String> = items.items().iter().filter_map(|i| match i {
+            rendering::DisplayItem::Text { content, .. } => Some(content.to_string()),
+            _ => None,
+        }).collect();
+        assert!(texts.iter().any(|t| t == "you"), "break-word keeps a short word whole: {texts:?}");
+        assert!(texts.iter().any(|t| t == "tailored"), "{texts:?}");
+        assert!(!texts.iter().filter(|t| t.len() < 8).any(|t| t == "tailo"), "{texts:?}");
+    }
+
+    #[tokio::test]
     async fn cjk_text_breaks_between_characters_unless_keep_all() {
         let html = r##"<html><body style="margin:0;font-size:16px"><div id="a" style="width:60px">漢字漢字漢字漢字漢字漢字</div><div id="k" style="width:60px;word-break:keep-all">漢字漢字漢字漢字漢字漢字</div><div id="w" style="width:60px;overflow-wrap:anywhere">abcdefghijklmnopqrstuvwxyz</div></body></html>"##;
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: false }).unwrap();

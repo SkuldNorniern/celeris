@@ -212,7 +212,7 @@ pub struct Style {
     /// `word-break`: where Han, kana and Hangul may break (inherited).
     pub word_break: super::linebreak::WordBreak,
     /// `overflow-wrap: anywhere | break-word`: a line may break between any two characters (inherited).
-    pub overflow_anywhere: bool,
+    pub overflow_wrap: super::linebreak::OverflowWrap,
     pub underline: bool,
     pub strike: bool,
     pub list_style: ListStyle,
@@ -299,7 +299,7 @@ impl Style {
             pre: false,
             nowrap: false,
             word_break: super::linebreak::WordBreak::Normal,
-            overflow_anywhere: false,
+            overflow_wrap: super::linebreak::OverflowWrap::Normal,
             underline: false,
             strike: false,
             list_style: ListStyle::Disc,
@@ -345,7 +345,7 @@ impl Style {
             pre: self.pre,
             nowrap: self.nowrap,
             word_break: self.word_break,
-            overflow_anywhere: self.overflow_anywhere,
+            overflow_wrap: self.overflow_wrap,
             underline: self.underline,
             strike: self.strike,
             list_style: self.list_style,
@@ -1759,7 +1759,13 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                 _ => super::linebreak::WordBreak::Normal,
             }
         }
-        "overflow-wrap" | "word-wrap" => style.overflow_anywhere = matches!(k.as_deref(), Some("anywhere") | Some("break-word")),
+        "overflow-wrap" | "word-wrap" => {
+            style.overflow_wrap = match k.as_deref() {
+                Some("anywhere") => super::linebreak::OverflowWrap::Anywhere,
+                Some("break-word") => super::linebreak::OverflowWrap::BreakWord,
+                _ => super::linebreak::OverflowWrap::Normal,
+            }
+        }
         "white-space" | "white-space-collapse" | "text-wrap" | "text-wrap-mode" => {
             match k.as_deref() {
                 Some("pre") | Some("pre-wrap") | Some("break-spaces") | Some("preserve") => {
@@ -2020,7 +2026,7 @@ fn inherit_one(property: &str, style: &mut Style, parent: &Style) {
             style.nowrap = parent.nowrap;
         }
         "word-break" => style.word_break = parent.word_break,
-        "overflow-wrap" | "word-wrap" => style.overflow_anywhere = parent.overflow_anywhere,
+        "overflow-wrap" | "word-wrap" => style.overflow_wrap = parent.overflow_wrap,
         "text-transform" => style.uppercase = parent.uppercase,
         "visibility" => style.visible = parent.visible,
         "list-style" | "list-style-type" => style.list_style = parent.list_style,

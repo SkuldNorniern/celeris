@@ -544,7 +544,7 @@ impl<'a> Context<'a> {
         for logical in value.split('\n') {
             let chars: Vec<char> = logical.chars().collect();
             let measure = |s: &str| self.text_width(s, &text_style);
-            let segments = crate::rendering::linebreak::wrap(&chars, width, style.word_break, style.overflow_anywhere, &measure);
+            let segments = crate::rendering::linebreak::wrap(&chars, width, style.word_break, style.overflow_wrap, &measure);
             if segments.is_empty() {
                 lines.push((index, String::new()));
             }
@@ -1424,12 +1424,43 @@ impl<'a> Context<'a> {
     /// fragments (relative to the content box), height, widest line and the
     /// first baseline.
     /// `owner` is the element the nodes are the inline content of (`usize::MAX`: none), for clicks.
+    /// Splits the words that are wider than `width` and may break in their middle (`break-word`
+    /// and `anywhere`) at the characters where they stop fitting. Other words keep their place.
+    fn split_overlong(&self, atoms: Vec<Atom>, width: f32) -> Vec<Atom> {
+        use crate::rendering::linebreak::{OverflowWrap, wrap};
+        if !width.is_finite() || width <= 0.0 {
+            return atoms;
+        }
+        let mut out = Vec::with_capacity(atoms.len());
+        for atom in atoms {
+            match atom {
+                Atom::Word { text, width: word_w, style, href, owners, glue, owner, source }
+                    if word_w > width && style.overflow_wrap != OverflowWrap::Normal && !style.nowrap && !style.pre =>
+                {
+                    let chars: Vec<char> = text.chars().collect();
+                    let text_style = style.text_style();
+                    let measure = |s: &str| self.text_width(s, &text_style);
+                    for (k, (a, b)) in wrap(&chars, width, style.word_break, OverflowWrap::Anywhere, &measure).into_iter().enumerate() {
+                        if k > 0 {
+                            out.push(Atom::Space { width: 0.0, style: Rc::clone(&style), href: href.clone(), owners: owners.clone(), owner, source: (source.0, source.1 + a) });
+                        }
+                        let piece: String = chars[a..b].iter().collect();
+                        out.push(Atom::Word { width: self.text_width(&piece, &text_style), text: piece, style: Rc::clone(&style), href: href.clone(), owners: owners.clone(), glue, owner, source: (source.0, source.1 + a) });
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
     fn layout_inline(&self, nodes: &[&Node], parent: &Style, width: f32, measure: bool, band: Option<(f32, f32)>, owner: usize) -> (Vec<Frag>, f32, f32, Option<f32>) {
         let mut atoms = Vec::new();
         let mut boxes = Vec::new();
         for node in nodes {
             self.atoms(node, parent, None, &[], &mut atoms, &mut boxes, width, measure, owner);
         }
+        let atoms = self.split_overlong(atoms, width);
         if !atoms.iter().any(|a| matches!(a, Atom::Word { .. } | Atom::Box { .. } | Atom::Break { .. } | Atom::Edge { .. })) {
             return (Vec::new(), 0.0, 0.0, None);
         }
@@ -1752,7 +1783,8 @@ impl<'a> Context<'a> {
             let chars: Vec<char> = word.chars().collect();
             let mut piece_start = 0usize;
             for i in 1..=chars.len() {
-                if i < chars.len() && !crate::rendering::linebreak::may_break_at(&chars, i, style.word_break, style.overflow_anywhere) {
+                let anywhere = style.overflow_wrap == crate::rendering::linebreak::OverflowWrap::Anywhere;
+                if i < chars.len() && !crate::rendering::linebreak::may_break_at(&chars, i, style.word_break, anywhere) {
                     continue;
                 }
                 let piece: String = chars[piece_start..i].iter().collect();

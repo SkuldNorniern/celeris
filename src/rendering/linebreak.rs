@@ -3,6 +3,16 @@
 //! Hangul only at spaces unless `break-all`); closing punctuation never starts a line and opening
 //! punctuation never ends one; a hyphen before a letter or digit breaks after itself.
 
+/// The `overflow-wrap` value: a word may break between any two characters (`anywhere`), or only
+/// when it cannot fit on a line otherwise (`break-word`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverflowWrap {
+    #[default]
+    Normal,
+    BreakWord,
+    Anywhere,
+}
+
 /// The `word-break` value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WordBreak {
@@ -60,8 +70,10 @@ pub fn may_break_at(chars: &[char], index: usize, mode: WordBreak, anywhere: boo
 }
 
 /// The visual lines of `chars` in `width`, as character ranges. Breaks go at the last break
-/// opportunity that fits; a run with none breaks in the middle of the characters.
-pub fn wrap(chars: &[char], width: f32, mode: WordBreak, anywhere: bool, measure: &dyn Fn(&str) -> f32) -> Vec<(usize, usize)> {
+/// opportunity that fits. With no opportunity, a run overflows unless `overflow` allows breaking
+/// inside the word: then it breaks where it stops fitting.
+pub fn wrap(chars: &[char], width: f32, mode: WordBreak, overflow: OverflowWrap, measure: &dyn Fn(&str) -> f32) -> Vec<(usize, usize)> {
+    let anywhere = overflow == OverflowWrap::Anywhere;
     let n = chars.len();
     let mut lines = Vec::new();
     let mut start = 0;
@@ -87,7 +99,7 @@ pub fn wrap(chars: &[char], width: f32, mode: WordBreak, anywhere: bool, measure
         let next = match cut {
             Some(c) if c > start && c <= fit_end => c,
             // Characters may break anywhere: cut where it stops fitting.
-            _ if anywhere => fit_end,
+            _ if overflow != OverflowWrap::Normal => fit_end,
             // Otherwise the run overflows up to its next break opportunity.
             _ => (fit_end..n).find(|&i| may_break_at(chars, i, mode, false)).unwrap_or(n),
         };
@@ -99,12 +111,13 @@ pub fn wrap(chars: &[char], width: f32, mode: WordBreak, anywhere: bool, measure
 
 #[cfg(test)]
 mod tests {
-    use super::{WordBreak, wrap};
+    use super::{OverflowWrap, WordBreak, wrap};
 
     /// Ten units per character, so a line of `n` characters is `n * 10` wide.
     fn lines(text: &str, width: f32, mode: WordBreak, anywhere: bool) -> Vec<String> {
         let chars: Vec<char> = text.chars().collect();
-        wrap(&chars, width, mode, anywhere, &|s: &str| s.chars().count() as f32 * 10.0)
+        let overflow = if anywhere { OverflowWrap::Anywhere } else { OverflowWrap::Normal };
+        wrap(&chars, width, mode, overflow, &|s: &str| s.chars().count() as f32 * 10.0)
             .into_iter()
             .map(|(a, b)| chars[a..b].iter().collect())
             .collect()
