@@ -4170,6 +4170,22 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn a_checked_radio_is_a_round_mark_and_its_frame_is_round() {
+        let html = r##"<html><body style="margin:0"><input id="r" type="radio" checked style="margin:0"><input id="c" type="checkbox" checked style="margin:0"></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: false }).unwrap();
+        browser.load_html(html, "https://example.test/radio").await.unwrap();
+        let items = browser.reflow().unwrap();
+        let round_marks: Vec<f32> = items.items().iter().filter_map(|i| match i {
+            rendering::DisplayItem::RoundedBox { width, radius, fill: Some(fill), .. } if fill.rgba() == (0, 117, 255, 255) => Some(*radius - *width / 2.0),
+            _ => None,
+        }).collect();
+        assert_eq!(round_marks.len(), 2, "{round_marks:?}");
+        assert!(round_marks.iter().any(|d| d.abs() < 0.01), "the radio mark is a full circle: {round_marks:?}");
+        let frames = items.items().iter().filter(|i| matches!(i, rendering::DisplayItem::RoundedBox { radius, width, .. } if (radius - width / 2.0).abs() < 0.01)).count();
+        assert!(frames >= 1, "the radio frame is a circle");
+    }
+
+    #[tokio::test]
     async fn clicks_place_the_caret_and_double_clicks_select_words() {
         let html = r##"<html><body style="margin:0"><p id="p" style="margin:0;font-size:20px;width:300px">hello world</p><input id="f" value="abc def" style="margin:0"></body></html>"##;
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();

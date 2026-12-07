@@ -1241,7 +1241,10 @@ impl<'a> Context<'a> {
                     "checkbox" | "radio" => {
                         let mut paint = Vec::new();
                         if node.get_attribute("checked").is_some() && !style.appearance_none {
-                            paint.push(rect(2.0, 2.0, 9.0, 9.0, Color::new(0, 117, 255, 255)));
+                            // The mark is round for a radio and softly cornered for a checkbox.
+                            let blue = Color::new(0, 117, 255, 255);
+                            let (inset, size, radius) = if kind == "radio" { (3.0, 7.0, 3.5) } else { (2.0, 9.0, 1.5) };
+                            paint.push(DisplayItem::RoundedBox { x: inset, y: inset, width: size, height: size, radius, fill: Some(blue), border: 0.0, border_color: blue });
                         }
                         Some((css_w.unwrap_or(13.0), css_h.unwrap_or(13.0), paint))
                     }
