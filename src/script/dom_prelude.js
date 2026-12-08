@@ -330,26 +330,42 @@
   while (elementProto && !Object.prototype.hasOwnProperty.call(elementProto, 'getAttribute')) {
     elementProto = Object.getPrototypeOf(elementProto);
   }
+  // `attributes`: a NamedNodeMap per element, cached. Its entries are rebuilt only when an attribute
+  // was written since (the host's attribute version changes on every write), and item() and
+  // getNamedItem() are shared methods on one prototype, so a read allocates nothing once cached.
+  var NamedNodeMapProto = {};
+  Object.defineProperty(NamedNodeMapProto, 'item', {
+    value: function (index) { return this.__entries[index] || null; }
+  });
+  Object.defineProperty(NamedNodeMapProto, 'getNamedItem', {
+    value: function (name) {
+      var entries = this.__entries;
+      for (var j = 0; j < entries.length; j++) if (entries[j].name === name) return entries[j];
+      return null;
+    }
+  });
+  Object.defineProperty(NamedNodeMapProto, 'length', {
+    get: function () { return this.__entries.length; }
+  });
   Object.defineProperty(elementProto, 'attributes', {
     configurable: true,
     get: function () {
+      var version = document.__celerisAttrVersion();
+      var cached = this.__celerisAttrMap;
+      if (cached && cached.__version === version) return cached;
       var names = this.getAttributeNames();
-      var map = { length: names.length };
-      var list = [];
+      var map = Object.create(NamedNodeMapProto);
+      var entries = [];
       for (var i = 0; i < names.length; i++) {
         var value = this.getAttribute(names[i]);
         var attr = { name: names[i], localName: names[i], nodeName: names[i], nodeValue: value, value: value, specified: true, nodeType: 2 };
-        list.push(attr);
+        entries.push(attr);
         map[i] = attr;
         if (!(names[i] in map)) map[names[i]] = attr;
       }
-      Object.defineProperty(map, 'item', { value: function (index) { return list[index] || null; } });
-      Object.defineProperty(map, 'getNamedItem', {
-        value: function (name) {
-          for (var j = 0; j < list.length; j++) if (list[j].name === name) return list[j];
-          return null;
-        }
-      });
+      Object.defineProperty(map, '__entries', { value: entries });
+      Object.defineProperty(map, '__version', { value: version });
+      Object.defineProperty(this, '__celerisAttrMap', { value: map, configurable: true, writable: true });
       return map;
     }
   });

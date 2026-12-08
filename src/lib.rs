@@ -4324,6 +4324,27 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn attributes_map_is_cached_until_an_attribute_changes() {
+        let html = r##"<html><body><div id="d" data-a="1" title="t"></div><script>
+          var d = document.getElementById('d');
+          var out = [];
+          var first = d.attributes;
+          out.push('same=' + (first === d.attributes));
+          out.push('len=' + first.length + ' item=' + first.item(0).name + ' named=' + first.getNamedItem('title').value + ' idx=' + first[1].name);
+          d.setAttribute('data-b', '2');
+          var second = d.attributes;
+          out.push('rebuilt=' + (first !== second) + ' len2=' + second.length + ' named2=' + second.getNamedItem('data-b').value);
+          console.log('ATTR ' + out.join(' | '));
+        </script></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(html, "https://example.test/attrs").await.unwrap();
+        let logged: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(logged.iter().any(|m| m == "ATTR same=true | len=3 item=id named=t idx=data-a | rebuilt=true len2=4 named2=2"), "{logged:?}");
+    }
+
+    #[tokio::test]
     async fn cjk_text_breaks_between_characters_unless_keep_all() {
         let html = r##"<html><body style="margin:0;font-size:16px"><div id="a" style="width:60px">漢字漢字漢字漢字漢字漢字</div><div id="k" style="width:60px;word-break:keep-all">漢字漢字漢字漢字漢字漢字</div><div id="w" style="width:60px;overflow-wrap:anywhere">abcdefghijklmnopqrstuvwxyz</div></body></html>"##;
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: false }).unwrap();

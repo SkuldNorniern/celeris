@@ -114,6 +114,9 @@ const SCROLL_POS: u32 = 7005;
 /// `document.__celerisSetState(hover, active, focus, focusVisible)`: the elements (node ids, 0 for
 /// none) the pointer hovers, the page is pressing and the focus is on, for `:hover`, `:active` and `:focus`.
 const SET_STATE: u32 = 7006;
+/// `document.__celerisAttrVersion()`: a counter bumped by every attribute write from script, so
+/// the cached `attributes` maps know when they are stale.
+const ATTR_VERSION: u32 = 7024;
 /// Select and option accessors: `select.value`, `selectedIndex`, `options`, `selectedOptions`,
 /// `length`; `option.value`, `text`, `label`, `selected` and `defaultSelected`.
 const SELECT_VALUE_GET: u32 = 7008;
@@ -200,6 +203,8 @@ pub(super) struct DocumentHost {
     class_lists: RefCell<HashMap<usize, usize>>,
     style_of: RefCell<HashMap<usize, usize>>,
     class_list_of: RefCell<HashMap<usize, usize>>,
+    /// Bumped by every attribute write (see `ATTR_VERSION`).
+    attr_version: std::cell::Cell<u64>,
     /// The page's layout: element geometry is read through it, and DOM changes mark it dirty.
     layout: Option<Rc<crate::rendering::LayoutService>>,
     /// `<script>` elements made by `createElement`: they run once inserted.
@@ -465,6 +470,7 @@ impl DocumentHost {
             (PARSE_CSS, "__celerisParseCss", 1),
             (SCROLL_POS, "__celerisScroll", 3),
             (SET_STATE, "__celerisSetState", 4),
+            (ATTR_VERSION, "__celerisAttrVersion", 0),
             (GET_BY_ID, "getElementById", 1),
             (CREATE_ELEMENT, "createElement", 1),
             (CREATE_TEXT, "createTextNode", 1),
@@ -606,6 +612,7 @@ impl DocumentHost {
             class_lists: RefCell::new(HashMap::new()),
             style_of: RefCell::new(HashMap::new()),
             class_list_of: RefCell::new(HashMap::new()),
+            attr_version: std::cell::Cell::new(0),
             layout,
             created_scripts: RefCell::new(Vec::new()),
         }
@@ -779,6 +786,7 @@ impl DocumentHost {
                 let node = if id.is_empty() { None } else { find_id(&self.root.borrow(), &id).map(Node::id) };
                 Ok(self.wrap(node, heap))
             }
+            ATTR_VERSION => Ok(Value::Number(self.attr_version.get() as f64)),
             SET_STATE => {
                 let node = |index: usize| match args.get(index) {
                     Some(Value::Number(n)) if *n > 0.0 => Some(*n as usize),
@@ -1370,6 +1378,7 @@ impl DocumentHost {
 
     /// Sets, or with `None` removes, an attribute.
     fn set_attribute(&self, id: usize, name: &str, value: Option<String>) {
+        self.attr_version.set(self.attr_version.get() + 1);
         self.with_forest(|forest| {
             if let Some(node) = forest.get(id)
                 && let NodeType::Element { attributes, .. } = node.node_type_mut()
