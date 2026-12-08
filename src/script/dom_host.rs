@@ -205,6 +205,10 @@ pub(super) struct DocumentHost {
     class_list_of: RefCell<HashMap<usize, usize>>,
     /// Bumped by every attribute write (see `ATTR_VERSION`).
     attr_version: std::cell::Cell<u64>,
+    /// Bumped by every change of the tree (any node handed out for mutation).
+    tree_version: std::cell::Cell<u64>,
+    /// The `children` and `childNodes` arrays of each element, with the tree version they were made at.
+    child_lists: RefCell<HashMap<(usize, bool), (u64, Value)>>,
     /// The page's layout: element geometry is read through it, and DOM changes mark it dirty.
     layout: Option<Rc<crate::rendering::LayoutService>>,
     /// `<script>` elements made by `createElement`: they run once inserted.
@@ -613,6 +617,8 @@ impl DocumentHost {
             style_of: RefCell::new(HashMap::new()),
             class_list_of: RefCell::new(HashMap::new()),
             attr_version: std::cell::Cell::new(0),
+            tree_version: std::cell::Cell::new(0),
+            child_lists: RefCell::new(HashMap::new()),
             layout,
             created_scripts: RefCell::new(Vec::new()),
         }
@@ -625,10 +631,11 @@ impl DocumentHost {
         let result = work(&mut forest);
         // Only a forest that handed out a node for mutation can change the layout;
         // queries leave a clean layout alone.
-        if forest.mutated
-            && let Some(layout) = &self.layout
-        {
-            layout.mark_dirty();
+        if forest.mutated {
+            self.tree_version.set(self.tree_version.get() + 1);
+            if let Some(layout) = &self.layout {
+                layout.mark_dirty();
+            }
         }
         result
     }
@@ -1138,6 +1145,14 @@ impl DocumentHost {
                 Ok(self.wrap(parent, heap))
             }
             CHILDREN | CHILD_NODES => {
+                // The array is kept until the tree changes, so reading children in a loop allocates nothing.
+                let version = self.tree_version.get();
+                let key = (id, binding == CHILD_NODES);
+                if let Some((at, value)) = self.child_lists.borrow().get(&key)
+                    && *at == version
+                {
+                    return Ok(value.clone());
+                }
                 let ids = self.with_forest(|forest| {
                     forest
                         .get_ref(id)
@@ -1150,7 +1165,9 @@ impl DocumentHost {
                         })
                         .unwrap_or_default()
                 });
-                Ok(self.list(ids, heap))
+                let value = self.list(ids, heap);
+                self.child_lists.borrow_mut().insert(key, (version, value.clone()));
+                Ok(value)
             }
             FIRST_CHILD | LAST_CHILD | FIRST_ELEMENT | LAST_ELEMENT => {
                 let found = self.with_forest(|forest| {

@@ -4345,6 +4345,26 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn child_lists_are_reused_until_the_tree_changes() {
+        let html = r##"<html><body><ul id="u"><li>a</li></ul><script>
+          var u = document.getElementById('u');
+          var out = [];
+          var first = u.children;
+          out.push('same=' + (first === u.children) + ' n=' + first.length);
+          var li = document.createElement('li');
+          u.appendChild(li);
+          out.push('after=' + u.children.length + ' changed=' + (first !== u.children) + ' nodes=' + u.childNodes.length);
+          console.log('CHILD ' + out.join(' | '));
+        </script></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(html, "https://example.test/children").await.unwrap();
+        let logged: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(logged.iter().any(|m| m == "CHILD same=true n=1 | after=2 changed=true nodes=2"), "{logged:?}");
+    }
+
+    #[tokio::test]
     async fn cjk_text_breaks_between_characters_unless_keep_all() {
         let html = r##"<html><body style="margin:0;font-size:16px"><div id="a" style="width:60px">漢字漢字漢字漢字漢字漢字</div><div id="k" style="width:60px;word-break:keep-all">漢字漢字漢字漢字漢字漢字</div><div id="w" style="width:60px;overflow-wrap:anywhere">abcdefghijklmnopqrstuvwxyz</div></body></html>"##;
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: false }).unwrap();
