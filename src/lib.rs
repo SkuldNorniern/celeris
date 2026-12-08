@@ -4278,6 +4278,28 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn transforms_map_hits_boxes_and_groups() {
+        let html = r##"<html><body style="margin:0"><div id="r" style="position:absolute;left:0;top:0;width:100px;height:50px;transform:rotate(90deg)">r</div><div id="s" style="position:absolute;left:200px;top:0;width:50px;height:20px;transform:scale(2)">s</div></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/transform").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let ids = page_log(&mut browser, &rx, "console.log('IDS ' + document.getElementById('r').__celeris_node() + ' ' + document.getElementById('s').__celeris_node());");
+        let mut parts = ids[0].trim_start_matches("IDS ").split(' ').map(|n| n.parse::<usize>().unwrap());
+        let (rot, scaled) = (parts.next().unwrap(), parts.next().unwrap());
+        let list = browser.reflow().unwrap();
+        let pushes = list.items().iter().filter(|i| matches!(i, rendering::DisplayItem::PushTransform { .. })).count();
+        let pops = list.items().iter().filter(|i| matches!(i, rendering::DisplayItem::PopTransform)).count();
+        assert_eq!((pushes, pops), (2, 2), "one group per transformed box");
+        // Rotated 90 degrees about its centre (50, 25): it spans x 25..75, y -25..75 (not 0..50 tall).
+        assert_eq!(browser.page.as_ref().unwrap().layout.hit_test((50.0, 60.0)), Some(rot), "the rotated box is hit below its unrotated bottom");
+        assert_ne!(browser.page.as_ref().unwrap().layout.hit_test((80.0, 25.0)), Some(rot), "the rotated box is not hit beside its rotated edge");
+        // Scaled 2x about its centre (225, 10): window box -25 + 200 .. (x 175..275), y -10..30 for 50x20 at x 200.
+        let b = browser.page.as_ref().unwrap().layout.element_box(scaled).unwrap();
+        assert!((b[0] - 175.0).abs() < 0.5 && (b[2] - 100.0).abs() < 0.5 && (b[3] - 40.0).abs() < 0.5, "{b:?}");
+    }
+
+    #[tokio::test]
     async fn cjk_text_breaks_between_characters_unless_keep_all() {
         let html = r##"<html><body style="margin:0;font-size:16px"><div id="a" style="width:60px">漢字漢字漢字漢字漢字漢字</div><div id="k" style="width:60px;word-break:keep-all">漢字漢字漢字漢字漢字漢字</div><div id="w" style="width:60px;overflow-wrap:anywhere">abcdefghijklmnopqrstuvwxyz</div></body></html>"##;
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: false }).unwrap();

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::error::Error;
 
 pub mod linebreak;
+pub mod transform;
 pub mod computed;
 pub mod flow;
 pub mod layout;
@@ -96,6 +97,10 @@ pub struct DisplayList {
     containers: Vec<ScrollContainer>,
     /// The text runs laid out, for caret and selection geometry (see [`TextRun`]).
     text_runs: Vec<TextRun>,
+    /// The transform in effect for each text run (parallel to `text_runs`), if any.
+    run_transforms: Vec<Option<[f32; 6]>>,
+    /// The composed transforms of the open `PushTransform` groups, innermost last.
+    transforms: Vec<[f32; 6]>,
 }
 
 /// A run of text of one DOM text node (or one text field's value): the page position of its
@@ -131,6 +136,9 @@ pub struct HitRegion {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    /// The transform in effect where the region was added (layout space to window px), if any:
+    /// `(x, y, width, height)` are in layout space, and a point is tested after its inverse.
+    pub transform: Option<[f32; 6]>,
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +212,14 @@ pub enum DisplayItem {
         height: f32,
     },
     Unclip,
+    /// Starts a transformed group: the items up to the matching `PopTransform` are drawn under
+    /// `matrix`, a 2D affine `[a, b, c, d, e, f]` mapping `(x, y)` to `(a*x + c*y + e, b*x + d*y + f)`.
+    /// Coordinates inside the group are the layout's (window px, transform-origin folded in), and the
+    /// matrix is relative to the enclosing group: a point `p` of the group is drawn at
+    /// `enclosing(matrix(p))`. Groups nest; the innermost one is popped first.
+    PushTransform { matrix: [f32; 6] },
+    /// Ends the innermost transformed group started by `PushTransform`.
+    PopTransform,
     /// Where a link's text is; clicking there follows `href`, which is as
     /// written in the page (relative URLs are the embedder's to resolve).
     Link {
@@ -843,7 +859,16 @@ impl Color {
 
 impl DisplayList {
     pub fn new() -> Self {
-        Self { items: Vec::new(), hits: Vec::new(), hit_clip: None, boxes: Vec::new(), containers: Vec::new(), text_runs: Vec::new() }
+        Self {
+            items: Vec::new(),
+            hits: Vec::new(),
+            hit_clip: None,
+            boxes: Vec::new(),
+            containers: Vec::new(),
+            text_runs: Vec::new(),
+            run_transforms: Vec::new(),
+            transforms: Vec::new(),
+        }
     }
 
     /// The same list with every position, size and font scaled by `factor`.
@@ -881,10 +906,12 @@ impl DisplayList {
                     s(radius);
                     s(border);
                 }
-                DisplayItem::Unclip => {}
+                DisplayItem::PushTransform { matrix } => *matrix = transform::scaled(*matrix, factor),
+                DisplayItem::Unclip | DisplayItem::PopTransform => {}
             }
         }
-        let hits = self.hits.iter().map(|h| HitRegion { node: h.node, x: h.x * factor, y: h.y * factor, width: h.width * factor, height: h.height * factor }).collect();
+        let hits = self.hits.iter().map(|h| HitRegion { node: h.node, x: h.x * factor, y: h.y * factor, width: h.width * factor, height: h.height * factor, transform: h.transform.map(|m| transform::scaled(m, factor)) }).collect();
+        let run_transforms = self.run_transforms.iter().map(|t| t.map(|m| transform::scaled(m, factor))).collect();
         let hit_clip = self.hit_clip.map(|(x, y, w, h)| (x * factor, y * factor, w * factor, h * factor));
         let boxes = self.boxes.iter().map(|(node, [x, y, w, h])| (*node, [x * factor, y * factor, w * factor, h * factor])).collect();
         let containers = self.containers.iter().map(|c| ScrollContainer { node: c.node, x: c.x * factor, y: c.y * factor, width: c.width * factor, height: c.height * factor, content_height: c.content_height * factor }).collect();
@@ -900,13 +927,27 @@ impl DisplayList {
                 boundaries: run.boundaries.iter().map(|b| b * factor).collect(),
             })
             .collect();
-        Self { items, hits, hit_clip, boxes, containers, text_runs }
+        Self { items, hits, hit_clip, boxes, containers, text_runs, run_transforms, transforms: Vec::new() }
     }
 
     /// Records an overflow container's border box and how far its content reaches.
     /// Records a run of text of one DOM text node (or one text field), at page position `(x, y)`.
     pub fn add_text_run(&mut self, run: TextRun) {
         self.text_runs.push(run);
+        self.run_transforms.push(self.current_transform());
+    }
+
+    /// The transform in effect at this point of the list (the innermost group's), if any.
+    fn current_transform(&self) -> Option<[f32; 6]> {
+        self.transforms.last().copied()
+    }
+
+    /// Maps a window point into the layout space of a region drawn under `transform`.
+    fn to_layout(point: (f32, f32), transform: Option<[f32; 6]>) -> Option<(f32, f32)> {
+        match transform {
+            None => Some(point),
+            Some(m) => transform::inverse(m).map(|inverse| transform::apply(inverse, point)),
+        }
     }
 
     /// The text runs laid out, in paint order.
@@ -917,21 +958,22 @@ impl DisplayList {
     /// The text position under `point` (page content coordinates): the DOM node and the character
     /// offset in its text, the nearest boundary of the run on that line. `None` when no text is there.
     pub fn text_offset_at(&self, point: (f32, f32)) -> Option<(usize, usize)> {
-        let (px, py) = point;
-        // The run whose line holds the point, then the nearest boundary within it.
-        let mut best: Option<(f32, &TextRun)> = None;
-        for run in &self.text_runs {
+        // The run whose line holds the point (in the run's own space, under its transform), then the
+        // nearest boundary within it.
+        let mut best: Option<(f32, &TextRun, (f32, f32))> = None;
+        for (i, run) in self.text_runs.iter().enumerate() {
+            let Some((px, py)) = Self::to_layout(point, self.run_transforms.get(i).copied().flatten()) else { continue };
             if py < run.y || py >= run.y + run.height {
                 continue;
             }
             let left = run.x;
             let right = run.boundaries.last().copied().unwrap_or(run.x);
             let distance = if px < left { left - px } else if px > right { px - right } else { 0.0 };
-            if best.map_or(true, |(d, _)| distance < d) {
-                best = Some((distance, run));
+            if best.map_or(true, |(d, _, _)| distance < d) {
+                best = Some((distance, run, (px, py)));
             }
         }
-        let (_, run) = best?;
+        let (_, run, (px, _)) = best?;
         let mut index = 0;
         let mut nearest = f32::MAX;
         for (i, boundary) in run.boundaries.iter().enumerate() {
@@ -959,7 +1001,12 @@ impl DisplayList {
 
     /// Records the border box of a DOM element at `(x, y, width, height)`.
     pub fn add_box(&mut self, node: usize, x: f32, y: f32, width: f32, height: f32) {
-        self.boxes.push((node, [x, y, width, height]));
+        // A box under a transform is recorded by its transformed bounds (window px).
+        let rect = match self.current_transform() {
+            Some(m) => transform::bounds(m, [x, y, width, height]),
+            None => [x, y, width, height],
+        };
+        self.boxes.push((node, rect));
     }
 
     /// The element boxes laid out, in paint order.
@@ -975,7 +1022,10 @@ impl DisplayList {
 
     /// The DOM node under `point` (page content coordinates), if any.
     pub fn node_at(&self, point: (f32, f32)) -> Option<usize> {
-        self.hits.iter().rev().find(|h| point.0 >= h.x && point.0 < h.x + h.width && point.1 >= h.y && point.1 < h.y + h.height).map(|h| h.node)
+        self.hits.iter().rev().find_map(|h| {
+            let (px, py) = Self::to_layout(point, h.transform)?;
+            (px >= h.x && px < h.x + h.width && py >= h.y && py < h.y + h.height).then_some(h.node)
+        })
     }
 
     pub fn hits(&self) -> &[HitRegion] {
@@ -995,7 +1045,7 @@ impl DisplayList {
             }
             None => (x, y, width, height),
         };
-        self.hits.push(HitRegion { node, x, y, width, height });
+        self.hits.push(HitRegion { node, x, y, width, height, transform: self.current_transform() });
     }
 
     /// Sets the clip the next regions are cut to (the intersection with any clip already set).
@@ -1015,6 +1065,19 @@ impl DisplayList {
     }
     
     pub fn add_item(&mut self, item: DisplayItem) {
+        match item {
+            DisplayItem::PushTransform { matrix } => {
+                let composed = match self.transforms.last() {
+                    Some(enclosing) => transform::mul(*enclosing, matrix),
+                    None => matrix,
+                };
+                self.transforms.push(composed);
+            }
+            DisplayItem::PopTransform => {
+                self.transforms.pop();
+            }
+            _ => {}
+        }
         self.items.push(item);
     }
 }

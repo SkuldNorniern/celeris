@@ -305,6 +305,8 @@ struct Frag {
     z_index: i32,
     /// A positioned box with a `z-index`: it paints after the in-flow content around it.
     stacked: bool,
+    /// The box's own transform (not translation only), relative to its top-left corner.
+    transform: Option<[f32; 6]>,
     /// For a scroll container (`overflow: auto` or `scroll`): how far its content reaches
     /// below the top of the box, the extent a scroll moves within.
     scroll_extent: Option<f32>,
@@ -402,7 +404,7 @@ fn shift(item: &mut DisplayItem, dx: f32, dy: f32) {
             *x += dx;
             *y += dy;
         }
-        DisplayItem::Unclip => {}
+        DisplayItem::Unclip | DisplayItem::PushTransform { .. } | DisplayItem::PopTransform => {}
     }
 }
 
@@ -412,6 +414,13 @@ fn flatten(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
 
 fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     let (x, y) = (ox + frag.x, oy + frag.y);
+    // The box's transform, moved from its own corner to the layout's origin, opens a group that
+    // holds the box, its content and its positioned descendants.
+    let transformed = frag.transform.is_some();
+    if let Some(m) = frag.transform {
+        let matrix = crate::rendering::transform::mul(crate::rendering::transform::translation(x, y), crate::rendering::transform::mul(m, crate::rendering::transform::translation(-x, -y)));
+        list.add_item(DisplayItem::PushTransform { matrix });
+    }
     for item in &frag.decoration {
         let mut item = item.clone();
         shift(&mut item, x, y);
@@ -472,13 +481,42 @@ fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     for child in late {
         flatten(child, x, y, list);
     }
+    if transformed {
+        list.add_item(DisplayItem::PopTransform);
+    }
 }
 
 /// Moves a box's content (not its own background) down by `dy`.
 /// Moves a placed box by its `transform` translation.
 fn translate(frag: &mut Frag, style: &Style) {
+    if style.transform_ops.iter().any(|op| !matches!(op, computed::TransformOp::Translate(..))) {
+        frag.transform = Some(transform_matrix(style, frag.w, frag.h));
+        return;
+    }
     frag.x += style.translate[0].or_zero(frag.w);
     frag.y += style.translate[1].or_zero(frag.h);
+}
+
+/// The matrix of a box's `transform` functions about `transform-origin`, in the box's own
+/// coordinates (its top-left corner is the origin of the functions' frame).
+fn transform_matrix(style: &Style, w: f32, h: f32) -> [f32; 6] {
+    use crate::rendering::transform::{IDENTITY, mul, translation};
+    let (ox, oy) = (style.transform_origin[0].or_zero(w), style.transform_origin[1].or_zero(h));
+    let mut matrix = IDENTITY;
+    for op in &style.transform_ops {
+        let step = match *op {
+            computed::TransformOp::Translate(x, y) => translation(x.or_zero(w), y.or_zero(h)),
+            computed::TransformOp::Scale(sx, sy) => [sx, 0.0, 0.0, sy, 0.0, 0.0],
+            computed::TransformOp::Rotate(angle) => {
+                let (sin, cos) = angle.sin_cos();
+                [cos, sin, -sin, cos, 0.0, 0.0]
+            }
+            computed::TransformOp::Skew(ax, ay) => [1.0, ay.tan(), ax.tan(), 1.0, 0.0, 0.0],
+            computed::TransformOp::Matrix(m) => m,
+        };
+        matrix = mul(matrix, step);
+    }
+    mul(translation(ox, oy), mul(matrix, translation(-ox, -oy)))
 }
 
 fn shift_contents(frag: &mut Frag, dy: f32) {

@@ -201,6 +201,11 @@ pub struct Style {
     pub appearance_none: bool,
     /// `z-index` (None for `auto`): the stacking order of positioned boxes.
     pub z_index: Option<i32>,
+    /// The functions of `transform` that are not plain translations (and the translations, in order).
+    /// When any is present the box is drawn under a transform matrix (see `flow::translate`).
+    pub transform_ops: Vec<TransformOp>,
+    /// `transform-origin`: the point a transform turns about, as x and y (default 50% 50%).
+    pub transform_origin: [Len; 2],
     // Inherited.
     pub color: Color,
     pub families: Vec<String>,
@@ -292,6 +297,8 @@ impl Style {
             overflow_scroll: false,
             appearance_none: false,
             z_index: None,
+            transform_ops: Vec::new(),
+            transform_origin: [Len::Fixed { px: 0.0, pct: 50.0 }; 2],
             color: Color::new(0, 0, 0, 255),
             families: vec!["sans-serif".into()],
             font_size: ROOT_FONT,
@@ -438,6 +445,113 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
         style.display = Display::None;
     }
     style
+}
+
+/// One function of a `transform` list, as a 2D operation (3D functions are flattened: `translateZ`
+/// and `perspective` contribute nothing).
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransformOp {
+    Translate(Len, Len),
+    Scale(f32, f32),
+    /// Clockwise, in radians.
+    Rotate(f32),
+    /// Skew angles along x and along y, in radians.
+    Skew(f32, f32),
+    Matrix([f32; 6]),
+}
+
+/// An angle in radians: `45deg`, `0.5rad`, `0.25turn`, `100grad`, or a bare `0`.
+fn angle(value: &Value) -> Option<f32> {
+    let text = match value {
+        Value::Keyword(text) => text.to_ascii_lowercase(),
+        Value::Length(n, Unit::Px) if *n == 0.0 => return Some(0.0),
+        _ => return None,
+    };
+    let tau = std::f32::consts::TAU;
+    if let Some(n) = text.strip_suffix("deg") {
+        n.parse::<f32>().ok().map(|n| n.to_radians())
+    } else if let Some(n) = text.strip_suffix("grad") {
+        n.parse::<f32>().ok().map(|n| n / 400.0 * tau)
+    } else if let Some(n) = text.strip_suffix("turn") {
+        n.parse::<f32>().ok().map(|n| n * tau)
+    } else if let Some(n) = text.strip_suffix("rad") {
+        n.parse::<f32>().ok()
+    } else {
+        text.parse::<f32>().ok().filter(|n| *n == 0.0).map(|_| 0.0)
+    }
+}
+
+/// The 2D operations of a `transform` list, in order.
+fn transform_ops(value: &Value, font: f32, viewport: Viewport) -> Vec<TransformOp> {
+    let functions: Vec<&Value> = match value {
+        Value::Multiple(parts) => parts.iter().collect(),
+        Value::Function(..) => vec![value],
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for function in functions {
+        let Value::Function(name, args) = function else { continue };
+        let lens: Vec<Len> = args.iter().filter_map(|a| length(a, font, viewport).or_else(|| number(a).filter(|n| *n == 0.0).map(|_| Len::ZERO))).collect();
+        let nums: Vec<f32> = args.iter().filter_map(number).collect();
+        let angles: Vec<f32> = args.iter().filter_map(angle).collect();
+        let zero = Len::ZERO;
+        let op = match name.to_ascii_lowercase().as_str() {
+            "translate" | "translate3d" => Some(TransformOp::Translate(lens.first().copied().unwrap_or(zero), lens.get(1).copied().unwrap_or(zero))),
+            "translatex" => Some(TransformOp::Translate(lens.first().copied().unwrap_or(zero), zero)),
+            "translatey" => Some(TransformOp::Translate(zero, lens.first().copied().unwrap_or(zero))),
+            "scale" | "scale3d" => {
+                let sx = nums.first().copied().unwrap_or(1.0);
+                Some(TransformOp::Scale(sx, nums.get(1).copied().unwrap_or(sx)))
+            }
+            "scalex" => Some(TransformOp::Scale(nums.first().copied().unwrap_or(1.0), 1.0)),
+            "scaley" => Some(TransformOp::Scale(1.0, nums.first().copied().unwrap_or(1.0))),
+            "rotate" | "rotatez" => Some(TransformOp::Rotate(angles.first().copied().unwrap_or(0.0))),
+            "skew" => Some(TransformOp::Skew(angles.first().copied().unwrap_or(0.0), angles.get(1).copied().unwrap_or(0.0))),
+            "skewx" => Some(TransformOp::Skew(angles.first().copied().unwrap_or(0.0), 0.0)),
+            "skewy" => Some(TransformOp::Skew(0.0, angles.first().copied().unwrap_or(0.0))),
+            "matrix" if nums.len() == 6 => Some(TransformOp::Matrix([nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]])),
+            _ => None,
+        };
+        out.extend(op);
+    }
+    out
+}
+
+/// `transform-origin`: keywords (`left`, `center`, `right`, `top`, `bottom`) and lengths, x then y.
+fn transform_origin(value: &Value, font: f32, viewport: Viewport) -> [Len; 2] {
+    let tokens: Vec<&Value> = match value {
+        Value::Multiple(parts) => parts.iter().collect(),
+        other => vec![other],
+    };
+    let mut origin = [Len::Fixed { px: 0.0, pct: 50.0 }; 2];
+    let mut next_axis = 0;
+    for token in tokens {
+        let fraction = |word: &str| match word {
+            "left" | "top" => Some(Len::Fixed { px: 0.0, pct: 0.0 }),
+            "center" => Some(Len::Fixed { px: 0.0, pct: 50.0 }),
+            "right" | "bottom" => Some(Len::Fixed { px: 0.0, pct: 100.0 }),
+            _ => None,
+        };
+        let (axis, len) = match token {
+            Value::Keyword(word) => {
+                let word = word.to_ascii_lowercase();
+                let Some(len) = fraction(&word) else { continue };
+                let axis = match word.as_str() {
+                    "top" | "bottom" => 1,
+                    "left" | "right" => 0,
+                    _ => next_axis,
+                };
+                (axis, len)
+            }
+            other => match length(other, font, viewport) {
+                Some(len) => (next_axis, len),
+                None => continue,
+            },
+        };
+        origin[axis] = len;
+        next_axis = axis + 1;
+    }
+    origin
 }
 
 /// The summed translations of a `transform` list. Other transform functions
@@ -1510,7 +1624,11 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
         "visibility" => style.visible = !matches!(k.as_deref(), Some("hidden") | Some("collapse")),
         "z-index" => style.z_index = if k.as_deref() == Some("auto") { None } else { number(value).map(|n| n.round() as i32) },
         "pointer-events" => style.no_pointer = k.as_deref() == Some("none"),
-        "transform" => style.translate = transform_translation(value, font, viewport),
+        "transform" => {
+            style.translate = transform_translation(value, font, viewport);
+            style.transform_ops = transform_ops(value, font, viewport);
+        }
+        "transform-origin" => style.transform_origin = transform_origin(value, font, viewport),
         "translate" => {
             let parts: Vec<&Value> = match value {
                 Value::Multiple(parts) => parts.iter().collect(),
