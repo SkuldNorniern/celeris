@@ -4300,6 +4300,30 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn media_elements_answer_playback_as_stubs() {
+        let html = r##"<html><body><video id="v"></video><audio id="a"></audio><script>
+          var out = [];
+          var v = document.getElementById('v');
+          out.push('can=' + JSON.stringify([v.canPlayType('video/mp4'), v.canPlayType('video/x-foo'), new Audio().canPlayType('audio/mpeg')]));
+          out.push('paused=' + v.paused + ' ready=' + v.readyState + ' vol=' + v.volume + ' muted=' + v.muted);
+          v.volume = 0.5; v.muted = true; v.currentTime = 3;
+          out.push('set=' + v.volume + ',' + v.muted + ',' + v.currentTime);
+          var p = v.play();
+          out.push('play=' + (p instanceof Promise) + ' paused=' + v.paused);
+          v.addEventListener('playing', function () { out.push('playing'); console.log('MEDIA ' + out.join(' | ')); });
+          window.__ok = true;
+        </script></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.set_viewport_size(800, 600);
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(html, "https://example.test/media").await.unwrap();
+        for _ in 0..5 { browser.pump(); }
+        let logged: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(logged.iter().any(|m| m == "MEDIA can=[\"maybe\",\"\",\"probably\"] | paused=true ready=0 vol=1 muted=false | set=0.5,true,3 | play=true paused=false | playing"), "{logged:?}");
+    }
+
+    #[tokio::test]
     async fn cjk_text_breaks_between_characters_unless_keep_all() {
         let html = r##"<html><body style="margin:0;font-size:16px"><div id="a" style="width:60px">漢字漢字漢字漢字漢字漢字</div><div id="k" style="width:60px;word-break:keep-all">漢字漢字漢字漢字漢字漢字</div><div id="w" style="width:60px;overflow-wrap:anywhere">abcdefghijklmnopqrstuvwxyz</div></body></html>"##;
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: false }).unwrap();

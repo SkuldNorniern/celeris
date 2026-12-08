@@ -2107,6 +2107,105 @@
     ctor.prototype.constructor = ctor;
     return ctor;
   }
+  // Media elements: no media is decoded yet, so playback is a stub. The state is what a page
+  // reads and writes (paused, currentTime, volume, muted); play() resolves and fires the usual
+  // events in order, and canPlayType answers for the common formats.
+  (function () {
+    var proto = window.HTMLMediaElement && window.HTMLMediaElement.prototype;
+    if (!proto) return;
+    var COMMON = {
+      'audio/mpeg': 'probably', 'audio/mp3': 'probably', 'audio/mp4': 'maybe', 'audio/aac': 'maybe',
+      'audio/ogg': 'maybe', 'audio/wav': 'maybe', 'audio/webm': 'maybe', 'audio/flac': 'maybe',
+      'video/mp4': 'maybe', 'video/webm': 'maybe', 'video/ogg': 'maybe'
+    };
+    function state(element) {
+      if (!element.__celerisMedia) {
+        Object.defineProperty(element, '__celerisMedia', {
+          value: { paused: true, currentTime: 0, volume: 1, muted: false, playbackRate: 1, loop: false,
+            autoplay: false, controls: false, readyState: 0, networkState: 0, ended: false, seeking: false },
+          enumerable: false
+        });
+      }
+      return element.__celerisMedia;
+    }
+    function fire(element, type) {
+      setTimeout(function () { element.dispatchEvent(new Event(type)); }, 0);
+    }
+    proto.canPlayType = function (type) {
+      var key = String(type || '').split(';')[0].trim().toLowerCase();
+      return COMMON[key] || '';
+    };
+    proto.play = function () {
+      var st = state(this);
+      var element = this;
+      if (st.paused) {
+        st.paused = false;
+        st.ended = false;
+        if (st.readyState < 4) st.readyState = 4;
+        fire(element, 'play');
+        fire(element, 'playing');
+      }
+      return Promise.resolve();
+    };
+    proto.pause = function () {
+      var st = state(this);
+      if (!st.paused) {
+        st.paused = true;
+        fire(this, 'pause');
+      }
+    };
+    proto.load = function () {
+      var st = state(this);
+      st.paused = true;
+      st.currentTime = 0;
+      st.readyState = 0;
+      fire(this, 'emptied');
+      fire(this, 'loadstart');
+    };
+    proto.addTextTrack = function () { return { mode: 'disabled', cues: [], addCue: function () {} }; };
+    Object.defineProperty(proto, 'paused', { configurable: true, get: function () { return state(this).paused; } });
+    Object.defineProperty(proto, 'ended', { configurable: true, get: function () { return state(this).ended; } });
+    Object.defineProperty(proto, 'seeking', { configurable: true, get: function () { return state(this).seeking; } });
+    Object.defineProperty(proto, 'readyState', { configurable: true, get: function () { return state(this).readyState; } });
+    Object.defineProperty(proto, 'networkState', { configurable: true, get: function () { return state(this).networkState; } });
+    Object.defineProperty(proto, 'duration', { configurable: true, get: function () { return state(this).readyState ? 0 : NaN; } });
+    Object.defineProperty(proto, 'currentTime', {
+      configurable: true,
+      get: function () { return state(this).currentTime; },
+      set: function (value) { state(this).currentTime = Math.max(0, Number(value) || 0); fire(this, 'seeked'); }
+    });
+    Object.defineProperty(proto, 'volume', {
+      configurable: true,
+      get: function () { return state(this).volume; },
+      set: function (value) {
+        var v = Number(value);
+        if (!(v >= 0 && v <= 1)) throw new RangeError('The volume provided (' + value + ') is outside the range [0, 1].');
+        state(this).volume = v;
+        fire(this, 'volumechange');
+      }
+    });
+    Object.defineProperty(proto, 'playbackRate', {
+      configurable: true,
+      get: function () { return state(this).playbackRate; },
+      set: function (value) { state(this).playbackRate = Number(value) || 1; fire(this, 'ratechange'); }
+    });
+    [['muted', 'volumechange'], ['loop', null], ['autoplay', null], ['controls', null]].forEach(function (pair) {
+      Object.defineProperty(proto, pair[0], {
+        configurable: true,
+        get: function () { return state(this)[pair[0]]; },
+        set: function (value) {
+          state(this)[pair[0]] = !!value;
+          if (pair[1]) fire(this, pair[1]);
+        }
+      });
+    });
+    // The readiness events a page waits on after load() or a source change.
+    window.HTMLMediaElement.HAVE_NOTHING = 0;
+    window.HTMLMediaElement.HAVE_METADATA = 1;
+    window.HTMLMediaElement.HAVE_CURRENT_DATA = 2;
+    window.HTMLMediaElement.HAVE_FUTURE_DATA = 3;
+    window.HTMLMediaElement.HAVE_ENOUGH_DATA = 4;
+  })();
   define(window, 'Option', elementConstructor('Option', 'option'));
   define(window, 'Audio', elementConstructor('Audio', 'audio'));
   // `window` inherits from Window.prototype, which reaches EventTarget, so
