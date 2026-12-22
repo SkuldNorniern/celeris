@@ -173,9 +173,28 @@
     console.error('Uncaught ' + text + (frames ? ' [' + frames + ']' : ' [no stack]'));
   }
 
+  // `onload="..."` and the other event-handler content attributes: when the element has no handler
+  // property set, the attribute's text is compiled as a function of `event` (cached by its source).
+  var attributeHandlers = {};
+  function attributeHandler(target, type) {
+    if (!target || typeof target.getAttribute !== 'function') return null;
+    var source = target.getAttribute('on' + type);
+    if (source === null || source === '') return null;
+    if (!Object.prototype.hasOwnProperty.call(attributeHandlers, source)) {
+      try {
+        attributeHandlers[source] = new Function('event', source);
+      } catch (error) {
+        report(error);
+        attributeHandlers[source] = null;
+      }
+    }
+    return attributeHandlers[source];
+  }
+
   function invoke(target, event) {
     event.currentTarget = target;
     var handler = target['on' + event.type];
+    if (typeof handler !== 'function') handler = attributeHandler(target, event.type);
     if (typeof handler === 'function') {
       try {
         if (handler.call(target, event) === false) event.preventDefault();
