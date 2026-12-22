@@ -1671,7 +1671,10 @@ impl Browser {
                         continue;
                     };
                     self.script.set_current_script(Some(node));
-                    self.run_external_script(&src, base_uri, prefetch).await;
+                    let ran = self.run_external_script(&src, base_uri, prefetch).await;
+                    // `load` (or `error`) follows the script's execution, before the next script runs.
+                    self.script.set_current_script(None);
+                    self.script.fire_event(node, if ran { "load" } else { "error" });
                 }
                 PageScript::Module { src, source, label, .. } => {
                     let Some(base_uri) = base_uri else {
@@ -2136,14 +2139,15 @@ fn is_javascript_script_tag(attributes: &[dom::Attribute]) -> bool {
         return true;
     };
 
-    let v = t.value.trim();
+    // The MIME type is matched case-insensitively and without parameters (`text/JavaScript; charset=utf-8`).
+    let v = t.value.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     if v.is_empty() {
         return true;
     }
 
     // Keep it strict for now: treat anything non-JS (like application/ld+json) as not executable.
     matches!(
-        v,
+        v.as_str(),
         "text/javascript"
             | "application/javascript"
             | "text/ecmascript"
