@@ -2155,6 +2155,19 @@
   ShadowRoot.prototype = Object.create(DocumentFragment.prototype);
   ShadowRoot.prototype.constructor = ShadowRoot;
   define(window, 'ShadowRoot', ShadowRoot);
+  // DOMParser parses markup into a created document (the same tree type as document.implementation).
+  // The markup goes through innerHTML on a holder, so a leading <html>/<head>/<body> tag is dropped while
+  // its contents are kept; the nodes then move into the created document's body.
+  function DOMParser() {}
+  DOMParser.prototype.parseFromString = function (text) {
+    var doc = document.implementation.createHTMLDocument('');
+    var holder = document.createElement('div');
+    holder.innerHTML = String(text);
+    while (holder.firstChild) doc.body.appendChild(holder.firstChild);
+    return doc;
+  };
+  window.DOMParser = DOMParser;
+
   // Interfaces that pages test for or extend (instanceof checks, feature detection, their
   // names in bundled code). Where the engine has no object of the kind yet, the constructor
   // throws "Illegal constructor" like the browser does for its own interfaces. Option and
