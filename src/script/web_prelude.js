@@ -220,6 +220,61 @@
     });
   })();
 
+  // GlobalEventHandlers: `onclick`, `oninput` and the rest exist as accessors on the window, the document
+  // and every element, so `"oninput" in document` holds (React and others pick their code path by that test).
+  // Assigning a function registers one listener per event type; the handler is called with the target as `this`.
+  (function () {
+    var names = [
+      'abort', 'animationend', 'animationiteration', 'animationstart', 'auxclick', 'beforeinput', 'blur',
+      'cancel', 'canplay', 'canplaythrough', 'change', 'click', 'close', 'compositionend', 'compositionstart',
+      'compositionupdate', 'contextmenu', 'copy', 'cut', 'dblclick', 'drag', 'dragend', 'dragenter',
+      'dragleave', 'dragover', 'dragstart', 'drop', 'durationchange', 'emptied', 'ended', 'error', 'focus',
+      'focusin', 'focusout', 'formdata', 'gotpointercapture', 'input', 'invalid', 'keydown', 'keypress',
+      'keyup', 'load', 'loadeddata', 'loadedmetadata', 'loadstart', 'lostpointercapture', 'mousedown',
+      'mouseenter', 'mouseleave', 'mousemove', 'mouseout', 'mouseover', 'mouseup', 'paste', 'pause', 'play',
+      'playing', 'pointercancel', 'pointerdown', 'pointerenter', 'pointerleave', 'pointermove', 'pointerout',
+      'pointerover', 'pointerup', 'progress', 'ratechange', 'reset', 'resize', 'scroll', 'scrollend',
+      'securitypolicyviolation', 'seeked', 'seeking', 'select', 'selectionchange', 'selectstart', 'slotchange',
+      'stalled', 'submit', 'suspend', 'timeupdate', 'toggle', 'touchcancel', 'touchend', 'touchmove',
+      'touchstart', 'transitioncancel', 'transitionend', 'transitionrun', 'transitionstart', 'volumechange',
+      'waiting', 'webkitanimationend', 'webkitanimationiteration', 'webkitanimationstart', 'webkittransitionend',
+      'wheel', 'message', 'messageerror', 'hashchange', 'popstate', 'pagehide', 'pageshow', 'beforeunload',
+      'unload', 'online', 'offline', 'storage', 'readystatechange', 'visibilitychange'
+    ];
+    var targets = [
+      window.EventTarget && EventTarget.prototype, window.Node && Node.prototype,
+      window.Element && Element.prototype, window.HTMLElement && HTMLElement.prototype,
+      window.Document && Document.prototype, window, document
+    ].filter(Boolean);
+    function slotsOf(target) {
+      if (!Object.prototype.hasOwnProperty.call(target, '__celeris_handlers')) {
+        Object.defineProperty(target, '__celeris_handlers', { value: {}, configurable: true });
+      }
+      return target.__celeris_handlers;
+    }
+    function install(proto, type) {
+      var name = 'on' + type;
+      var own = Object.getOwnPropertyDescriptor(proto, name);
+      if (own && (!own.configurable || !('value' in own))) return;
+      if (own) delete proto[name];
+      Object.defineProperty(proto, name, {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          var handler = slotsOf(this)[name];
+          return typeof handler === 'function' ? handler : null;
+        },
+        set: function (value) {
+          // Dispatch (dom_prelude `invoke`) calls `this['on' + type]` before the listeners, so the slot only stores.
+          slotsOf(this)[name] = typeof value === 'function' ? value : null;
+        }
+      });
+    }
+    targets.forEach(function (target) {
+      names.forEach(function (name) { install(target, name); });
+    });
+  })();
+
   function pageOrigin() {
     var record = __celeris_url_parse(pageUrl);
     return record === null ? 'null' : record.origin;
