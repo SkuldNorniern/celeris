@@ -2168,6 +2168,19 @@
   };
   window.DOMParser = DOMParser;
 
+  // navigator.sendBeacon queues a POST that outlives the page; a keepalive fetch is the closest equivalent.
+  if (window.navigator && typeof navigator.sendBeacon !== 'function') {
+    navigator.sendBeacon = function (url, data) {
+      try {
+        fetch(String(url), { method: 'POST', body: data === undefined ? undefined : data, keepalive: true, credentials: 'include' })
+          .catch(function () {});
+        return true;
+      } catch (error) {
+        return false;
+      }
+    };
+  }
+
   // Interfaces that pages test for or extend (instanceof checks, feature detection, their
   // names in bundled code). Where the engine has no object of the kind yet, the constructor
   // throws "Illegal constructor" like the browser does for its own interfaces. Option and
