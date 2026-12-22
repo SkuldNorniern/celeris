@@ -173,6 +173,53 @@
   window.webkitURL = URL;
   window.URLSearchParams = URLSearchParams;
 
+  // Hyperlink URL attributes on <a> and <area>: `a.hostname`, `a.pathname` and the rest resolve the
+  // href against the document URL, so an anchor works as a URL parser (React and analytics code do this).
+  (function () {
+    var protos = [window.HTMLAnchorElement, window.HTMLAreaElement]
+      .map(function (ctor) { return ctor && ctor.prototype; })
+      .filter(Boolean);
+    function parts(el) {
+      var raw = el.getAttribute('href');
+      if (raw === null) return { raw: null, record: null };
+      return { raw: raw, record: __celeris_url_parse(raw, location.href) };
+    }
+    protos.forEach(function (proto) {
+      Object.defineProperty(proto, 'href', {
+        configurable: true,
+        enumerable: true,
+        get: function () {
+          var p = parts(this);
+          if (p.raw === null) return '';
+          return p.record === null ? p.raw : p.record.href;
+        },
+        set: function (value) { this.setAttribute('href', String(value)); }
+      });
+      ['protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin'].forEach(function (name) {
+        Object.defineProperty(proto, name, {
+          configurable: true,
+          enumerable: true,
+          get: function () {
+            var p = parts(this);
+            return p.record === null ? '' : p.record[name];
+          },
+          set: function (value) {
+            if (name === 'origin') return;
+            var p = parts(this);
+            if (p.record === null) return;
+            var next = __celeris_url_set(p.record.href, name, String(value));
+            if (next !== null) this.setAttribute('href', next.href);
+          }
+        });
+      });
+      Object.defineProperty(proto, 'toString', {
+        configurable: true,
+        writable: true,
+        value: function () { return this.href; }
+      });
+    });
+  })();
+
   function pageOrigin() {
     var record = __celeris_url_parse(pageUrl);
     return record === null ? 'null' : record.origin;
