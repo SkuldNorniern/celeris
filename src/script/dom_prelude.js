@@ -11,6 +11,57 @@
   if (!console.info) console.info = console.log;
   if (!console.debug) console.debug = console.log;
 
+  // The engine's console joins plain String() of each argument, so an object prints as "[object Object]"
+  // and an Error loses its stack. Format the arguments here: errors as message and stack, objects and arrays
+  // as short JSON-like text (depth and length capped), everything else as String().
+  var CONSOLE_DEPTH = 3;
+  var CONSOLE_LENGTH = 400;
+  function capped(text) {
+    return text.length > CONSOLE_LENGTH ? text.slice(0, CONSOLE_LENGTH) + '...' : text;
+  }
+  function formatValue(value, depth) {
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    if (typeof value === 'string') return depth === 0 ? value : JSON.stringify(value);
+    if (typeof value === 'function') return '[Function ' + (value.name || 'anonymous') + ']';
+    if (typeof value !== 'object') return String(value);
+    if (value instanceof Error || (typeof value.message === 'string' && typeof value.stack === 'string')) {
+      var name = value.name || 'Error';
+      var stack = typeof value.stack === 'string' ? value.stack : '';
+      if (stack && stack.indexOf(String(value.message)) >= 0) return stack;
+      return name + ': ' + value.message + (stack ? '\n' + stack : '');
+    }
+    if (depth >= CONSOLE_DEPTH) return Array.isArray(value) ? '[...]' : '{...}';
+    try {
+      if (Array.isArray(value)) {
+        var items = [];
+        for (var i = 0; i < value.length && i < 20; i++) items.push(formatValue(value[i], depth + 1));
+        if (value.length > 20) items.push('... ' + (value.length - 20) + ' more');
+        return capped('[' + items.join(', ') + ']');
+      }
+      var proto = Object.getPrototypeOf(value);
+      if (proto !== Object.prototype && proto !== null) return capped(String(value));
+      var keys = Object.keys(value);
+      var fields = [];
+      for (var k = 0; k < keys.length && k < 20; k++) {
+        fields.push(JSON.stringify(keys[k]) + ': ' + formatValue(value[keys[k]], depth + 1));
+      }
+      if (keys.length > 20) fields.push('... ' + (keys.length - 20) + ' more');
+      return capped('{' + fields.join(', ') + '}');
+    } catch (error) {
+      return '[object]';
+    }
+  }
+  ['log', 'error', 'warn', 'info', 'debug'].forEach(function (name) {
+    var original = console[name];
+    if (typeof original !== 'function') return;
+    console[name] = function () {
+      var parts = [];
+      for (var i = 0; i < arguments.length; i++) parts.push(formatValue(arguments[i], 0));
+      return original.apply(console, parts);
+    };
+  });
+
   function Event(type, init) {
     this.type = String(type);
     this.bubbles = !!(init && init.bubbles);
