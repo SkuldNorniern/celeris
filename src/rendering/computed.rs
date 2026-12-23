@@ -321,7 +321,7 @@ impl Style {
             transform_ops: Vec::new(),
             transform_origin: [Len::Fixed { px: 0.0, pct: 50.0 }; 2],
             color: Color::new(0, 0, 0, 255),
-            families: vec!["sans-serif".into()],
+            families: vec!["serif".into()],
             font_size: ROOT_FONT,
             weight: 400,
             italic: false,

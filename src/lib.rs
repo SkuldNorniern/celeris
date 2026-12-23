@@ -1985,6 +1985,13 @@ fn unusable(response: &networking::http::Response, kind: &str) -> Option<String>
     None
 }
 
+/// The red, green, blue and alpha of a CSS colour name or hex value.
+pub fn css_color(text: &str) -> Option<(u8, u8, u8, u8)> {
+    let text = text.trim();
+    let color = if text.starts_with('#') { css::Color::from_hex(text) } else { css::Color::from_named(text) }?;
+    Some((color.r, color.g, color.b, color.a))
+}
+
 /// Image sources in the document, in tree order.
 fn collect_image_sources(node: &dom::Node, out: &mut Vec<String>) {
     let is_image_input = node.is_element("input") && node.get_attribute("type").is_some_and(|t| t.eq_ignore_ascii_case("image"));
