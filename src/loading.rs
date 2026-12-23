@@ -28,6 +28,8 @@ pub struct Loading {
     pub(crate) stage: Stage,
     pub(crate) frames: Vec<FrameLoad>,
     loaded: Vec<(usize, Browser, rendering::DisplayList)>,
+    /// When to look again for inserted scripts. Kept here, as a wait may be dropped and begun again.
+    look_at: tokio::time::Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,7 +46,7 @@ impl Loading {
     pub(crate) fn new(root: Rc<RefCell<dom::Node>>, layout: Rc<rendering::LayoutService>, url: String, base_url: String, base_uri: Option<Uri>, prefetch: Prefetch, scripting: bool) -> Self {
         let (now, later): (Vec<_>, Vec<_>) = if scripting { page_scripts(&root.borrow()).into_iter().partition(|s| !s.deferred()) } else { Default::default() };
         let scripts = now.into_iter().chain(later).collect();
-        Self { root, layout, url, base_url, base_uri, prefetch, scripts, stage: Stage::Scripts, frames: Vec::new(), loaded: Vec::new() }
+        Self { root, layout, url, base_url, base_uri, prefetch, scripts, stage: Stage::Scripts, frames: Vec::new(), loaded: Vec::new(), look_at: tokio::time::Instant::now() }
     }
 
     /// Waits until `Browser::load_step` has something to do. Dropping the wait loses nothing.
@@ -71,7 +73,7 @@ impl Loading {
             return;
         }
         if self.frames.is_empty() {
-            return tokio::time::sleep(LOOK_AGAIN).await;
+            return tokio::time::sleep_until(self.look_at).await;
         }
         let frames = &mut self.frames;
         let come = std::future::poll_fn(|context| {
@@ -83,7 +85,7 @@ impl Loading {
             }
             std::task::Poll::Pending
         });
-        if let Ok((node, Some((browser, list)))) = tokio::time::timeout(LOOK_AGAIN, come).await {
+        if let Ok((node, Some((browser, list)))) = tokio::time::timeout_at(self.look_at, come).await {
             self.loaded.push((node, browser, list));
         }
     }
@@ -135,6 +137,7 @@ impl Browser {
             }
         }
         if !loading.frames.is_empty() || self.config.enable_javascript && self.script_number("__celeris_inserted_left()") > 0 {
+            loading.look_at = tokio::time::Instant::now() + LOOK_AGAIN;
             return Some(changed);
         }
         if self.config.enable_javascript {

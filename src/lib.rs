@@ -2879,6 +2879,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_load_ends_though_each_wait_for_it_is_cut_short() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let mut loading = browser.begin_html("<body>plain</body>", "https://fixture.invalid/").await.unwrap();
+        let done = async {
+            loop {
+                if tokio::time::timeout(std::time::Duration::from_millis(5), loading.ready()).await.is_ok() && browser.load_step(&mut loading).await.is_none() {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), done).await.expect("the load ends");
+    }
+
+    #[tokio::test]
     async fn links_work_after_the_page_scripts_were_stopped() {
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         browser.load_html("<body style='margin:0'><a href='next.html' style='display:block;height:50px'><b>go</b></a></body>", "https://fixture.invalid/a/").await.unwrap();
