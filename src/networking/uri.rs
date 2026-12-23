@@ -83,52 +83,15 @@ impl Uri {
         }
     }
 
+    /// The address `reference` names on this page. It may have another scheme (`about:blank`).
     pub fn resolve_reference(&self, reference: &str) -> Result<String, NetworkError> {
         let reference = reference.trim();
-        if reference.is_empty() {
+        if reference.is_empty() || reference.starts_with('#') {
             return Ok(self.to_string());
         }
-
-        if reference.starts_with("http://") || reference.starts_with("https://") {
-            return Ok(reference.to_string());
-        }
-
-        // Scheme-relative URL: //cdn.example.com/...
-        if let Some(rest) = reference.strip_prefix("//") {
-            return Ok(format!("{}://{}", self.scheme, rest));
-        }
-
-        // Fragment-only reference: keep current URL.
-        if reference.starts_with('#') {
-            return Ok(self.to_string());
-        }
-
-        // Query-only reference: keep path, replace query.
-        if let Some(q) = reference.strip_prefix('?') {
-            let mut out = self.origin();
-            out.push_str(&self.path);
-            if !q.is_empty() {
-                out.push('?');
-                out.push_str(q);
-            }
-            return Ok(out);
-        }
-
-        // Absolute-path reference.
-        if reference.starts_with('/') {
-            let mut out = self.origin();
-            out.push_str(reference);
-            return Ok(out);
-        }
-
-        // Relative-path reference.
-        let base_dir = base_dir_of_path(&self.path);
-        let combined = format!("{}{}", base_dir, reference);
-        let normalized = normalize_path(&combined);
-
-        let mut out = self.origin();
-        out.push_str(&normalized);
-        Ok(out)
+        let base = crate::url::Url::parse(&self.to_string()).map_err(|_| NetworkError::InvalidUri)?;
+        let url = crate::url::Url::parse_with_base(reference, Some(&base)).map_err(|_| NetworkError::InvalidUri)?;
+        Ok(url.to_string())
     }
 }
 
@@ -144,43 +107,5 @@ impl fmt::Display for Uri {
                 .map(|q| format!("?{}", q))
                 .unwrap_or_default()
         )
-    }
-}
-
-fn base_dir_of_path(path: &str) -> &str {
-    // Always returns a string ending with '/', so we can safely append a relative reference.
-    //
-    // Examples:
-    // - "/" -> "/"
-    // - "/a/b" -> "/a/"
-    // - "/a/b/" -> "/a/b/"
-    if path.ends_with('/') {
-        return path;
-    }
-    match path.rfind('/') {
-        Some(idx) => &path[..=idx],
-        None => "/",
-    }
-}
-
-fn normalize_path(path: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            parts.pop();
-            continue;
-        }
-        parts.push(seg);
-    }
-
-    let mut out = String::from("/");
-    out.push_str(&parts.join("/"));
-    if out.is_empty() {
-        "/".to_string()
-    } else {
-        out
     }
 }

@@ -196,3 +196,22 @@ fn chunked_bodies_end_after_the_last_chunk_and_trailers() {
     assert_eq!(chunked_end(b"4\r\nwiki\r\n0\r\n").ok(), Some(None));
     assert!(chunked_end(b"zz\r\n").is_err());
 }
+
+#[test]
+fn references_keep_their_own_scheme_and_slashes() {
+    let page = super::Uri::parse("https://example.test/a/b?q=1").expect("page address");
+    for (reference, expected) in [
+        ("about:blank", "about:blank"),
+        ("javascript:void(0)", "javascript:void(0)"),
+        ("https://other.test/x", "https://other.test/x"),
+        ("//other.test/x", "https://other.test/x"),
+        ("c/d/", "https://example.test/a/c/d/"),
+        ("../c?x=../y", "https://example.test/c?x=../y"),
+        ("/p//q", "https://example.test/p//q"),
+        ("?z", "https://example.test/a/b?z"),
+        ("#top", "https://example.test/a/b?q=1"),
+        ("", "https://example.test/a/b?q=1"),
+    ] {
+        assert_eq!(page.resolve_reference(reference).ok().as_deref(), Some(expected), "{reference}");
+    }
+}
