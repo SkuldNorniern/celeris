@@ -675,19 +675,27 @@
       function (value) { if (value) this.stopPropagation(); this.__cancelBubble = !!value; });
     accessor(window.Event && window.Event.prototype, 'composed', function () { return !!this.__composed; });
     if (typeof window.trustedTypes === 'undefined') {
+      // Strings stand in for TrustedHTML/TrustedScript/TrustedScriptURL values. A policy only has the
+      // conversion methods its rules name, as in browsers, and a method's result is what its rule returns.
+      var ttConvert = function (rule) {
+        return function (input) { return String(rule(String(input))); };
+      };
       window.trustedTypes = {
         createPolicy: function (name, rules) {
-          var policy = {};
-          ['createHTML', 'createScript', 'createScriptURL'].forEach(function (method) {
-            policy[method] = function (input) { return rules && rules[method] ? rules[method](input) : String(input); };
-          });
+          rules = rules || {};
+          var policy = { name: String(name) };
+          if (typeof rules.createHTML === 'function') policy.createHTML = ttConvert(rules.createHTML);
+          if (typeof rules.createScript === 'function') policy.createScript = ttConvert(rules.createScript);
+          if (typeof rules.createScriptURL === 'function') policy.createScriptURL = ttConvert(rules.createScriptURL);
           return policy;
         },
         isHTML: function () { return false; },
         isScript: function () { return false; },
         isScriptURL: function () { return false; },
+        getAttributeType: function () { return null; },
         getPolicyNames: function () { return []; },
         emptyHTML: '',
+        emptyScript: '',
         defaultPolicy: null
       };
     }
