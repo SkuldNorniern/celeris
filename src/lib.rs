@@ -329,6 +329,10 @@ impl Browser {
     }
 
     pub fn set_viewport_size(&mut self, width: u32, height: u32) {
+        // The same size changes nothing; a layout that is told so would be laid out again for no reason.
+        if self.viewport == (width, height) {
+            return;
+        }
         self.viewport = (width, height);
         self.renderer.set_viewport_size(width, height);
         let (css_width, css_height) = self.css_viewport();
@@ -380,9 +384,19 @@ impl Browser {
     /// Rebuilds the current document's frame without fetching resources or
     /// re-running scripts. Returns None before a page has loaded.
     pub fn reflow(&mut self) -> Option<rendering::DisplayList> {
+        self.frame(true)
+    }
+
+    /// The frame for a change that cannot alter the layout: a scroll or a selection. The last list is
+    /// reused with the selection painted; a page that did change is laid out again all the same.
+    pub fn repaint(&mut self) -> Option<rendering::DisplayList> {
+        self.frame(false)
+    }
+
+    fn frame(&mut self, laid_out: bool) -> Option<rendering::DisplayList> {
         self.sync_field_caret();
         let page = self.page.as_ref()?;
-        let mut list = page.layout.relayout();
+        let mut list = if laid_out { page.layout.relayout() } else { page.layout.current_list() };
         self.paint_selection(&mut list);
         self.schedule_motion_events();
         if let Some(page) = self.page.as_mut() {
@@ -1123,7 +1137,7 @@ impl Browser {
     /// leaves get mouseover, mouseout, mouseenter and mouseleave, the element under it
     /// gets pointermove and mousemove, and `:hover` follows it on the next reflow.
     pub fn pointer_move(&mut self, x: f32, y: f32) {
-        let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
+        let node = self.page.as_ref().and_then(|page| page.layout.painted_hit((x, y))).unwrap_or(0);
         self.script.run_host_call(&format!("__celeris_pointer_move({node}, {x}, {y});"));
         // A drag from a press in text extends the selection to the text under the pointer.
         if let Some((from_x, from_y)) = self.pressing {
@@ -1145,7 +1159,7 @@ impl Browser {
     /// A wheel turn of `(dx, dy)` at `(x, y)`: the element under it gets a wheel event,
     /// and unless a listener prevents it the document scrolls by that amount.
     pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> WheelOutcome {
-        let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
+        let node = self.page.as_ref().and_then(|page| page.layout.painted_hit((x, y))).unwrap_or(0);
         self.script.run_host_call(&format!("__celeris_wheel({node}, {x}, {y}, {dx}, {dy});"));
         if self.script.host_flag("__celeris_wheel_prevented") {
             return WheelOutcome { prevented: true, scrolled: false };

@@ -724,6 +724,15 @@ impl LayoutService {
         self.current.borrow().clone().unwrap_or_else(DisplayList::new)
     }
 
+    /// The node under `point` in the list last painted. A page with a change not yet laid out is
+    /// hit-tested on what is on screen, so a pointer move does not lay the page out again.
+    pub fn painted_hit(&self, point: (f32, f32)) -> Option<usize> {
+        if self.current.borrow().is_none() {
+            return self.hit_test(point);
+        }
+        self.current.borrow().as_ref().and_then(|list| list.node_at(point))
+    }
+
     pub fn hit_test(&self, point: (f32, f32)) -> Option<usize> {
         if self.dirty.get() || self.current.borrow().is_none() {
             self.relayout();
