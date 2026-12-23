@@ -146,7 +146,10 @@ impl Watch {
         };
         let bytes_of = |p: &Arc<Watch>| p.bytes.load(Ordering::SeqCst);
         let stopped: u64 = pages.iter().filter(|p| p.memory_stopped()).map(bytes_of).sum();
-        if used.saturating_sub(stopped) <= limit {
+        // Far over the limit the machine itself is at risk: the memory of stopped pages counts too, and the
+        // heaviest page is stopped even when that alone is not enough.
+        let critical = used > limit.saturating_add(limit / 2);
+        if !critical && used.saturating_sub(stopped) <= limit {
             return false;
         }
         // A page stopped while running is waited for: its bytes are known only once its run ends.
@@ -160,10 +163,10 @@ impl Watch {
             .iter()
             .filter(|p| !p.memory_stopped() && p.memory_limit.load(Ordering::SeqCst) > 0)
             .max_by_key(|p| (size(p), p.id));
-        // Stopping the heaviest page helps only if the process comes back under the limit without it; otherwise
-        // the excess is not this page's to give up, and no page is stopped for it.
+        // Below the critical point, a page is stopped only if the process comes back under the limit without it;
+        // otherwise the excess is not this page's to give up.
         if let Some(heaviest) = heaviest {
-            if used.saturating_sub(stopped + size(heaviest)) <= limit {
+            if critical || used.saturating_sub(stopped + size(heaviest)) <= limit {
                 heaviest.stop_for_memory();
             }
         }

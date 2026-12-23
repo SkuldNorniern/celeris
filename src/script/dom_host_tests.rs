@@ -1472,6 +1472,16 @@ fn only_the_heaviest_page_is_stopped_and_the_other_keeps_running() {
 }
 
 #[test]
+fn far_over_the_limit_a_page_is_stopped_even_when_that_is_not_enough() {
+    let (mut engine, _root, rx) = page("<html><body></body></html>");
+    let base = super::memory::private_bytes().expect("the process reports its memory");
+    engine.set_memory_limit(base / 3);
+    assert!(engine.run_script("console.log('ran')", "critical.js").is_err());
+    assert!(engine.take_memory_stop());
+    assert!(!logs(&rx).iter().any(|line| line.contains("ran")));
+}
+
+#[test]
 fn a_page_that_grows_the_dom_forever_is_stopped() {
     let (mut engine, _root, rx) = page("<html><body></body></html>");
     let base = super::memory::private_bytes().expect("the process reports its memory");
