@@ -564,9 +564,14 @@ impl Url {
                         }
                     }
                     Some(c) => {
+                        // The whole run at once: a `data:` body can be megabytes. A space ends
+                        // it, as one before `?` or `#` is escaped.
+                        let run = 1 + rest.iter().take_while(|c| !matches!(c, '?' | '#' | ' ')).count();
+                        let run = if c == ' ' { 1 } else { run };
                         if let Path::Opaque(path) = &mut self.path {
-                            path.push_str(&percent_encode(&c.to_string(), C0_CONTROL));
+                            path.push_str(&percent_encode(&chars[pointer..pointer + run].iter().collect::<String>(), C0_CONTROL));
                         }
+                        pointer += run - 1;
                     }
                     None => {}
                 },
@@ -585,9 +590,10 @@ impl Url {
                     }
                 }
                 State::Fragment => {
-                    if let Some(c) = c {
-                        let encoded = percent_encode(&c.to_string(), FRAGMENT);
+                    if c.is_some() {
+                        let encoded = percent_encode(&chars[pointer..].iter().collect::<String>(), FRAGMENT);
                         self.fragment.get_or_insert_with(String::new).push_str(&encoded);
+                        pointer = chars.len();
                     }
                 }
             }

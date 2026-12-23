@@ -30,6 +30,9 @@ impl EncodeSet {
 
 /// UTF-8 encodes `input` and escapes the bytes `set` names as `%XX`.
 pub fn percent_encode(input: &str, set: EncodeSet) -> String {
+    if !input.bytes().any(|byte| set.escapes(byte)) {
+        return input.to_string();
+    }
     let mut out = String::with_capacity(input.len());
     for &byte in input.as_bytes() {
         if set.form && byte == b' ' {

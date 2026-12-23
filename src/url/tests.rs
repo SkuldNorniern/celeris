@@ -13,6 +13,7 @@ fn absolute_urls_normalize() {
     assert_eq!(href("http://h.test/a\\b", None).as_deref(), Some("http://h.test/a/b"));
     assert_eq!(href("mailto:Someone@Example.com", None).as_deref(), Some("mailto:Someone@Example.com"));
     assert_eq!(href("data:text/plain,hi there", None).as_deref(), Some("data:text/plain,hi there"));
+    assert_eq!(href("data:a b\u{e9} ?q r#f g", None).as_deref(), Some("data:a b%C3%A9%20?q%20r#f%20g"));
     assert_eq!(href("about:blank", None).as_deref(), Some("about:blank"));
 }
 
