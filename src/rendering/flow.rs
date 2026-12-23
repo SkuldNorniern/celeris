@@ -479,6 +479,8 @@ struct Frag {
     /// `overflow` other than visible: content shows only in this rectangle
     /// (the padding box), relative to this box.
     clip: Option<[f32; 4]>,
+    /// The box this one is painted by is its containing block, whose `overflow` cuts it.
+    contained: bool,
     /// The `opacity` of the box with all its content, when below 1.
     fade: Option<f32>,
     /// The `clip-path` everything of this box shows in, relative to it.
@@ -713,8 +715,8 @@ fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     late.extend(frag.overlays.iter().filter(|overlay| overlay.z_index >= 0).map(|overlay| (overlay, false)));
     late.sort_by_key(|(child, _)| child.z_index);
     for (child, in_flow) in late {
-        // A child in the flow stays inside this box's overflow.
-        let clip = frag.clip.filter(|_| in_flow);
+        // A child in the flow stays inside this box's overflow, as one this box is the containing block of.
+        let clip = frag.clip.filter(|_| in_flow || child.contained && !frag.viewport_clip);
         if let Some([cx, cy, cw, ch]) = clip {
             list.add_item(clip_box(x + cx, y + cy, cw, ch, frag.clip_radii));
             (list.hit_clip, list.port) = inner;
@@ -1311,6 +1313,7 @@ impl<'a> Context<'a> {
             frag.viewport_clip = node.is_element("html") || node.is_element("body");
             frag.clip_radii = background::inner_radii(background::radii(&style.radii, frag.w, frag.h), border.iter().copied().fold(0.0, f32::max));
         }
+        let mut scrolled = 0.0;
         if style.overflow_scroll && !sizing.measure {
             let extent = frag.children.iter().map(|c| c.y + c.h).fold(0.0f32, f32::max);
             frag.scroll_extent = Some(extent);
@@ -1318,6 +1321,7 @@ impl<'a> Context<'a> {
             frag.viewport_clip &= reach == 0.0;
             let offset = self.scrolls.get(&node.id()).copied().unwrap_or(0.0).clamp(0.0, reach);
             if offset > 0.0 {
+                scrolled = offset;
                 shift_contents(&mut frag, -offset);
             }
         }
@@ -1327,7 +1331,8 @@ impl<'a> Context<'a> {
             for (child, s) in self.escaped(node, style.holds != 0, false) {
                 let mut placed = self.layout_absolute(child, &s, pw, ph, 0.0, 0.0);
                 placed.x += border[3];
-                placed.y += border[0];
+                placed.y += border[0] - if s.position == Position::Fixed { 0.0 } else { scrolled };
+                placed.contained = true;
                 frag.overlays.push(placed);
             }
         }
@@ -2841,13 +2846,14 @@ impl<'a> Context<'a> {
             let base = match min {
                 Track::Fixed(l) => definite(*l, width).unwrap_or(0.0),
                 Track::MinContent | Track::Auto if !matches!(max, Track::Fr(_)) || matches!(track, Track::MinMax(..)) => content(i, false),
+                Track::Fr(_) if measure => content(i, false),
                 Track::MaxContent => content(i, true),
                 _ => 0.0,
             };
             limits[i] = match max {
                 Track::Fr(f) => {
                     flex[i] = *f;
-                    if measure && width >= INFINITE { content(i, true) } else { base }
+                    if measure { content(i, true) } else { base }
                 }
                 Track::Fixed(l) => definite(*l, width).unwrap_or(0.0),
                 Track::MinContent => content(i, false),
@@ -2857,6 +2863,16 @@ impl<'a> Context<'a> {
             .max(base);
             // Without a definite width every track takes what it wants.
             sizes[i] = if width >= INFINITE { limits[i] } else { base };
+        }
+        // Measured, `fr` tracks keep their proportions: the widest content sets them all.
+        if measure {
+            let widest = limits.iter().zip(&flex).filter(|(_, f)| **f > 0.0).map(|(limit, f)| limit / f.max(1.0)).fold(0.0, f32::max);
+            for i in (0..column_count).filter(|i| flex[*i] > 0.0) {
+                limits[i] = limits[i].max(widest * flex[i]);
+                if width >= INFINITE {
+                    sizes[i] = limits[i];
+                }
+            }
         }
         // The room left over is shared by the tracks still below their limit.
         if width < INFINITE {
@@ -4122,6 +4138,15 @@ mod tests {
         let rect = |id: &str| list.hits().iter().find(|h| h.node == ids[id]).map(|h| (h.x, h.y, h.width, h.height));
         assert_eq!(rect("notice").map(|r| r.3), Some(0.0));
         assert!(rect("start").unwrap().0 < 16.0, "{:?}", rect("start"));
+    }
+
+    #[test]
+    fn a_grid_of_fractions_takes_its_content_width_in_a_flex_row() {
+        let css = "body{margin:0} .row{display:flex} .g{max-width:300px;margin:0 auto;display:grid;grid-template-columns:1fr 1fr} .c{position:relative;height:40px;overflow:hidden} .c i{position:absolute;left:-100%;top:0;width:100%;height:100%;background:#f00}";
+        let items = render("<div class='row'><div class='g'><div>some words that are wide enough to fill it</div><div class='c'><i></i></div></div></div>", css, 400.0);
+        assert_eq!(text_at(&items, "some words that").0, 50.0, "{items:?}");
+        let red = items.iter().position(|i| matches!(i, DisplayItem::Rectangle { color, .. } if color.rgba() == (255, 0, 0, 255))).expect("the bar");
+        assert!(matches!(items[red - 1], DisplayItem::Clip { x, width, .. } if (x, width) == (200.0, 150.0)), "{items:?}");
     }
 
     #[test]
