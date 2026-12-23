@@ -362,12 +362,15 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
     frag.y += laid.margin[0];
     let page_h = (frag.h + laid.margin[0] + laid.margin[2]).max(viewport.height);
     let html_positioned = style.position != Position::Static;
-    for (node, s) in context.escaped(node, true).into_iter().filter(|(_, s)| !html_positioned || s.position == Position::Fixed) {
+    let mut waiting: std::collections::VecDeque<_> = context.escaped(node, true, html_positioned).into();
+    while let Some((node, s)) = waiting.pop_front() {
         let mut placed = context.layout_absolute(node, &s, viewport.width, if s.position == Position::Fixed { viewport.height } else { page_h }, 0.0, 0.0);
         placed.x -= frag.x;
         placed.y -= frag.y;
         placed.fixed = s.position == Position::Fixed;
         frag.overlays.push(placed);
+        // Fixed boxes inside this one had no style until it was laid out.
+        waiting.extend(context.escaped(node, true, true));
     }
     flatten(&frag, 0.0, 0.0, &mut list);
     if canvas.is_some() || pictures.is_some() {
@@ -1294,7 +1297,7 @@ impl<'a> Context<'a> {
         if !sizing.measure && style.position != Position::Static {
             // Absolutely positioned descendants with insets belong to this box.
             let (pw, ph) = (frag.w - border[1] - border[3], frag.h - border[0] - border[2]);
-            for (child, s) in self.escaped(node, false) {
+            for (child, s) in self.escaped(node, false, false) {
                 let mut placed = self.layout_absolute(child, &s, pw, ph, 0.0, 0.0);
                 placed.x += border[3];
                 placed.y += border[0];
@@ -1360,8 +1363,9 @@ impl<'a> Context<'a> {
 
     /// Absolutely positioned descendants whose containing block is `node`:
     /// those with an inset, not inside a nearer positioned box. With
-    /// `fixed`, fixed boxes anywhere below too (the root's job).
-    fn escaped<'n>(&self, node: &'n Node, fixed: bool) -> Vec<(&'n Node, Rc<Style>)> {
+    /// `fixed`, fixed boxes anywhere below too (the root's job). With
+    /// `positioned`, absolute ones belong to a nearer box and are left out.
+    fn escaped<'n>(&self, node: &'n Node, fixed: bool, positioned: bool) -> Vec<(&'n Node, Rc<Style>)> {
         let mut out = Vec::new();
         let styles = self.styles.borrow();
         fn walk<'n>(node: &'n Node, styles: &HashMap<usize, Rc<Style>>, fixed: bool, positioned_above: bool, out: &mut Vec<(&'n Node, Rc<Style>)>) {
@@ -1381,7 +1385,7 @@ impl<'a> Context<'a> {
                 walk(child, styles, fixed, positioned_above || positioned, out);
             }
         }
-        walk(node, &styles, fixed, false, &mut out);
+        walk(node, &styles, fixed, positioned, &mut out);
         out
     }
 
@@ -3863,6 +3867,18 @@ mod tests {
         );
         let h = |id: &str| list.hits().iter().rev().find(|h| h.node == ids[id]).map(|h| h.height);
         assert_eq!(h("empty"), Some(0.0), "empty item height");
+    }
+
+    #[test]
+    fn fixed_boxes_inside_placed_boxes_are_laid_out() {
+        let (list, ids) = laid_out(
+            "<html><body style='margin:0'><div class='app'><div style='margin-top:56px'><div id='bar' class='bar'><div style='height:56px'>x<div id='inner' class='inner'>y</div></div></div></div></div></body></html>",
+            ".app{position:absolute;top:0;left:0;right:0} .bar{position:fixed;top:0;width:100%;transform:translateY(0px)} .inner{position:fixed;top:200px;left:10px;width:50px;height:20px}",
+            600.0,
+        );
+        let boxes = |id: &str| list.hits().iter().filter(|h| h.node == ids[id]).map(|h| (h.x, h.y, h.width, h.height)).collect::<Vec<_>>();
+        assert_eq!(boxes("bar"), [(0.0, 0.0, 600.0, 56.0)]);
+        assert_eq!(boxes("inner").first(), Some(&(10.0, 200.0, 50.0, 20.0)));
     }
 
     #[test]
