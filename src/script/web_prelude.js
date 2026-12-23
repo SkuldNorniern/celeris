@@ -1604,13 +1604,29 @@
   // `class X extends HTMLElement { constructor() { super(); } }` works.
   var customRegistry = {};
   var customWaiting = {};
+  var customCount = 0;
+  var customByCtor = new Map();
   var pendingUpgrade = null;
   var htmlElementProto = window.HTMLElement.prototype;
   function HTMLElement() {
+    // `new X()` by the page makes an element; during an upgrade the constructor gets the element itself.
+    var made = customByCtor.get(new.target);
+    if (made && (!pendingUpgrade || pendingUpgrade.__celerisEntry !== made)) {
+      var fresh = nativeCreateElement.call(document, made.name);
+      markCustom(fresh, made);
+      return fresh;
+    }
     if (!pendingUpgrade) throw new TypeError('Illegal constructor');
     var element = pendingUpgrade;
     pendingUpgrade = null;
     return element;
+  }
+  function markCustom(element, entry) {
+    Object.defineProperty(element, '__celerisCustom', { value: true, configurable: true });
+    Object.defineProperty(element, '__celerisEntry', { value: entry, configurable: true });
+    Object.defineProperty(element, '__celerisJoined', { value: false, writable: true, configurable: true });
+    Object.defineProperty(element, '__celerisTurn', { value: null, writable: true, configurable: true });
+    Object.setPrototypeOf(element, entry.ctor.prototype);
   }
   HTMLElement.prototype = htmlElementProto;
   htmlElementProto.constructor = HTMLElement;
@@ -1653,9 +1669,7 @@
   // the observed attributes it already has, then its connected callback.
   function upgradeElement(element, entry) {
     if (customMark(element)) return;
-    Object.defineProperty(element, '__celerisCustom', { value: true, configurable: true });
-    Object.defineProperty(element, '__celerisEntry', { value: entry, configurable: true });
-    Object.setPrototypeOf(element, entry.ctor.prototype);
+    markCustom(element, entry);
     pendingUpgrade = element;
     try {
       new entry.ctor();
@@ -1668,7 +1682,14 @@
       var value = element.getAttribute(entry.observed[i]);
       if (value !== null) callCustom(element, 'attributeChangedCallback', [entry.observed[i], null, value]);
     }
-    if (element.isConnected) callCustom(element, 'connectedCallback', []);
+    if (element.isConnected && !element.__celerisJoined) {
+      element.__celerisJoined = true;
+      callCustom(element, 'connectedCallback', []);
+    }
+  }
+  function inTemplate(element) {
+    var parent = element.parentElement;
+    return !!parent && parent.closest('template') !== null;
   }
   function entryFor(element) {
     return element && element.nodeType === 1 ? customRegistry[String(element.tagName).toLowerCase()] : undefined;
@@ -1684,13 +1705,52 @@
       if (inner) upgradeElement(all[i], inner);
     }
   }
-  // Connected and disconnected callbacks for the upgraded elements of a subtree.
-  function connectionTree(root, connected) {
-    if (!root || root.nodeType !== 1) return;
-    var nodes = [root].concat(Array.prototype.slice.call(root.querySelectorAll('*')));
-    for (var i = 0; i < nodes.length; i++) {
-      if (customMark(nodes[i])) callCustom(nodes[i], connected ? 'connectedCallback' : 'disconnectedCallback', []);
+  // The callbacks due after a change of the tree, one element at a time: a moved element
+  // leaves and joins again, a new one in the document is upgraded.
+  function customReactions() {
+    var touched = document.__celerisCustoms();
+    if (!touched) return;
+    var turn = {};
+    var i, element;
+    for (i = 0; i < touched.length; i++) if (customMark(touched[i])) touched[i].__celerisTurn = turn;
+    for (i = 0; i < touched.length; i++) {
+      element = touched[i];
+      if (!customMark(element)) {
+        var entry = entryFor(element);
+        if (entry && element.isConnected && !inTemplate(element)) upgradeElement(element, entry);
+        continue;
+      }
+      // Listed twice, or already handled by a change one of these callbacks made.
+      if (element.__celerisTurn !== turn) continue;
+      element.__celerisTurn = null;
+      if (element.__celerisJoined) {
+        element.__celerisJoined = false;
+        callCustom(element, 'disconnectedCallback', []);
+      }
+      if (!element.__celerisJoined && element.isConnected && !inTemplate(element)) {
+        element.__celerisJoined = true;
+        callCustom(element, 'connectedCallback', []);
+      }
     }
+  }
+  function withReactions(proto, name) {
+    var native = proto && proto[name];
+    if (typeof native !== 'function') return;
+    proto[name] = function () {
+      var result = native.apply(this, arguments);
+      if (customCount) customReactions();
+      return result;
+    };
+  }
+  function setterWithReactions(proto, name) {
+    var descriptor = proto && Object.getOwnPropertyDescriptor(proto, name);
+    if (!descriptor || !descriptor.set || !descriptor.configurable) return;
+    var native = descriptor.set;
+    descriptor.set = function (value) {
+      native.call(this, value);
+      if (customCount) customReactions();
+    };
+    Object.defineProperty(proto, name, descriptor);
   }
 
   var customElements = {
@@ -1702,10 +1762,13 @@
       var observed = ctor.observedAttributes ? Array.prototype.slice.call(ctor.observedAttributes).map(String) : [];
       var entry = { name: name, ctor: ctor, observed: observed };
       customRegistry[name] = entry;
+      customByCtor.set(ctor, entry);
+      // The first call starts the host's record of custom elements that move.
+      if (!customCount++) document.__celerisCustoms();
       var waiting = customWaiting[name] || [];
       delete customWaiting[name];
       var existing = document.querySelectorAll(name);
-      for (var i = 0; i < existing.length; i++) upgradeElement(existing[i], entry);
+      for (var i = 0; i < existing.length; i++) if (!inTemplate(existing[i])) upgradeElement(existing[i], entry);
       for (var j = 0; j < waiting.length; j++) waiting[j](ctor);
     },
     get: function (name) {
@@ -1992,27 +2055,42 @@
   window.Node.DOCUMENT_POSITION_CONTAINS = POSITION.CONTAINS;
   window.Node.DOCUMENT_POSITION_CONTAINED_BY = POSITION.CONTAINED_BY;
   window.Node.DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = POSITION.IMPLEMENTATION_SPECIFIC;
-  ['appendChild', 'insertBefore', 'replaceChild'].forEach(function (method) {
-    var native = nodeProto[method];
-    if (typeof native !== 'function') return;
-    nodeProto[method] = function (child) {
-      var fragmentChildren = child && child.nodeType === 11 ? Array.prototype.slice.call(child.childNodes) : null;
-      var result = native.apply(this, arguments);
-      if (Object.keys(customRegistry).length) {
-        if (fragmentChildren) fragmentChildren.forEach(upgradeTree);
-        else upgradeTree(child);
-        connectionTree(child, true);
-      }
-      return result;
-    };
+  ['appendChild', 'insertBefore', 'replaceChild', 'removeChild'].forEach(function (method) {
+    withReactions(nodeProto, method);
+    if (Object.prototype.hasOwnProperty.call(window.Document.prototype, method)) withReactions(window.Document.prototype, method);
   });
-  var nativeRemoveChild = nodeProto.removeChild;
-  if (typeof nativeRemoveChild === 'function') {
-    nodeProto.removeChild = function (child) {
-      if (Object.keys(customRegistry).length) connectionTree(child, false);
-      return nativeRemoveChild.apply(this, arguments);
-    };
+  [window.Element, window.DocumentFragment, window.Document].forEach(function (owner) {
+    if (!owner) return;
+    ['append', 'prepend'].forEach(function (method) {
+      if (Object.prototype.hasOwnProperty.call(owner.prototype, method)) withReactions(owner.prototype, method);
+    });
+  });
+  withReactions(window.Element.prototype, 'remove');
+  withReactions(window.Element.prototype, 'insertAdjacentHTML');
+  setterWithReactions(nodeProto, 'textContent');
+  setterWithReactions(window.Element.prototype, 'innerHTML');
+  setterWithReactions(window.Element.prototype, 'innerText');
+  // A copy's custom elements are upgraded at once, unless it was made inside a template's contents.
+  function upgradeCopy(copy) {
+    var found = document.__celerisCustoms(copy);
+    for (var i = 0; found && i < found.length; i++) {
+      var entry = entryFor(found[i]);
+      if (entry && !customMark(found[i])) upgradeElement(found[i], entry);
+    }
+    return copy;
   }
+  var plainClone = nodeProto.cloneNode;
+  nodeProto.cloneNode = function () {
+    var copy = plainClone.apply(this, arguments);
+    if (!customCount) return copy;
+    var root = this;
+    while (root.parentNode) root = root.parentNode;
+    return root.__celerisInert ? copy : upgradeCopy(copy);
+  };
+  document.importNode = function (node, deep) {
+    var copy = plainClone.call(node, !!deep);
+    return customCount ? upgradeCopy(copy) : copy;
+  };
 
   // Attribute changes reach attributeChangedCallback for observed names.
   var elementProto = window.Element.prototype;
@@ -2092,6 +2170,7 @@
     get: function () {
       if (!this.__celerisContent) {
         var fragment = document.createDocumentFragment();
+        Object.defineProperty(fragment, '__celerisInert', { value: true });
         var children = Array.prototype.slice.call(this.childNodes);
         for (var i = 0; i < children.length; i++) fragment.appendChild(children[i]);
         Object.defineProperty(this, '__celerisContent', { value: fragment, configurable: true });

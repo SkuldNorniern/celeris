@@ -123,6 +123,9 @@ const EDGES: u32 = 7033;
 const SCROLL_BOX: u32 = 7031;
 /// `document.__celerisContainers()`: the ids of the overflow containers, outer ones first.
 const CONTAINERS: u32 = 7032;
+/// `document.__celerisCustoms(node?)`: the elements with a custom name below `node`, or,
+/// without one, those inserted or removed since the last call (undefined when none).
+const CUSTOMS: u32 = 7034;
 /// `document.__celerisSetState(hover, active, focus, focusVisible)`: the elements (node ids, 0 for
 /// none) the pointer hovers, the page is pressing and the focus is on, for `:hover`, `:active` and `:focus`.
 const SET_STATE: u32 = 7006;
@@ -227,6 +230,8 @@ pub(super) struct DocumentHost {
     layout: Option<Rc<crate::rendering::LayoutService>>,
     /// `<script>` elements made by `createElement`: they run once inserted.
     created_scripts: RefCell<Vec<usize>>,
+    /// Custom-named elements the page inserted or removed; `None` until it defines one.
+    customs: RefCell<Option<Rc<RefCell<Vec<usize>>>>>,
 }
 
 /// The DOM interface prototypes node wrappers are created with.
@@ -493,6 +498,7 @@ impl DocumentHost {
             (PARSE_CSS, "__celerisParseCss", 1),
             (SCROLL_POS, "__celerisScroll", 3),
             (CONTAINERS, "__celerisContainers", 0),
+            (CUSTOMS, "__celerisCustoms", 1),
             (SET_STATE, "__celerisSetState", 4),
             (ATTR_VERSION, "__celerisAttrVersion", 0),
             (GET_BY_ID, "getElementById", 1),
@@ -618,6 +624,7 @@ impl DocumentHost {
             base,
             detached: RefCell::default(),
             node_hints: dom_tree::Hints::default(),
+            customs: RefCell::default(),
             document,
             protos: Prototypes {
                 text: text_proto,
@@ -648,7 +655,8 @@ impl DocumentHost {
     fn with_forest<R>(&self, work: impl FnOnce(&mut Forest<'_>) -> R) -> R {
         let mut root = self.root.borrow_mut();
         let mut detached = self.detached.borrow_mut();
-        let mut forest = Forest { root: &mut root, detached: &mut detached, hints: &self.node_hints, mutated: false, layout_touched: false };
+        let customs = self.customs.borrow().clone();
+        let mut forest = Forest { root: &mut root, detached: &mut detached, hints: &self.node_hints, mutated: false, layout_touched: false, customs: customs.as_deref() };
         let result = work(&mut forest);
         // Only a forest that handed out a node for mutation can change the layout;
         // queries leave a clean layout alone.
@@ -850,6 +858,22 @@ impl DocumentHost {
             CONTAINERS => {
                 let ids = self.layout.as_ref().map(|layout| layout.containers()).unwrap_or_default();
                 Ok(Value::String(JsStr::from(ids.iter().map(usize::to_string).collect::<Vec<_>>().join(","))))
+            }
+            CUSTOMS => {
+                let ids = if matches!(args.first(), None | Some(Value::Undefined)) {
+                    let mut customs = self.customs.borrow_mut();
+                    std::mem::take(&mut *customs.get_or_insert_default().borrow_mut())
+                } else {
+                    let node = self.node_argument(args, 0)?;
+                    self.with_forest(|forest| {
+                        let mut out = Vec::new();
+                        if let Some(node) = forest.get_ref(node) {
+                            dom_tree::custom_named(node, &mut out);
+                        }
+                        out
+                    })
+                };
+                Ok(if ids.is_empty() { Value::Undefined } else { self.list(ids, heap) })
             }
             PARSE_CSS => {
                 let text = string_argument(args, 0)?;

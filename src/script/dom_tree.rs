@@ -27,6 +27,18 @@ pub(super) struct Forest<'a> {
     pub mutated: bool,
     /// Set when a node in the document is handed out for mutation: only then can the layout change.
     pub layout_touched: bool,
+    /// Elements with a custom name that were inserted or removed, once a page defines any.
+    pub customs: Option<&'a RefCell<Vec<usize>>>,
+}
+
+/// Adds the elements with a custom element's name in `node`'s tree, in tree order.
+pub(super) fn custom_named(node: &Node, out: &mut Vec<usize>) {
+    if let NodeType::Element { tag_name, .. } = node.node_type() {
+        if tag_name.contains('-') && tag_name != FRAGMENT {
+            out.push(node.id());
+        }
+        node.children().iter().for_each(|child| custom_named(child, out));
+    }
 }
 
 /// A node's place: the root of its tree and the child indices leading down to it.
@@ -44,6 +56,12 @@ fn note_children(node: &Node, hints: &mut HashMap<usize, (usize, usize)>) {
 }
 
 impl Forest<'_> {
+    fn note_customs(&self, node: &Node) {
+        if let Some(customs) = self.customs {
+            custom_named(node, &mut customs.borrow_mut());
+        }
+    }
+
     fn tree(&self, id: usize) -> Option<&Node> {
         if self.root.id() == id { Some(self.root) } else { self.detached.get(&id) }
     }
@@ -183,6 +201,7 @@ impl Forest<'_> {
             vec![node]
         };
         let index = before.and_then(|before| self.parent_of(before)).map(|(_, index)| index);
+        let customs = self.customs;
         let Some(target) = self.get(parent) else {
             for node in moved {
                 self.detach(node);
@@ -191,6 +210,9 @@ impl Forest<'_> {
         };
         let index = index.unwrap_or(target.children().len());
         let ids: Vec<usize> = moved.iter().map(Node::id).collect();
+        if let Some(customs) = customs {
+            moved.iter().for_each(|node| custom_named(node, &mut customs.borrow_mut()));
+        }
         target.children_mut().splice(index..index, moved);
         let mut hints = self.hints.borrow_mut();
         for (offset, id) in ids.into_iter().enumerate() {
@@ -204,8 +226,10 @@ impl Forest<'_> {
     pub fn replace_children(&mut self, id: usize, children: Vec<Node>) {
         let Some(node) = self.get(id) else { return };
         let old = std::mem::replace(node.children_mut(), children);
+        old.iter().for_each(|child| self.note_customs(child));
         if let Some(node) = self.get_ref(id) {
             note_children(node, &mut self.hints.borrow_mut());
+            node.children().iter().for_each(|child| self.note_customs(child));
         }
         for node in old {
             self.detach(node);
@@ -216,6 +240,7 @@ impl Forest<'_> {
     pub fn remove(&mut self, id: usize) -> bool {
         match self.take(id) {
             Some(node) => {
+                self.note_customs(&node);
                 self.detach(node);
                 true
             }
@@ -438,7 +463,7 @@ mod tests {
         let div = element("div");
         let div_id = div.id();
         detached.insert(div_id, div);
-        let mut forest = Forest { root: &mut root, detached: &mut detached, hints: &hints, mutated: false, layout_touched: false };
+        let mut forest = Forest { root: &mut root, detached: &mut detached, hints: &hints, mutated: false, layout_touched: false, customs: None };
         forest.insert(body_id, div_id, Some(p_id)).unwrap();
         assert_eq!(forest.parent_of(div_id), Some((body_id, 0)));
         assert_eq!(forest.insert(div_id, body_id, None), Err("HierarchyRequestError"));
@@ -453,7 +478,7 @@ mod tests {
         let ids: Vec<usize> = (0..5).map(|_| { let li = element("li"); let id = li.id(); root.add_child(li); id }).collect();
         let mut detached = super::Detached::new();
         let hints = super::Hints::default();
-        let find = |root: &mut crate::dom::Node, detached: &mut super::Detached, id| Forest { root, detached, hints: &hints, mutated: false, layout_touched: false }.parent_of(id).map(|(_, at)| at);
+        let find = |root: &mut crate::dom::Node, detached: &mut super::Detached, id| Forest { root, detached, hints: &hints, mutated: false, layout_touched: false, customs: None }.parent_of(id).map(|(_, at)| at);
         assert_eq!(find(&mut root, &mut detached, ids[4]), Some(4));
         root.children_mut().remove(0);
         root.children_mut().swap(0, 3);
@@ -463,7 +488,7 @@ mod tests {
         let wrapper = element("ul");
         let old = std::mem::replace(&mut root, wrapper);
         root.add_child(old);
-        assert!(Forest { root: &mut root, detached: &mut detached, hints: &hints, mutated: false, layout_touched: false }.is_connected(ids[2]));
+        assert!(Forest { root: &mut root, detached: &mut detached, hints: &hints, mutated: false, layout_touched: false, customs: None }.is_connected(ids[2]));
     }
 
     #[test]

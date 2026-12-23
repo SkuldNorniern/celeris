@@ -1541,3 +1541,40 @@ fn attributes_are_iterable() {
     engine.run_script("var p = document.getElementById('target'); p.setAttribute('data-x', '1'); var names = []; for (var a of p.attributes) names.push(a.name); console.log(names.join(','), Array.from(p.attributes).length);", "attr-iter.js").unwrap();
     assert_eq!(rx.try_recv().unwrap().1, "id,data-x 2");
 }
+
+#[test]
+fn custom_elements_leave_and_join_in_step_with_the_tree() {
+    let (mut engine, _root, rx) = fixture();
+    engine.run_script(r#"
+        var log = [];
+        class A extends HTMLElement {
+            constructor() { super(); log.push('new'); }
+            connectedCallback() { log.push('in'); this.append(document.createElement('i')); }
+            disconnectedCallback() { log.push('out' + this.isConnected); this.innerText = ''; }
+        }
+        customElements.define('a-a', A);
+        function show(name, element) { console.log(name, log.join(), element ? element.childNodes.length : ''); log = []; }
+        var home = document.getElementById('target');
+        home.textContent = '';
+        var a = document.createElement('a-a');
+        document.createElement('p').appendChild(a); show('apart', a);
+        home.appendChild(a); show('added', a);
+        document.body.appendChild(a); show('moved', a);
+        var f = document.createDocumentFragment(); f.appendChild(a); show('fragment', a);
+        home.appendChild(f); show('from fragment', a);
+        home.innerHTML = '<a-a></a-a>'; show('markup', a);
+        home.firstChild.remove(); show('removed');
+        var t = document.createElement('template'); t.innerHTML = '<b><a-a></a-a></b>';
+        t.content.cloneNode(true); show('inert copy');
+        var copy = document.importNode(t.content, true); show('imported');
+        home.appendChild(copy); show('import added', home.firstChild.firstChild);
+        var n = new A(); console.log(n.tagName, n instanceof A); show('made');
+        home.replaceChildren(n); show('replaced', n);
+    "#, "custom.js").unwrap();
+    let logs: Vec<String> = rx.try_iter().map(|(_, text)| text).collect();
+    assert_eq!(logs, [
+        "apart new 0", "added in 1", "moved outtrue,in 1", "fragment outfalse 0", "from fragment in 1",
+        "markup outfalse,new,in 0", "removed outfalse ", "inert copy  ", "imported new ", "import added in 1",
+        "A-A true", "made new ", "replaced outfalse,in 1",
+    ]);
+}
