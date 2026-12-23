@@ -1899,27 +1899,40 @@
   }
   // A module graph is collected here, dependencies before dependents, then handed to
   // the engine one module at a time; the last one carries the element for its event.
+  // Every import found is fetched at once, and a module's text is fetched once per page.
+  var moduleTexts = Object.create(null);
   function moduleFetch(url) {
-    return fetch(url).then(function (response) {
+    return moduleTexts[url] || (moduleTexts[url] = fetch(url).then(function (response) {
       if (!response.ok) throw new Error('status ' + response.status);
       return response.text();
-    });
+    }).catch(function (error) {
+      delete moduleTexts[url];
+      throw error;
+    }));
   }
-  function moduleCollect(url, text, seen, out) {
-    if (seen[url]) return Promise.resolve();
-    seen[url] = true;
-    var maps = Array.prototype.map.call(document.querySelectorAll('script[type="importmap"]'), function (map) { return map.textContent; });
-    var resolved = __celeris_module_requests(text, url, maps.join('\0'), document.baseURI);
-    var chain = Promise.resolve();
-    resolved.split('\n').filter(Boolean).forEach(function (line) {
-      var target = line.slice(line.lastIndexOf('\t') + 1);
-      chain = chain.then(function () {
-        if (seen[target]) return null;
-        return moduleFetch(target).then(function (body) { return moduleCollect(target, body, seen, out); });
-      });
-    });
-    return chain.then(function () {
-      out.push({ url: url, text: text, resolved: resolved });
+  function moduleCollect(entryUrl, entryText, out) {
+    var maps = Array.prototype.map.call(document.querySelectorAll('script[type="importmap"]'), function (map) { return map.textContent; }).join('\0');
+    var found = Object.create(null);
+    function gather(url, text) {
+      var resolved = __celeris_module_requests(text, url, maps, document.baseURI);
+      var imports = resolved.split('\n').filter(Boolean).map(function (line) { return line.slice(line.lastIndexOf('\t') + 1); });
+      found[url] = { url: url, text: text, resolved: resolved, imports: imports, placed: false };
+      return Promise.all(imports.filter(function (target) {
+        if (found[target]) return false;
+        return found[target] = true;
+      }).map(function (target) {
+        return moduleFetch(target).then(function (body) { return gather(target, body); });
+      }));
+    }
+    return gather(entryUrl, entryText).then(function () {
+      var open = [{ module: found[entryUrl], next: 0 }];
+      found[entryUrl].placed = true;
+      while (open.length) {
+        var top = open[open.length - 1];
+        if (top.next === top.module.imports.length) { out.push(top.module); open.pop(); continue; }
+        var target = found[top.module.imports[top.next++]];
+        if (!target.placed) { target.placed = true; open.push({ module: target, next: 0 }); }
+      }
     });
   }
   function insertedModule(element) {
@@ -1935,7 +1948,7 @@
     }
     insertedEnqueue(element, entry);
     start.then(function (text) {
-      return moduleCollect(entry.url, text, {}, entry.modules);
+      return moduleCollect(entry.url, text, entry.modules);
     }).then(function () {
       entry.ready = true;
       insertedFlush();

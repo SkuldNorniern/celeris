@@ -136,13 +136,8 @@ impl Fetcher {
 /// specifiers. Fetched through the engine's own network stack.
 async fn gather_module_graph(manager: std::sync::Arc<networking::NetworkManager>, entry: String, map: import_map::ImportMap) -> Result<Vec<script::ModuleSource>, String> {
     const MAX_MODULES: usize = 500;
-    let mut modules = Vec::new();
-    let mut queue = vec![entry.clone()];
-    let mut seen = std::collections::HashSet::from([entry]);
-    while let Some(url) = queue.pop() {
-        if modules.len() >= MAX_MODULES {
-            return Err(format!("more than {MAX_MODULES} modules"));
-        }
+    type Found = Result<(script::ModuleSource, Vec<String>), String>;
+    async fn one(manager: std::sync::Arc<networking::NetworkManager>, map: std::sync::Arc<import_map::ImportMap>, url: String) -> Found {
         let response = manager.fetch(&url).await.map_err(|e| format!("{url}: {e}"))?;
         if response.status.code >= 400 {
             return Err(format!("{url}: status {}", response.status.code));
@@ -150,16 +145,34 @@ async fn gather_module_graph(manager: std::sync::Arc<networking::NetworkManager>
         let source = networking::body_text(&response.body).into_owned();
         let requests = liora::realm::Realm::module_requests(&source).map_err(|e| format!("{url}: {e}"))?;
         let mut resolved = std::collections::HashMap::new();
+        let mut targets = Vec::with_capacity(requests.len());
         for specifier in requests {
             let Some(target) = map.resolve(&specifier, &url) else {
                 return Err(format!("{url}: cannot resolve module specifier '{specifier}'"));
             };
-            if seen.insert(target.clone()) {
-                queue.push(target.clone());
-            }
+            targets.push(target.clone());
             resolved.insert(specifier, target);
         }
-        modules.push(script::ModuleSource { url, source, resolved });
+        Ok((script::ModuleSource { url, source, resolved }, targets))
+    }
+    let map = std::sync::Arc::new(map);
+    let mut modules = Vec::new();
+    let mut seen = std::collections::HashSet::from([entry.clone()]);
+    // Every import found is fetched at once; dropping the set on an error stops the rest.
+    let mut fetches = tokio::task::JoinSet::new();
+    fetches.spawn(one(std::sync::Arc::clone(&manager), std::sync::Arc::clone(&map), entry));
+    while let Some(done) = fetches.join_next().await {
+        let (module, targets) = done.map_err(|e| e.to_string())??;
+        modules.push(module);
+        for target in targets {
+            if !seen.contains(&target) {
+                if seen.len() >= MAX_MODULES {
+                    return Err(format!("more than {MAX_MODULES} modules"));
+                }
+                seen.insert(target.clone());
+                fetches.spawn(one(std::sync::Arc::clone(&manager), std::sync::Arc::clone(&map), target));
+            }
+        }
     }
     Ok(modules)
 }
