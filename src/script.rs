@@ -632,8 +632,11 @@ mod liora_engine {
         // A page over its memory limit runs no more script; the console says why once per call.
         if self.watch.over_memory_limit() {
             let message = format!("{origin}: page memory limit reached; the script was not run");
-            if let Some(console) = &self.console {
-                let _ = console.send(("error".to_string(), message.clone()));
+            if self.watch.first_refusal() {
+                log::warn!(target: "javascript", "{message}");
+                if let Some(console) = &self.console {
+                    let _ = console.send(("error".to_string(), message.clone()));
+                }
             }
             return Err(message);
         }

@@ -41,6 +41,8 @@ pub struct Watch {
     spawned: AtomicBool,
     /// How many runs are in progress (a task may run a script inside another).
     depth: AtomicU64,
+    /// Whether a memory refusal was already reported (see `first_refusal`).
+    refusal_reported: AtomicBool,
     /// The most private bytes the process may commit before the page's scripts are stopped; 0 for none.
     memory_limit: AtomicU64,
     /// Bit i is set once the warning at `WARN_AT[i]` has been logged for the running task.
@@ -57,6 +59,7 @@ impl Default for Watch {
             spawned: AtomicBool::new(false),
             depth: AtomicU64::new(0),
             memory_limit: AtomicU64::new(super::memory::default_limit()),
+            refusal_reported: AtomicBool::new(false),
             warned: AtomicU64::new(0),
             epoch: Instant::now(),
         }
@@ -76,7 +79,17 @@ impl Watch {
     /// Whether the process has committed more memory than the page may use. Scripts do not start then.
     pub fn over_memory_limit(&self) -> bool {
         let limit = self.memory_limit.load(Ordering::SeqCst);
-        limit > 0 && super::memory::private_bytes().is_some_and(|used| used > limit)
+        let over = limit > 0 && super::memory::private_bytes().is_some_and(|used| used > limit);
+        if !over {
+            self.refusal_reported.store(false, Ordering::SeqCst);
+        }
+        over
+    }
+
+    /// Whether the memory refusal was already reported since memory last fell under the limit, so a
+    /// page's timers do not flood the console; the first call per episode returns true.
+    pub fn first_refusal(&self) -> bool {
+        !self.refusal_reported.swap(true, Ordering::SeqCst)
     }
 
     /// Whether the embedder asked the page to stop.
