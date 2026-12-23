@@ -147,7 +147,7 @@ mod regression_tests {
     fn attribute_case_flag_compares_ignoring_case() {
         let dom = crate::html::parser::Parser::new("<p data-x='ABC' id='a'></p><p data-x='ABD' id='b'></p>".into()).parse();
         let sheet = CssParser::new("[data-x=abc i] { color: red }".into()).parse();
-        let styled = crate::css::style::StyleEngine::new(sheet).apply_styles(dom.root().expect("root"));
+        let styled = crate::css::style::StyleEngine::new(sheet).apply_styles(&dom.root().expect("root").children()[0].children()[1]);
         let first = styled.child(styled.node.children()[0].clone());
         let second = styled.child(styled.node.children()[1].clone());
         assert!(first.get_style("color").is_some(), "ABC matches abc with the i flag");

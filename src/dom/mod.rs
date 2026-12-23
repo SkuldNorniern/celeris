@@ -120,26 +120,7 @@ impl Node {
         // For now, if it looks like HTML (contains <), try to parse it
         // Otherwise, treat as text
         if html.contains('<') {
-            // Try to parse as HTML fragment
-            // Wrap in a container to ensure proper parsing
-            let wrapped_html = format!("<div>{}</div>", html);
-            let mut parser = crate::html::parser::Parser::new(wrapped_html);
-            let dom = parser.parse();
-            if let Some(root) = dom.root() {
-                // Find the wrapper div and get its children
-                if let Some(wrapper) = root.children().first() {
-                    // Use the wrapper's children as our new children
-                    self.children = wrapper.children().to_vec();
-                } else {
-                    // Fallback to text if parsing fails
-                    self.children.clear();
-                    self.children.push(Node::new(NodeType::Text(html.to_string())));
-                }
-            } else {
-                // Fallback to text if parsing fails
-                self.children.clear();
-                self.children.push(Node::new(NodeType::Text(html.to_string())));
-            }
+            self.children = crate::html::parser::Parser::parse_fragment(html.to_string());
         } else {
             // Plain text
             self.set_text_content(html);

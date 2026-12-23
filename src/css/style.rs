@@ -1203,7 +1203,7 @@ mod tests {
     fn child_styles_use_compounds_ancestors_and_cascade() {
         let dom = crate::html::parser::Parser::new("<div class='parent'><p id='chosen' class='item'>hello</p><span class='item'>world</span></div>".into()).parse();
         let sheet = crate::css::parser::CssParser::new("div { color: blue } p.item { color: red } span.item { color: black } .parent > p { color: green } #chosen { color: white } p { color: yellow !important } .missing.item { display: none }".into()).parse();
-        let styled = StyleEngine::new(sheet).apply_styles(dom.root().expect("root"));
+        let styled = StyleEngine::new(sheet).apply_styles(&dom.root().expect("root").children()[0].children()[1]);
         let parent = styled.child(styled.node.children()[0].clone());
         let p = parent.child(parent.node.children()[0].clone());
         let span = parent.child(parent.node.children()[1].clone());
@@ -1227,7 +1227,7 @@ mod tests {
             "section a[href^='https:'] { color: red } section > a { color: blue }".into(),
         )
         .parse();
-        let styled = StyleEngine::new(sheet).apply_styles(dom.root().expect("root"));
+        let styled = StyleEngine::new(sheet).apply_styles(&dom.root().expect("root").children()[0].children()[1]);
         let section = styled.child(styled.node.children()[0].clone());
         let div = section.child(section.node.children()[0].clone());
         let nested = div.child(div.node.children()[0].clone());
