@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::background;
-use super::computed::{self, Align, Display, GridPlacement, Items, Justify, Len, LineAlign, ListStyle, Position, Style, Track, Viewport};
+use super::computed::{self, Align, Display, GridPlacement, Items, Justify, Len, LineAlign, LineDots, ListStyle, Position, Style, Track, Viewport};
 use super::{Color, ControlKind, DisplayItem, DisplayList, TextMeasure, TextStyle};
 use crate::css::style::{Cascade, Pseudo, is_pseudo_key, pseudo_key};
 use crate::dom::{Node, NodeType};
@@ -119,7 +119,7 @@ pub fn layout(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpor
     // elements are replaced by their children in that copy.
     if cascade.keys().any(|key| is_pseudo_key(*key)) || cascade.values().any(|own| is_contents(own)) {
         let mut styled = cascade.clone();
-        let tree = with_generated_content(root, cascade, &mut styled);
+        let tree = with_generated_content(root, cascade, &mut styled, &mut Counters::default());
         return layout_tree(&tree, &styled, measure, viewport, images, frames, scrolls);
     }
     layout_tree(root, cascade, measure, viewport, images, frames, scrolls)
@@ -129,33 +129,85 @@ pub fn layout(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpor
 pub const GENERATED_TAG: &str = "::pseudo";
 
 /// A copy of `node` with the boxes its `content` declarations generate.
-fn with_generated_content(node: &Node, cascade: &Cascade, out: &mut Cascade) -> Node {
+fn with_generated_content(node: &Node, cascade: &Cascade, out: &mut Cascade, counters: &mut Counters) -> Node {
     if !matches!(node.node_type(), NodeType::Element { .. }) {
         return node.clone();
     }
     let mut copy = node.without_children();
+    if let Some(own) = cascade.get(&node.id()) {
+        counters.enter(own);
+    }
+    counters.depth += 1;
+    let before = generated(node, Pseudo::Before, cascade, out, counters);
+    copy.children_mut().extend(before);
     for child in node.children() {
-        let built = with_generated_content(child, cascade, out);
+        let built = with_generated_content(child, cascade, out, counters);
         if cascade.get(&child.id()).is_some_and(|own| is_contents(own)) {
             splice_contents(built, cascade, out, copy.children_mut());
         } else {
             copy.children_mut().push(built);
         }
     }
-    for pseudo in [Pseudo::Before, Pseudo::After] {
-        let Some(declarations) = cascade.get(&pseudo_key(node.id(), pseudo)) else { continue };
-        let Some(text) = generated_text(node, declarations) else { continue };
-        let mut generated = Node::new(NodeType::Element { tag_name: GENERATED_TAG.into(), attributes: Vec::new(), events: Vec::new() });
-        if !text.is_empty() {
-            generated.children_mut().push(Node::new(NodeType::Text(text)));
-        }
-        out.insert(generated.id(), declarations.iter().filter(|d| d.property != "content").cloned().collect());
-        match pseudo {
-            Pseudo::Before => copy.children_mut().insert(0, generated),
-            Pseudo::After => copy.children_mut().push(generated),
+    let after = generated(node, Pseudo::After, cascade, out, counters);
+    copy.children_mut().extend(after);
+    counters.depth -= 1;
+    counters.leave();
+    copy
+}
+
+/// The `::before` or `::after` box of `node`, if its `content` makes one.
+fn generated(node: &Node, pseudo: Pseudo, cascade: &Cascade, out: &mut Cascade, counters: &mut Counters) -> Option<Node> {
+    let declarations = cascade.get(&pseudo_key(node.id(), pseudo))?;
+    counters.enter(declarations);
+    let text = generated_text(node, declarations, counters)?;
+    let mut generated = Node::new(NodeType::Element { tag_name: GENERATED_TAG.into(), attributes: Vec::new(), events: Vec::new() });
+    if !text.is_empty() {
+        generated.children_mut().push(Node::new(NodeType::Text(text)));
+    }
+    out.insert(generated.id(), declarations.iter().filter(|d| d.property != "content").cloned().collect());
+    Some(generated)
+}
+
+/// The CSS counters in scope at a place in the document.
+#[derive(Default)]
+struct Counters {
+    /// Each counter's open instances, innermost last, with the depth of the element that made it.
+    open: HashMap<String, Vec<(usize, i32)>>,
+    depth: usize,
+}
+
+impl Counters {
+    /// Applies an element's `counter-reset`, `counter-increment` and `counter-set`.
+    fn enter(&mut self, own: &[crate::css::rules::Declaration]) {
+        for (property, default) in [("counter-reset", 0), ("counter-increment", 1), ("counter-set", 0)] {
+            let Some(declaration) = own.iter().rev().find(|d| d.property == property) else { continue };
+            for (name, n) in computed::counters(&declaration.value, default) {
+                let depth = self.depth;
+                let instances = self.open.entry(name).or_default();
+                match instances.last_mut() {
+                    // A sibling's counter of the same name starts over.
+                    Some((made, value)) if property == "counter-reset" && *made == depth => *value = n,
+                    Some((_, value)) if property == "counter-increment" => *value += n,
+                    Some((_, value)) if property == "counter-set" => *value = n,
+                    _ => instances.push((depth, n)),
+                }
+            }
         }
     }
-    copy
+
+    /// Closes the counters made inside the element at the current depth.
+    fn leave(&mut self) {
+        let depth = self.depth;
+        for instances in self.open.values_mut() {
+            while instances.last().is_some_and(|(made, _)| *made > depth) {
+                instances.pop();
+            }
+        }
+    }
+
+    fn values(&self, name: &str) -> Vec<i32> {
+        self.open.get(name).filter(|open| !open.is_empty()).map_or_else(|| vec![0], |open| open.iter().map(|(_, n)| *n).collect())
+    }
 }
 
 /// Whether an element's winning declarations make it `display: contents`.
@@ -198,11 +250,11 @@ fn inherits(property: &str) -> bool {
 }
 
 /// What `content` generates: `None` for `none`/`normal` (no box), else the
-/// text of its strings and `attr()` values (possibly empty).
-fn generated_text(node: &Node, declarations: &[crate::css::rules::Declaration]) -> Option<String> {
+/// text of its strings, counters and `attr()` values (possibly empty).
+fn generated_text(node: &Node, declarations: &[crate::css::rules::Declaration], counters: &Counters) -> Option<String> {
     use crate::css::values::Value;
     let content = declarations.iter().rev().find(|d| d.property == "content")?;
-    fn piece(node: &Node, value: &Value, out: &mut String) -> bool {
+    fn piece(node: &Node, value: &Value, counters: &Counters, out: &mut String) -> bool {
         match value {
             Value::String(text) => out.push_str(text),
             Value::Function(name, args) if name.eq_ignore_ascii_case("attr") => {
@@ -210,21 +262,32 @@ fn generated_text(node: &Node, declarations: &[crate::css::rules::Declaration]) 
                     out.push_str(node.get_attribute(attribute).unwrap_or(""));
                 }
             }
+            Value::Function(name, args) if name.eq_ignore_ascii_case("counter") || name.eq_ignore_ascii_case("counters") => {
+                let args: Vec<&Value> = args.iter().flat_map(|a| if let Value::Multiple(inner) = a { inner.iter().collect() } else { vec![a] }).collect();
+                let Some(Value::Keyword(counter)) = args.first() else { return true };
+                let values = counters.values(counter);
+                if let Some(Value::String(between)) = args.get(1) {
+                    let style = computed::counter_style(args.get(2).copied());
+                    out.push_str(&values.iter().map(|n| style.counter(*n)).collect::<Vec<_>>().join(between));
+                } else {
+                    out.push_str(&computed::counter_style(args.get(1).copied()).counter(values.last().copied().unwrap_or(0)));
+                }
+            }
             Value::Multiple(parts) => {
                 for part in parts {
-                    if !piece(node, part, out) {
+                    if !piece(node, part, counters, out) {
                         return false;
                     }
                 }
             }
             Value::Keyword(word) if matches!(word.to_ascii_lowercase().as_str(), "none" | "normal") => return false,
-            // Quotes, counters and images generate nothing visible here yet.
+            // Quotes and images generate nothing visible here yet.
             _ => {}
         }
         true
     }
     let mut text = String::new();
-    piece(node, &content.value, &mut text).then_some(text)
+    piece(node, &content.value, counters, &mut text).then_some(text)
 }
 
 
@@ -249,6 +312,9 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         in_flow: Cell::new(false),
         joined: Cell::new((false, false)),
         trailing: Cell::new(0.0),
+        item_number: Cell::new(None),
+        indent: Cell::new(0.0),
+        lead: RefCell::new(None),
     };
     let initial = Rc::new(Style::initial());
     let mut list = DisplayList::new();
@@ -345,6 +411,11 @@ struct Context<'a> {
     joined: Cell<(bool, bool)>,
     /// The bottom margin the last flow left for its box to take.
     trailing: Cell<f32>,
+    /// The number of the list item about to be laid out.
+    item_number: Cell<Option<i32>>,
+    /// The indent of the next first line, and the inside marker that goes before its text.
+    indent: Cell<f32>,
+    lead: RefCell<Option<(String, Rc<Style>)>>,
 }
 
 /// A placed float's margin box.
@@ -748,13 +819,14 @@ impl<'a> Context<'a> {
         if text.is_empty() {
             return 0.0;
         }
+        let tracking = if style.tracking == 0.0 { 0.0 } else { style.tracking * text.chars().count() as f32 };
         let key = (text.to_string(), style.size.to_bits(), style.weight, style.italic, style.families.join(","));
         if let Some(w) = self.widths.borrow().get(&key) {
-            return *w;
+            return *w + tracking;
         }
         let w = self.measure.width_styled(text, style);
         self.widths.borrow_mut().insert(key, w);
-        w
+        w + tracking
     }
 
     /// Width the element wants with unlimited room (border box + margins).
@@ -799,6 +871,7 @@ impl<'a> Context<'a> {
     fn layout_box_contents(&self, node: &Node, style: &Style, cb: f32, avail: f32, sizing: Sizing, in_line: bool) -> Laid {
         let mut margin = resolve_edges(&style.margin, cb);
         let in_flow = self.in_flow.replace(false);
+        let number = self.item_number.take();
         let auto_margin = [style.margin[0].is_auto(), style.margin[1].is_auto(), style.margin[2].is_auto(), style.margin[3].is_auto()];
         let padding = resolve_edges(&style.padding, cb);
         let border = style.border;
@@ -924,6 +997,9 @@ impl<'a> Context<'a> {
                     margin[0] = self.top_margin(node, style, cb);
                 }
                 self.joined.set((top, bottom));
+                if style.list_inside {
+                    *self.lead.borrow_mut() = self.marker(node, style, number);
+                }
                 let laid = self.layout_flow(node, style, content_w, sizing.measure, &mut frag, content_x, content_y);
                 if bottom {
                     margin[2] = join_margins(margin[2], self.trailing.get());
@@ -955,8 +1031,16 @@ impl<'a> Context<'a> {
         }
         frag.w = w;
         frag.h = h + frame_h;
-        if style.display == Display::ListItem && style.list_style != ListStyle::None && !sizing.measure {
-            self.marker(node, style, &mut frag, content_x, content_y);
+        self.lead.take();
+        if !style.list_inside && !sizing.measure
+            && let Some((text, marker)) = self.marker(node, style, number)
+        {
+            let text_style = marker.text_style();
+            let gap = if style.list_text.is_none() && !text.ends_with(' ') { MARKER_GAP } else { 0.0 };
+            let x = content_x - self.text_width(&text, &text_style) - gap;
+            // The marker stands on the first line's baseline.
+            let y = content_y + baseline.unwrap_or_else(|| Strut::of(style).ascent) - marker.font_size * 0.8;
+            frag.items.push(DisplayItem::Text { content: text, x, y, color: marker.color, style: Arc::new(text_style) });
         }
         if self.canvas.get() == Some(node.id()) {
             let plain = Style { layers: None, background: None, ..style.clone() };
@@ -1155,25 +1239,52 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// The bullet or number before a list item.
-    fn marker(&self, node: &Node, style: &Style, frag: &mut Frag, x: f32, y: f32) {
-        let text = match style.list_style {
-            ListStyle::Disc => "•".to_string(),
-            ListStyle::Circle => "◦".to_string(),
-            ListStyle::Square => "▪".to_string(),
-            ListStyle::Decimal => format!("{}.", node.get_attribute("value").and_then(|v| v.parse::<i32>().ok()).unwrap_or(1)),
-            ListStyle::None => return,
+    /// The bullet or number of a list item, with its style.
+    fn marker(&self, node: &Node, style: &Style, number: Option<i32>) -> Option<(String, Rc<Style>)> {
+        if style.display != Display::ListItem {
+            return None;
+        }
+        let own = self.cascade.get(&pseudo_key(node.id(), Pseudo::Marker)).map(Vec::as_slice).unwrap_or(&[]);
+        let text = match generated_text(node, own, &Counters::default()) {
+            Some(text) => text,
+            None if style.list_style == ListStyle::None => return None,
+            None => {
+                let number = node.get_attribute("value").and_then(|v| v.parse().ok()).or(number).unwrap_or(1);
+                match &style.list_text {
+                    Some(text) => text.to_string(),
+                    None if style.list_style.numbers() => format!("{}.", style.list_style.counter(number)),
+                    None => style.list_style.counter(number),
+                }
+            }
         };
-        let text_style = style.text_style();
-        let width = self.text_width(&text, &text_style);
-        let line = style.line_px();
-        frag.items.push(DisplayItem::Text {
-            content: text,
-            x: x - width - MARKER_GAP,
-            y: y + (line - style.font_size) / 2.0,
-            color: style.color,
-            style: Arc::new(text_style),
-        });
+        Some((text, Rc::new(computed::marker(own, style, self.viewport))))
+    }
+
+    /// The children of a block's flow, each with the style it inherits from. An inline element that
+    /// holds a float or a block gives its children instead: they lie in the block's own flow.
+    fn flow_children<'n>(&self, node: &'n Node, style: Option<&Rc<Style>>, base: &Style, out: &mut Vec<(&'n Node, Option<Rc<Style>>)>) {
+        for child in node.children() {
+            if matches!(child.node_type(), NodeType::Element { .. }) {
+                let own = self.style(child, style.map_or(base, Rc::as_ref));
+                if self.holds_blocks(child, &own) {
+                    self.flow_children(child, Some(&own), base, out);
+                    continue;
+                }
+            }
+            out.push((child, style.cloned()));
+        }
+    }
+
+    fn holds_blocks(&self, node: &Node, style: &Rc<Style>) -> bool {
+        let plain = style.display == Display::Inline && !style.float && style.position == Position::Static && style.background.is_none() && style.border == [0.0; 4];
+        plain
+            && !matches!(tag(node).as_str(), "a" | "br" | "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" | "input" | "select" | "textarea" | "button" | "meter" | "progress")
+            && node.children().iter().any(|child| {
+                matches!(child.node_type(), NodeType::Element { .. }) && {
+                    let own = self.style(child, style);
+                    own.display != Display::None && !own.is_out_of_flow() && (own.float || !own.display.is_inline_level() || self.holds_blocks(child, &own))
+                }
+            })
     }
 
     /// Children in normal flow: blocks stacked, inline content in lines.
@@ -1189,23 +1300,36 @@ impl<'a> Context<'a> {
         let mut extent = 0.0f32;
         let mut baseline = None;
         let mut previous_margin = 0.0f32;
-        let mut run: Vec<&Node> = Vec::new();
+        let mut run: Vec<(&Node, Option<Rc<Style>>)> = Vec::new();
+        let first_line = Cell::new(true);
         let mut absolutes: Vec<(&Node, Rc<Style>, f32)> = Vec::new();
-        let mut item_number = node.get_attribute("start").and_then(|s| s.parse::<i32>().ok()).unwrap_or(1);
         let reversed = node.get_attribute("reversed").is_some();
+        let mut item_number = node.get_attribute("start").and_then(|s| s.parse::<i32>().ok()).unwrap_or_else(|| {
+            if reversed { node.children().iter().filter(|c| c.is_element("li")).count() as i32 } else { 1 }
+        });
 
         let owner_id = node.id();
-        let flush_run = |run: &mut Vec<&Node>, cursor: &mut f32, extent: &mut f32, baseline: &mut Option<f32>, previous_margin: &mut f32, frag: &mut Frag| {
+        let flush_run = |run: &mut Vec<(&Node, Option<Rc<Style>>)>, cursor: &mut f32, extent: &mut f32, baseline: &mut Option<f32>, previous_margin: &mut f32, frag: &mut Frag| {
             if run.is_empty() {
                 return;
             }
             let origin = self.origin.get();
             let band = (!measure).then_some((origin.0 + x, origin.1 + y + *cursor + *previous_margin));
+            if first_line.get() {
+                self.indent.set(definite(style.text_indent, if width < INFINITE { width } else { 0.0 }).unwrap_or(0.0));
+            }
             let (lines, height, used, first) = self.layout_inline(run, style, width, measure, band, owner_id);
             run.clear();
+            self.indent.set(0.0);
             if height <= 0.0 {
+                for mut line in lines {
+                    line.x += x;
+                    line.y += y + *cursor + *previous_margin;
+                    frag.children.push(line);
+                }
                 return;
             }
+            first_line.set(false);
             *cursor += *previous_margin - hoisted.take();
             *previous_margin = 0.0;
             for mut line in lines {
@@ -1220,13 +1344,15 @@ impl<'a> Context<'a> {
             *extent = extent.max(used);
         };
 
-        for child in node.children() {
+        let mut children = Vec::with_capacity(node.children().len());
+        self.flow_children(node, None, style, &mut children);
+        for (child, inherited) in children {
             let child_style = match child.node_type() {
                 NodeType::Text(_) => {
-                    run.push(child);
+                    run.push((child, inherited));
                     continue;
                 }
-                NodeType::Element { .. } => self.style(child, style),
+                NodeType::Element { .. } => self.style(child, inherited.as_deref().unwrap_or(style)),
                 _ => continue,
             };
             if child_style.display == Display::None {
@@ -1270,14 +1396,16 @@ impl<'a> Context<'a> {
                 continue;
             }
             if child_style.display.is_inline_level() || child_style.float {
-                run.push(child);
+                run.push((child, inherited));
                 continue;
             }
             flush_run(&mut run, &mut cursor, &mut extent, &mut baseline, &mut previous_margin, frag);
             if child_style.clear != 0 && !measure {
                 let below = self.floats_bottom(child_style.clear) - self.origin.get().1 - y;
-                if below > cursor + previous_margin {
-                    cursor = below;
+                let top = self.top_margin(child, &child_style, width);
+                // Clearance puts the border edge, not the margin, at the floats' bottom.
+                if below > cursor + join_margins(previous_margin, top) {
+                    cursor = below - top;
                     previous_margin = 0.0;
                 }
             }
@@ -1289,29 +1417,15 @@ impl<'a> Context<'a> {
             let gap_above = |top: f32| if first { 0.0 } else { join_margins(previous_margin, top) - hoisted.get() };
             let child_gap = gap_above(self.top_margin(child, &child_style, width));
             self.in_flow.set(true);
+            if child.is_element("li") {
+                item_number = child.get_attribute("value").and_then(|v| v.parse().ok()).unwrap_or(item_number);
+                self.item_number.set(Some(item_number));
+                item_number += if reversed { -1 } else { 1 };
+            }
             let saved_origin = self.origin.get();
             self.origin.set((saved_origin.0 + x + child_margin[3], saved_origin.1 + y + cursor + child_gap));
             let mut laid = self.layout_box(child, &child_style, width, width, if measure { Sizing::measure() } else { Sizing::fill() }, false);
             self.origin.set(saved_origin);
-            if child_style.display == Display::ListItem && child_style.list_style == ListStyle::Decimal && !measure {
-                // Number the marker now that the position is known.
-                for item in laid.frag.items.iter_mut() {
-                    if let DisplayItem::Text { content, x, .. } = item
-                        && content.ends_with('.')
-                        && content[..content.len() - 1].chars().all(|c| c.is_ascii_digit())
-                    {
-                        let old_width = self.text_width(content, &child_style.text_style());
-                        let number = child.get_attribute("value").and_then(|v| v.parse().ok()).unwrap_or(item_number);
-                        *content = format!("{number}.");
-                        let new_width = self.text_width(content, &child_style.text_style());
-                        *x += old_width - new_width;
-                        break;
-                    }
-                }
-                item_number += if reversed { -1 } else { 1 };
-            } else if child_style.display == Display::ListItem {
-                item_number += if reversed { -1 } else { 1 };
-            }
             // Adjacent vertical margins collapse into the larger.
             let top = laid.margin[0];
             // An empty block (no height, content or decoration) has no box of its own:
@@ -1728,15 +1842,29 @@ impl<'a> Context<'a> {
         out
     }
 
-    fn layout_inline(&self, nodes: &[&Node], parent: &Style, width: f32, measure: bool, band: Option<(f32, f32)>, owner: usize) -> (Vec<Frag>, f32, f32, Option<f32>) {
+    fn layout_inline(&self, nodes: &[(&Node, Option<Rc<Style>>)], parent: &Style, width: f32, measure: bool, band: Option<(f32, f32)>, owner: usize) -> (Vec<Frag>, f32, f32, Option<f32>) {
         let mut atoms = Vec::new();
         let mut boxes = Vec::new();
-        for node in nodes {
-            self.atoms(node, parent, None, &[], &mut atoms, &mut boxes, width, measure, owner);
+        let indent = self.indent.take();
+        for (node, inherited) in nodes {
+            self.atoms(node, inherited.as_deref().unwrap_or(parent), None, &[], &mut atoms, &mut boxes, width, measure, owner);
         }
-        let atoms = self.split_overlong(atoms, width);
+        let mut atoms = self.split_overlong(atoms, width);
         if !atoms.iter().any(|a| matches!(a, Atom::Word { .. } | Atom::Box { .. } | Atom::Break { .. } | Atom::Edge { .. })) {
-            return (Vec::new(), 0.0, 0.0, None);
+            let children: Vec<Frag> = atoms.into_iter().filter_map(|a| if let Atom::Placed { frag } = a { Some(frag) } else { None }).collect();
+            let lines = if children.is_empty() { Vec::new() } else { vec![Frag { children, ..Frag::default() }] };
+            return (lines, 0.0, 0.0, None);
+        }
+        if let Some((text, style)) = self.lead.take() {
+            let text_style = style.text_style();
+            let nowhere = (usize::MAX, 0);
+            let gap = if text.ends_with(' ') { 0.0 } else { style.font_size * 0.4 };
+            let text_w = self.text_width(&text, &text_style);
+            atoms.insert(0, Atom::Word { text, width: text_w, style, href: None, owners: Vec::new(), glue: false, owner, source: nowhere });
+            atoms.insert(1, Atom::Edge { width: gap, owners: Vec::new(), id: usize::MAX });
+        }
+        if indent != 0.0 {
+            atoms.insert(0, Atom::Edge { width: indent, owners: Vec::new(), id: usize::MAX });
         }
         let line_estimate = parent.line_px().max(1.0);
         let room = |top: f32| -> (f32, f32) {
@@ -1748,7 +1876,18 @@ impl<'a> Context<'a> {
                 None => (0.0, width),
             }
         };
-        let lines = break_lines(&atoms, &room, line_estimate, parent);
+        let mut lines = break_lines(&atoms, &room, line_estimate, parent);
+        if let Some(most) = parent.line_clamp.filter(|most| lines.len() > *most) {
+            lines.truncate(most);
+            if let Some(last) = lines.last_mut() {
+                self.ellipsize(&mut atoms, last, parent);
+            }
+        }
+        if parent.ellipsis && parent.overflow_hidden && !measure {
+            for line in lines.iter_mut().filter(|line| line.width > line.room + 0.5) {
+                self.ellipsize(&mut atoms, line, parent);
+            }
+        }
         let mut out = Vec::new();
         let mut y = 0.0f32;
         let mut widest = 0.0f32;
@@ -1850,6 +1989,58 @@ impl<'a> Context<'a> {
         (out, y, widest, first_baseline)
     }
 
+    /// Ends a line with an ellipsis, dropping what then no longer fits.
+    fn ellipsize(&self, atoms: &mut [Atom], line: &mut Line, parent: &Style) {
+        let dots = self.text_width("…", &parent.text_style());
+        let limit = line.room - dots;
+        for k in 0..line.placed.len() {
+            let (index, x) = line.placed[k];
+            match &mut atoms[index] {
+                Atom::Word { text, width, style, .. } if x + *width > limit => {
+                    let cut = self.clip_text(text, (limit - x).max(0.0), &style.text_style());
+                    if cut.is_empty() && k > 0 {
+                        line.placed.truncate(k);
+                    } else {
+                        *text = cut;
+                        *width = self.text_width(text, &style.text_style());
+                        line.placed.truncate(k + 1);
+                    }
+                    break;
+                }
+                Atom::Box { laid, .. } if k > 0 && x + laid.frag.w + laid.margin[1] + laid.margin[3] > limit => {
+                    line.placed.truncate(k);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        while let Some(&(index, x)) = line.placed.last() {
+            if let Atom::Word { text, width, .. } = &mut atoms[index] {
+                text.push('…');
+                *width += dots;
+                line.width = x + *width;
+                return;
+            }
+            line.placed.pop();
+        }
+    }
+
+    /// The lines of `text-decoration` under or through a run of text.
+    fn text_line(&self, x: f32, y: f32, width: f32, style: &Style, frag: &mut Frag) {
+        let thick = (style.font_size / 14.0).max(1.0);
+        let color = style.line_color.unwrap_or(style.color);
+        let (dash, step) = match style.line_dots {
+            LineDots::Solid => return frag.items.push(rect(x, y, width, thick, color)),
+            LineDots::Dotted => (thick, thick * 2.0),
+            LineDots::Dashed => (thick * 3.0, thick * 5.0),
+        };
+        let mut at = 0.0;
+        while at < width {
+            frag.items.push(rect(x + at, y, dash.min(width - at), thick, color));
+            at += step;
+        }
+    }
+
     /// Text, boxes and links of one line, relative to the line.
     fn paint_line(&self, atoms: &[Atom], line: &Line, baseline: f32, frag: &mut Frag, parent: &Style) {
         let mut run: Option<(String, f32, f32, Rc<Style>, Option<String>)> = None;
@@ -1864,10 +2055,10 @@ impl<'a> Context<'a> {
                 let y = baseline - style.font_size * 0.8;
                 frag.items.push(DisplayItem::Text { content: trimmed.to_string(), x, y, color: style.color, style: Arc::new(text_style) });
                 if style.underline {
-                    frag.items.push(rect(x, baseline + style.font_size * 0.12, w, (style.font_size / 14.0).max(1.0), style.color));
+                    self.text_line(x, baseline + style.font_size * 0.12, w, &style, frag);
                 }
                 if style.strike {
-                    frag.items.push(rect(x, baseline - style.font_size * 0.3, w, (style.font_size / 14.0).max(1.0), style.color));
+                    self.text_line(x, baseline - style.font_size * 0.3, w, &style, frag);
                 }
                 if let Some(href) = href {
                     frag.items.push(DisplayItem::Link { href, x, y: baseline - style.font_size, width: w, height: style.font_size * 1.25 });
@@ -1945,6 +2136,11 @@ impl<'a> Context<'a> {
                     }
                     frag.children.push(child);
                 }
+                Atom::Placed { frag: placed } => {
+                    let mut placed = placed.clone();
+                    placed.x += x;
+                    frag.overlays.push(placed);
+                }
                 _ => flush(&mut run, frag),
             }
         }
@@ -1961,7 +2157,14 @@ impl<'a> Context<'a> {
             }
             NodeType::Element { .. } => {
                 let style = self.style(node, parent);
-                if style.display == Display::None || style.is_out_of_flow() {
+                if style.display == Display::None {
+                    return;
+                }
+                if style.is_out_of_flow() {
+                    // Without insets it stays where it would have been in the line.
+                    if !escapes(&style) && !measure {
+                        out.push(Atom::Placed { frag: self.layout_absolute(node, &style, width, self.cb_height.get(), 0.0, 0.0) });
+                    }
                     return;
                 }
                 let tag = tag(node);
@@ -2451,7 +2654,7 @@ impl<'a> Context<'a> {
     /// Lays out a flex item (an element, or text as an anonymous block).
     fn flex_item(&self, node: &Node, style: &Style, parent: &Style, cb: f32, sizing: Sizing) -> Laid {
         if let NodeType::Text(_) = node.node_type() {
-            let (lines, h, used, baseline) = self.layout_inline(&[node], parent, sizing.width.unwrap_or(cb), sizing.measure, None, usize::MAX);
+            let (lines, h, used, baseline) = self.layout_inline(&[(node, None)], parent, sizing.width.unwrap_or(cb), sizing.measure, None, usize::MAX);
             let mut frag = Frag { w: sizing.width.unwrap_or(used), h, children: lines, ..Frag::default() };
             if sizing.measure {
                 frag.w = used;
@@ -2996,6 +3199,8 @@ enum Atom {
     Box { laid: Laid, href: Option<String>, owners: Vec<usize>, style: Rc<Style> },
     /// The start or end of an inline element's padding, border and margin.
     Edge { width: f32, owners: Vec<usize>, id: usize },
+    /// An absolutely positioned box without insets, at its place in the line.
+    Placed { frag: Frag },
 }
 
 struct Line {
@@ -3068,6 +3273,11 @@ fn break_lines(atoms: &[Atom], room: &dyn Fn(f32) -> (f32, f32), line_estimate: 
                 }
                 line.placed.push((i, x));
                 x += w;
+                i += 1;
+            }
+            Atom::Placed { .. } => {
+                let gap = pending_space.map_or(0.0, |(_, w)| w);
+                line.placed.push((i, x + gap));
                 i += 1;
             }
             Atom::Word { .. } | Atom::Box { .. } => {
@@ -3719,6 +3929,56 @@ mod tests {
         }).expect("vector");
         assert!(svg.0.contains("viewBox=") && svg.0.contains("<path"), "{}", svg.0);
         assert_eq!((svg.1, svg.2), (48.0, 24.0));
+    }
+
+    fn words(items: &[DisplayItem]) -> Vec<String> {
+        texts(items).into_iter().map(|(text, _, _)| text).collect()
+    }
+
+    #[test]
+    fn list_items_are_numbered_in_their_style() {
+        let items = render("<ol class=r><li>a<li value=9>b<li>c</ol><ol reversed><li>d<li>e</ol><ul><li>f</ul>", ".r { list-style: upper-roman } ul li::marker { content: '> '; color: #f00 }", 300.0);
+        let shown = words(&items);
+        for marker in ["I.", "IX.", "X.", "2.", "1.", "> "] {
+            assert!(shown.iter().any(|t| t == marker), "{marker} in {shown:?}");
+        }
+        assert!(items.iter().any(|i| matches!(i, DisplayItem::Text { content, color, .. } if content == "> " && color.rgba().0 == 255)));
+    }
+
+    #[test]
+    fn counters_number_generated_content_and_start_over_in_nested_scopes() {
+        let css = ".l { counter-reset: n } .l > p::before { counter-increment: n; content: counters(n, '.') ' ' }";
+        let shown = words(&render("<div class=l><p>a</p><p>b</p><div class=l><p>c</p></div><p>d</p></div>", css, 300.0)).join("|");
+        assert_eq!(shown, "1|a|2|b|2.1|c|2.2|d");
+    }
+
+    #[test]
+    fn long_text_ends_in_an_ellipsis() {
+        let css = "p { width: 60px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis } div { width: 60px; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2 }";
+        let shown = words(&render("<p>one two three four five</p><div>one two three four five six seven eight</div>", css, 300.0));
+        assert_eq!(shown.len(), 3, "{shown:?}");
+        assert!(shown[0].ends_with('…') && !shown[1].ends_with('…') && shown[2].ends_with('…'), "{shown:?}");
+    }
+
+    #[test]
+    fn indents_and_letter_spacing_move_text() {
+        let items = render("<p>first</p><div>wide</div><span>wide</span>", "body { margin: 0 } p { text-indent: 20px } div { letter-spacing: 5px; float: left }", 300.0);
+        assert_eq!(text_at(&items, "first").0, 20.0);
+        assert!(items.iter().any(|i| matches!(i, DisplayItem::Text { style, .. } if style.tracking == 5.0)));
+        assert!(text_at(&render("<p>gone</p>", "p { text-indent: -999px }", 300.0), "gone").0 < -900.0);
+    }
+
+    #[test]
+    fn a_float_inside_an_inline_element_floats_in_the_block() {
+        let items = render("<div><span>text<b>right</b></span></div>", "body { margin: 0 } b { float: right; width: 50px }", 300.0);
+        assert_eq!(text_at(&items, "right").0, 250.0);
+        assert_eq!(text_at(&items, "text").0, 0.0);
+    }
+
+    #[test]
+    fn a_cleared_block_starts_at_the_floats_bottom_whatever_its_margin() {
+        let items = render("<i></i><p>below</p>", "body { margin: 0 } i { float: left; width: 20px; height: 40px } p { clear: both; margin: 10px 0; background: #123456 }", 300.0);
+        assert!(items.iter().any(|i| matches!(i, DisplayItem::Rectangle { y, .. } if *y == 40.0)));
     }
 
     #[test]

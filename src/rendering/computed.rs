@@ -162,6 +162,89 @@ pub enum ListStyle {
     Circle,
     Square,
     Decimal,
+    /// Two digits: `01`.
+    DecimalZero,
+    LowerAlpha,
+    UpperAlpha,
+    LowerRoman,
+    UpperRoman,
+    LowerGreek,
+    /// The triangles of a closed and an open `<summary>`.
+    Closed,
+    Open,
+}
+
+impl ListStyle {
+    fn named(word: &str) -> Option<Self> {
+        Some(match word {
+            "none" => Self::None,
+            "disc" => Self::Disc,
+            "circle" => Self::Circle,
+            "square" => Self::Square,
+            "decimal" => Self::Decimal,
+            "decimal-leading-zero" => Self::DecimalZero,
+            "lower-alpha" | "lower-latin" => Self::LowerAlpha,
+            "upper-alpha" | "upper-latin" => Self::UpperAlpha,
+            "lower-roman" => Self::LowerRoman,
+            "upper-roman" => Self::UpperRoman,
+            "lower-greek" => Self::LowerGreek,
+            "disclosure-closed" => Self::Closed,
+            "disclosure-open" => Self::Open,
+            _ => return None,
+        })
+    }
+
+    /// The counter `n` in this style, as `counter()` writes it.
+    pub fn counter(self, n: i32) -> String {
+        let letters = |first: char, count: u32| {
+            let mut n = n;
+            let mut out = Vec::new();
+            while n > 0 {
+                n -= 1;
+                out.push(char::from_u32(first as u32 + n as u32 % count).unwrap_or(first));
+                n /= count as i32;
+            }
+            out.iter().rev().collect::<String>()
+        };
+        let roman = || {
+            let mut left = n;
+            let mut out = String::new();
+            for (value, digits) in [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")] {
+                while left >= value {
+                    out.push_str(digits);
+                    left -= value;
+                }
+            }
+            out
+        };
+        match self {
+            Self::None => String::new(),
+            Self::Disc => "•".into(),
+            Self::Circle => "◦".into(),
+            Self::Square => "▪".into(),
+            Self::Closed => "▸".into(),
+            Self::Open => "▾".into(),
+            Self::DecimalZero => format!("{n:02}"),
+            Self::LowerAlpha if n > 0 => letters('a', 26),
+            Self::UpperAlpha if n > 0 => letters('A', 26),
+            Self::LowerGreek if n > 0 => letters('α', 24),
+            Self::LowerRoman if (1..4000).contains(&n) => roman(),
+            Self::UpperRoman if (1..4000).contains(&n) => roman().to_uppercase(),
+            _ => n.to_string(),
+        }
+    }
+
+    /// Whether the marker is a number, followed by a full stop.
+    pub fn numbers(self) -> bool {
+        !matches!(self, Self::None | Self::Disc | Self::Circle | Self::Square | Self::Closed | Self::Open)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineDots {
+    Solid,
+    Dotted,
+    Dashed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -226,6 +309,10 @@ pub struct Style {
     pub overflow_hidden: bool,
     /// `overflow: auto` or `scroll` (on either axis): the box scrolls its content with the wheel.
     pub overflow_scroll: bool,
+    /// `text-overflow: ellipsis`.
+    pub ellipsis: bool,
+    /// `line-clamp`: the most lines shown.
+    pub line_clamp: Option<usize>,
     /// `appearance: none`: a form control keeps no default look and paints none of its parts.
     pub appearance_none: bool,
     /// `z-index` (None for `auto`): the stacking order of positioned boxes.
@@ -252,6 +339,18 @@ pub struct Style {
     pub underline: bool,
     pub strike: bool,
     pub list_style: ListStyle,
+    /// `list-style-type: "text"`.
+    pub list_text: Option<Rc<str>>,
+    pub list_inside: bool,
+    /// An open `<details>`, for its summary's triangle.
+    pub details_open: bool,
+    pub text_indent: Len,
+    /// `letter-spacing`, in pixels.
+    pub tracking: f32,
+    /// The `text-decoration` line's colour (the text's own when unset) and whether it is dotted
+    /// or dashed.
+    pub line_color: Option<Color>,
+    pub line_dots: LineDots,
     pub uppercase: Option<bool>,
     pub vars: Rc<HashMap<String, Value>>,
     // Flex.
@@ -353,6 +452,15 @@ impl Style {
             underline: false,
             strike: false,
             list_style: ListStyle::Disc,
+            list_text: None,
+            list_inside: false,
+            details_open: false,
+            text_indent: Len::ZERO,
+            tracking: 0.0,
+            line_color: None,
+            line_dots: LineDots::Solid,
+            ellipsis: false,
+            line_clamp: None,
             uppercase: None,
             vars: Rc::new(HashMap::new()),
             column: false,
@@ -399,6 +507,12 @@ impl Style {
             underline: self.underline,
             strike: self.strike,
             list_style: self.list_style,
+            list_text: self.list_text.clone(),
+            list_inside: self.list_inside,
+            text_indent: self.text_indent,
+            tracking: self.tracking,
+            line_color: self.line_color,
+            line_dots: self.line_dots,
             uppercase: self.uppercase,
             visible: self.visible,
             rise: self.rise,
@@ -424,6 +538,7 @@ impl Style {
             weight: self.weight,
             line_height: self.line_px(),
             italic: self.italic,
+            tracking: self.tracking,
         }
     }
 
@@ -501,6 +616,14 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
     if node.get_attribute("hidden").is_some() && !own.iter().any(|d| d.property.eq_ignore_ascii_case("display")) {
         style.display = Display::None;
     }
+    // A clamped box shows its first lines, whatever flexible box it was declared as.
+    if style.line_clamp.is_some() && style.column {
+        style.display = match style.display {
+            Display::Flex => Display::Block,
+            Display::InlineFlex => Display::InlineBlock,
+            other => other,
+        };
+    }
     if style.display != Display::Inline {
         style.box_rise = style.rise;
         style.rise = 0.0;
@@ -518,6 +641,49 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
         style.background_image = None;
     }
     style
+}
+
+/// The style of a list item's marker: the item's own with the `::marker` declarations over it.
+pub fn marker(own: &[Declaration], item: &Style, viewport: Viewport) -> Style {
+    let mut style = item.clone();
+    for declaration in own {
+        let property = declaration.property.to_ascii_lowercase();
+        if property == "color" || property.starts_with("font") {
+            apply(&property, &substitute(&declaration.value, &item.vars, 0), &mut style, item, viewport);
+        }
+    }
+    style
+}
+
+/// A `counter-reset`, `counter-set` or `counter-increment` value: each counter with its number.
+pub fn counters(value: &Value, default: i32) -> Vec<(String, i32)> {
+    let mut out: Vec<(String, i32)> = Vec::new();
+    for part in parts(value) {
+        match (number(part), part) {
+            (Some(n), _) => {
+                if let Some(last) = out.last_mut() {
+                    last.1 = n as i32;
+                }
+            }
+            (None, Value::Keyword(name)) if !name.eq_ignore_ascii_case("none") => out.push((name.clone(), default)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The style a `counter()` names, or decimal.
+pub fn counter_style(value: Option<&Value>) -> ListStyle {
+    value.and_then(keyword).and_then(|word| ListStyle::named(&word)).unwrap_or(ListStyle::Decimal)
+}
+
+fn line_dots(word: &str) -> Option<LineDots> {
+    Some(match word {
+        "dotted" => LineDots::Dotted,
+        "dashed" => LineDots::Dashed,
+        "solid" | "double" | "wavy" => LineDots::Solid,
+        _ => return None,
+    })
 }
 
 /// Splits a value at its top-level commas.
@@ -1590,6 +1756,12 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
             }
         }
         "dd" => style.margin[3] = Len::px(40.0),
+        "details" => style.details_open = node.get_attribute("open").is_some(),
+        "summary" => {
+            style.display = Display::ListItem;
+            style.list_inside = true;
+            style.list_style = if parent.details_open { ListStyle::Open } else { ListStyle::Closed };
+        }
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             let (size, margin) = match tag {
                 "h1" => (2.0, 0.67),
@@ -1616,6 +1788,10 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
         "b" | "strong" | "th" => style.weight = 700,
         "i" | "em" | "cite" | "var" | "dfn" | "address" => style.italic = true,
         "u" | "ins" => style.underline = true,
+        "abbr" | "acronym" if node.get_attribute("title").is_some() => {
+            style.underline = true;
+            style.line_dots = LineDots::Dotted;
+        }
         "s" | "del" | "strike" => style.strike = true,
         "small" => style.font_size = parent.font_size * 0.83,
         "big" => style.font_size = parent.font_size * 1.2,
@@ -1876,7 +2052,7 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
         property,
         "color" | "font" | "font-size" | "font-family" | "font-weight" | "font-style" | "line-height" | "text-align"
             | "white-space" | "text-transform" | "visibility" | "pointer-events" | "list-style" | "list-style-type"
-            | "word-break" | "overflow-wrap" | "word-wrap"
+            | "word-break" | "overflow-wrap" | "word-wrap" | "text-indent" | "letter-spacing" | "list-style-position"
     );
     if k.as_deref() == Some("inherit") || (k.as_deref() == Some("unset") && inherited) {
         inherit_one(property, style, parent);
@@ -2325,7 +2501,25 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
             let words: Vec<String> = parts(value).iter().filter_map(|v| keyword(v)).collect();
             style.underline = words.iter().any(|w| w == "underline");
             style.strike = words.iter().any(|w| w == "line-through");
+            if property == "text-decoration" {
+                style.line_color = parts(value).iter().find_map(|v| color(v, style.color));
+                style.line_dots = words.iter().find_map(|w| line_dots(w)).unwrap_or(LineDots::Solid);
+            }
         }
+        "text-decoration-color" => style.line_color = color(value, style.color),
+        "text-decoration-style" => {
+            if let Some(dots) = k.as_deref().and_then(line_dots) {
+                style.line_dots = dots;
+            }
+        }
+        "text-indent" => {
+            if let Some(indent) = parts(value).iter().find_map(|v| len(v)).filter(|l| !l.is_auto()) {
+                style.text_indent = indent;
+            }
+        }
+        "letter-spacing" => style.tracking = len(value).map_or(0.0, |l| l.or_zero(font)),
+        "text-overflow" => style.ellipsis = k.as_deref() == Some("ellipsis"),
+        "-webkit-line-clamp" | "line-clamp" => style.line_clamp = number(value).filter(|n| *n >= 1.0).map(|n| n as usize),
         "text-transform" => {
             style.uppercase = match k.as_deref() {
                 Some("uppercase") => Some(true),
@@ -2333,16 +2527,24 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                 _ => None,
             }
         }
-        "list-style" | "list-style-type" => {
-            for word in parts(value).iter().filter_map(|v| keyword(v)) {
-                style.list_style = match word.as_str() {
-                    "none" => ListStyle::None,
-                    "disc" => ListStyle::Disc,
-                    "circle" => ListStyle::Circle,
-                    "square" => ListStyle::Square,
-                    "decimal" | "decimal-leading-zero" | "lower-alpha" | "upper-alpha" | "lower-roman" | "upper-roman" | "lower-latin" | "upper-latin" => ListStyle::Decimal,
-                    _ => continue,
-                };
+        "list-style" | "list-style-type" | "list-style-position" => {
+            for part in parts(value) {
+                if let Value::String(text) = part {
+                    style.list_text = Some(text.as_str().into());
+                    style.list_style = ListStyle::Disc;
+                    continue;
+                }
+                match keyword(part).as_deref() {
+                    Some("inside") => style.list_inside = true,
+                    Some("outside") => style.list_inside = false,
+                    Some(word) => {
+                        if let Some(named) = ListStyle::named(word) {
+                            style.list_style = named;
+                            style.list_text = None;
+                        }
+                    }
+                    None => {}
+                }
             }
         }
         "vertical-align" => {
@@ -2586,7 +2788,13 @@ fn inherit_one(property: &str, style: &mut Style, parent: &Style) {
         "overflow-wrap" | "word-wrap" => style.overflow_wrap = parent.overflow_wrap,
         "text-transform" => style.uppercase = parent.uppercase,
         "visibility" => style.visible = parent.visible,
-        "list-style" | "list-style-type" => style.list_style = parent.list_style,
+        "list-style" | "list-style-type" => {
+            style.list_style = parent.list_style;
+            style.list_text = parent.list_text.clone();
+        }
+        "list-style-position" => style.list_inside = parent.list_inside,
+        "text-indent" => style.text_indent = parent.text_indent,
+        "letter-spacing" => style.tracking = parent.tracking,
         _ => {}
     }
 }

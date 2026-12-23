@@ -30,14 +30,21 @@ pub type Cascade = HashMap<usize, Vec<Declaration>>;
 pub enum Pseudo {
     Before,
     After,
+    /// The bullet or number of a list item.
+    Marker,
 }
 
 const PSEUDO_FLAG: usize = 1 << (usize::BITS - 1);
 const AFTER_FLAG: usize = 1 << (usize::BITS - 2);
+const MARKER_FLAG: usize = 1 << (usize::BITS - 3);
 
-/// The cascade key of an element's `::before` or `::after` declarations.
+/// The cascade key of an element's `::before`, `::after` or `::marker` declarations.
 pub fn pseudo_key(id: usize, pseudo: Pseudo) -> usize {
-    id | PSEUDO_FLAG | if pseudo == Pseudo::After { AFTER_FLAG } else { 0 }
+    id | match pseudo {
+        Pseudo::Before => PSEUDO_FLAG,
+        Pseudo::After => PSEUDO_FLAG | AFTER_FLAG,
+        Pseudo::Marker => MARKER_FLAG,
+    }
 }
 
 /// Whether a cascade key belongs to a generated box.
@@ -56,12 +63,13 @@ fn pseudo_target(selector: &Selector) -> Option<(Pseudo, Vec<SelectorComponent>)
         .map_or(0, |i| i + 1);
     let position = components[start..].iter().position(|c| match c {
         SelectorComponent::PseudoElement(name) | SelectorComponent::PseudoClass(name) => {
-            name.eq_ignore_ascii_case("before") || name.eq_ignore_ascii_case("after")
+            ["before", "after", "marker"].iter().any(|known| name.eq_ignore_ascii_case(known))
         }
         _ => false,
     })? + start;
     let pseudo = match &components[position] {
         SelectorComponent::PseudoElement(name) | SelectorComponent::PseudoClass(name) if name.eq_ignore_ascii_case("after") => Pseudo::After,
+        SelectorComponent::PseudoElement(name) | SelectorComponent::PseudoClass(name) if name.eq_ignore_ascii_case("marker") => Pseudo::Marker,
         _ => Pseudo::Before,
     };
     let mut rest = components.clone();
@@ -111,10 +119,10 @@ struct RuleIndex<'a> {
 impl<'a> RuleIndex<'a> {
     fn add(&mut self, selector: &'a Selector, declarations: &'a [Declaration], order: usize, layer: Option<u32>) {
         let components = &selector.components;
-        // A pseudo-element other than ::before and ::after matches no element here, so such a
+        // A pseudo-element other than ::before, ::after and ::marker matches no element here, so such a
         // rule is never tried.
         let unmatchable = components.iter().any(|c| {
-            matches!(c, SelectorComponent::PseudoElement(name) if !name.eq_ignore_ascii_case("before") && !name.eq_ignore_ascii_case("after"))
+            matches!(c, SelectorComponent::PseudoElement(name) if !["before", "after", "marker"].iter().any(|known| name.eq_ignore_ascii_case(known)))
         });
         if unmatchable {
             return;
@@ -771,6 +779,7 @@ fn cascade_element(node: &Node, ancestors: &[&Node], index: &RuleIndex<'_>, out:
     let mut winners: HashMap<String, (Rank, Declaration)> = HashMap::new();
     let mut before: HashMap<String, (Rank, Declaration)> = HashMap::new();
     let mut after: HashMap<String, (Rank, Declaration)> = HashMap::new();
+    let mut marker: HashMap<String, (Rank, Declaration)> = HashMap::new();
     for candidate in index.candidates(node, &tag_name.to_ascii_lowercase()) {
         if let Some(conditions) = &candidate.containers {
             if !conditions.iter().all(|condition| container_holds(condition, ancestors, &index.sizes)) {
@@ -783,7 +792,11 @@ fn cascade_element(node: &Node, ancestors: &[&Node], index: &RuleIndex<'_>, out:
                 if !matches_components(node, ancestors, rest) {
                     continue;
                 }
-                if *pseudo == Pseudo::Before { &mut before } else { &mut after }
+                match pseudo {
+                    Pseudo::Before => &mut before,
+                    Pseudo::After => &mut after,
+                    Pseudo::Marker => &mut marker,
+                }
             }
             None => {
                 if !matches_selector(node, ancestors, candidate.selector) {
@@ -797,7 +810,7 @@ fn cascade_element(node: &Node, ancestors: &[&Node], index: &RuleIndex<'_>, out:
             keep(declaration, (declaration.important, layer, (s.0, s.1, s.2), candidate.order + offset), target);
         }
     }
-    for (pseudo, found) in [(Pseudo::Before, before), (Pseudo::After, after)] {
+    for (pseudo, found) in [(Pseudo::Before, before), (Pseudo::After, after), (Pseudo::Marker, marker)] {
         if !found.is_empty() {
             let mut own: Vec<(Rank, Declaration)> = found.into_values().collect();
             own.sort_by_key(|(rank, _)| *rank);

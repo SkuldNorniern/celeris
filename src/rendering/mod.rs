@@ -35,6 +35,8 @@ pub struct TextStyle {
     pub weight: u16,
     pub line_height: f32,
     pub italic: bool,
+    /// Extra room after each character (`letter-spacing`).
+    pub tracking: f32,
 }
 
 impl From<&layout::ComputedStyle> for TextStyle {
@@ -55,6 +57,7 @@ impl From<&layout::ComputedStyle> for TextStyle {
                 LineHeight::Length(h) => h,
             },
             italic: false,
+            tracking: 0.0,
         }
     }
 }
@@ -1037,6 +1040,7 @@ impl DisplayList {
                     let mut scaled_style = (**style).clone();
                     scaled_style.size *= factor;
                     scaled_style.line_height *= factor;
+                    scaled_style.tracking *= factor;
                     *style = Arc::new(scaled_style);
                 }
                 DisplayItem::Rectangle { x, y, width, height, .. }
