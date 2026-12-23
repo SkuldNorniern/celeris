@@ -19,7 +19,7 @@ use std::sync::Arc;
 use super::FontLine;
 use super::pins::{Insets, PinKind, sticky_shift};
 use super::background;
-use super::computed::{self, Align, ClipShape, Display, GridPlacement, Items, Justify, Len, LineAlign, LineDots, ListStyle, Position, Style, Track, Viewport};
+use super::computed::{self, Align, ClipShape, ContentSize, Display, GridPlacement, Items, Justify, Len, LineAlign, LineDots, ListStyle, Position, Style, Track, Viewport};
 use super::{Color, ControlKind, DisplayItem, DisplayList, TextMeasure, TextStyle};
 use crate::css::style::{Cascade, Pseudo, is_pseudo_key, pseudo_key};
 use crate::dom::{Node, NodeType};
@@ -309,6 +309,7 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         scrolls,
         styles: RefCell::new(HashMap::new()),
         max_content: RefCell::new(HashMap::new()),
+        probed: Cell::new(None),
         items: RefCell::new(HashMap::new()),
         min_content: RefCell::new(HashMap::new()),
         floats: RefCell::new(vec![Vec::new()]),
@@ -409,6 +410,8 @@ struct Context<'a> {
     scrolls: &'a HashMap<usize, f32>,
     styles: RefCell<HashMap<usize, Rc<Style>>>,
     max_content: RefCell<HashMap<usize, f32>>,
+    /// The box whose own content is being measured: its width keywords wait for the answer.
+    probed: Cell<Option<usize>>,
     /// Flex items laid out at a width and height: an outer flex box that resizes an inner one
     /// lays the same items out again.
     items: RefCell<HashMap<(usize, [u32; 4]), Laid>>,
@@ -1043,6 +1046,7 @@ impl<'a> Context<'a> {
         if let Some(w) = self.max_content.borrow().get(&node.id()) {
             return *w;
         }
+        self.probed.set(Some(node.id()));
         let laid = self.layout_box(node, style, INFINITE, INFINITE, Sizing::measure(), false);
         let w = laid.frag.w + laid.margin[1] + laid.margin[3];
         self.max_content.borrow_mut().insert(node.id(), w);
@@ -1054,10 +1058,22 @@ impl<'a> Context<'a> {
         if let Some(w) = self.min_content.borrow().get(&node.id()) {
             return *w;
         }
+        self.probed.set(Some(node.id()));
         let laid = self.layout_box(node, style, INFINITE, 0.0, Sizing::measure(), false);
         let w = laid.frag.w + laid.margin[1] + laid.margin[3];
         self.min_content.borrow_mut().insert(node.id(), w);
         w
+    }
+
+    /// The border-box width a content keyword asks for (`slot` 0 is `width`, 1 `min-width`,
+    /// 2 `max-width`), in `room` for the margin box.
+    fn content_width(&self, node: &Node, style: &Style, slot: usize, outer: f32, room: f32) -> Option<f32> {
+        let size = match style.content_widths[slot]? {
+            ContentSize::Max => self.max_content(node, style),
+            ContentSize::Min => self.min_content(node, style),
+            ContentSize::Fit => self.max_content(node, style).min(room).max(self.min_content(node, style)),
+        };
+        Some((size - outer).max(0.0))
     }
 
     /// Lays out an element box. `cb` is the containing block width (for
@@ -1089,9 +1105,11 @@ impl<'a> Context<'a> {
         let tag = tag(node);
 
         let to_border_box = |content: f32| if style.border_box { content } else { content + frame_w };
-        let mut width = sizing.width.or_else(|| definite(style.width, cb).map(to_border_box));
-        let min_w = definite(style.min_width, cb).map(to_border_box).unwrap_or(0.0);
-        let max_w = definite(style.max_width, cb).map(to_border_box);
+        let probed = self.probed.take() == Some(node.id());
+        let content = |slot: usize| if probed || style.content_widths == [None; 3] || is_replaced(&tag) { None } else { self.content_width(node, style, slot, margin[1] + margin[3], avail) };
+        let mut width = sizing.width.or_else(|| definite(style.width, cb).map(to_border_box)).or_else(|| content(0));
+        let min_w = definite(style.min_width, cb).map(to_border_box).or_else(|| content(1)).unwrap_or(0.0);
+        let max_w = definite(style.max_width, cb).map(to_border_box).or_else(|| content(2));
         let shrink = sizing.measure || in_line || style.float || tag == "legend" || matches!(style.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::TableCell) || style.is_out_of_flow();
 
         // Replaced elements have their own content size.
@@ -2944,7 +2962,7 @@ impl<'a> Context<'a> {
             let frame = resolve_edges(&s.padding, cell)[1] + resolve_edges(&s.padding, cell)[3] + s.border[1] + s.border[3];
             let size = match definite(s.width, cell) {
                 Some(w) => if s.border_box { w } else { w + frame },
-                None => (cell - margins[1] - margins[3]).max(0.0),
+                None => self.content_width(node, s, 0, margins[1] + margins[3], cell).unwrap_or((cell - margins[1] - margins[3]).max(0.0)),
             };
             let sizing = if measure { Sizing { width: Some(size), height: None, measure: true } } else { Sizing::width(size) };
             laid.push(self.flex_item(node, s, style, cell, sizing));
@@ -3133,11 +3151,14 @@ impl<'a> Context<'a> {
             } else {
                 basis
                     .or_else(|| definite(s.width, width).map(to_border))
+                    .or_else(|| self.content_width(node, s, 0, margins[1] + margins[3], width))
                     .unwrap_or(max)
             };
             let max_w = definite(s.max_width, width).map(to_border).unwrap_or(f32::INFINITY);
             let min = if let Some(min) = definite(s.min_width, width) {
                 to_border(min)
+            } else if let Some(min) = self.content_width(node, s, 1, margins[1] + margins[3], width) {
+                min
             } else if s.overflow_hidden {
                 0.0
             } else {
@@ -3335,12 +3356,12 @@ impl<'a> Context<'a> {
         for (node, s) in items {
             let align = s.align_self.unwrap_or(style.align_items);
             let margins = resolve_edges(&s.margin, width);
-            let stretch = align == Items::Stretch && s.width.is_auto() && !(s.margin[1].is_auto() || s.margin[3].is_auto());
+            let stretch = align == Items::Stretch && s.width.is_auto() && s.content_widths[0].is_none() && !(s.margin[1].is_auto() || s.margin[3].is_auto());
             let sizing = if measure {
                 Sizing::measure()
             } else if stretch {
                 Sizing::width((width - margins[1] - margins[3]).max(0.0))
-            } else if s.width.is_auto() {
+            } else if s.width.is_auto() && s.content_widths[0].is_none() {
                 let max = self.item_max_content(node, s, style) - margins[1] - margins[3];
                 Sizing::width(max.min(width - margins[1] - margins[3]).max(0.0))
             } else {
@@ -3866,6 +3887,7 @@ fn style_for_text(parent: &Style) -> Style {
     s.border = [0.0; 4];
     s.background = None;
     s.width = Len::Auto;
+    s.content_widths = [None; 3];
     s.height = Len::Auto;
     s.grow = 0.0;
     s.shrink = 1.0;
@@ -4071,6 +4093,19 @@ mod tests {
         let cascade = StyleEngine::new(sheet).cascade(&root, &Media { width, height: 600.0, dark: false });
         let list = layout(&root, &cascade, &Fixed, Viewport { width, height: 600.0 }, &ImageSizes::new(), &Frames::new(), &Default::default());
         (list, ids)
+    }
+
+    #[test]
+    fn width_keywords_ask_the_content() {
+        let (list, ids) = laid_out(
+            "<html><body style='margin:0'><ul id='row'><li id='a'></li><li></li><li id='c'></li></ul><p id='min'>aa bbbb</p><p id='max'>aa bbbb</p><p id='fit'>aa bbbb</p><div id='in'><p>aa bbbb</p></div></body></html>",
+            "*{margin:0;padding:0} #row{width:max-content;height:10px} li{float:left;width:80px;height:10px} p{font-size:10px} #min,#in p{width:min-content} #max{width:max-content} #fit{width:fit-content} #in{float:left}",
+            100.0,
+        );
+        let at = |id: &str| list.hits().iter().find(|h| h.node == ids[id]).map(|h| (h.x, h.width)).expect(id);
+        assert_eq!(at("row").1, 240.0);
+        assert_eq!(at("c").0, 160.0, "floats stay in one row");
+        assert_eq!((at("min").1, at("max").1, at("fit").1, at("in").1), (20.0, 35.0, 35.0, 20.0));
     }
 
     #[test]

@@ -27,6 +27,14 @@ pub enum Len {
     Fixed { px: f32, pct: f32 },
 }
 
+/// A width asked for by what is inside the box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ContentSize {
+    Min,
+    Max,
+    Fit,
+}
+
 impl Len {
     pub const ZERO: Len = Len::Fixed { px: 0.0, pct: 0.0 };
 
@@ -282,6 +290,8 @@ pub struct Style {
     pub translate: [Len; 2],
     pub width: Len,
     pub height: Len,
+    /// `width`, `min-width` and `max-width` given as a content size; their `Len` is `auto`.
+    pub content_widths: [Option<ContentSize>; 3],
     pub min_width: Len,
     pub max_width: Len,
     pub min_height: Len,
@@ -457,6 +467,7 @@ impl Style {
             translate: [Len::ZERO; 2],
             width: Len::Auto,
             height: Len::Auto,
+            content_widths: [None; 3],
             min_width: Len::Auto,
             max_width: Len::Auto,
             min_height: Len::Auto,
@@ -2305,10 +2316,24 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
         "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height" | "inline-size" | "block-size" => {
             let parsed = match k.as_deref() {
                 Some("none") if property.starts_with("max") => Some(Len::Auto),
-                Some("fit-content") | Some("max-content") | Some("min-content") | Some("-webkit-fit-content") => Some(Len::Auto),
+                Some("fit-content" | "max-content" | "min-content" | "-webkit-fit-content" | "-webkit-max-content" | "-webkit-min-content") => Some(Len::Auto),
                 _ => len(value),
             };
             if let Some(l) = parsed {
+                let slot = match property {
+                    "width" | "inline-size" => Some(0),
+                    "min-width" => Some(1),
+                    "max-width" => Some(2),
+                    _ => None,
+                };
+                if let Some(slot) = slot {
+                    style.content_widths[slot] = match k.as_deref().map(|k| k.trim_start_matches("-webkit-")) {
+                        Some("fit-content") => Some(ContentSize::Fit),
+                        Some("max-content") => Some(ContentSize::Max),
+                        Some("min-content") => Some(ContentSize::Min),
+                        _ => None,
+                    };
+                }
                 match property {
                     "width" | "inline-size" => style.width = l,
                     "height" | "block-size" => style.height = l,
