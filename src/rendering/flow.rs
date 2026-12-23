@@ -21,7 +21,7 @@ use super::pins::{Insets, PinKind, sticky_shift};
 use super::background;
 use super::computed::{self, Align, ClipShape, ContentSize, Display, GridPlacement, Items, Justify, Len, LineAlign, LineDots, ListStyle, Position, Style, Track, Viewport};
 use super::{Color, ControlKind, DisplayItem, DisplayList, TextMeasure, TextStyle};
-use crate::css::style::{Cascade, Pseudo, is_pseudo_key, pseudo_key};
+use crate::css::style::{Cascade, Pseudo, generated_text_id, host_of, is_pseudo_key, pseudo_key};
 use crate::dom::{Node, NodeType};
 use crate::script::profile;
 
@@ -65,6 +65,60 @@ pub fn with_field_view<R>(view: &mut FieldView, work: impl FnOnce() -> R) -> R {
     let result = work();
     FIELD_VIEW.with(|cell| std::mem::swap(&mut *cell.borrow_mut(), view));
     result
+}
+
+/// Computed styles kept from one layout to the next: an element with the same declarations,
+/// attributes and parent style has the same style.
+#[derive(Default)]
+pub struct Kept {
+    /// What every style depends on: the viewport, quirks mode and the root's font size.
+    around: (u32, u32, bool),
+    rem: u32,
+    styles: HashMap<usize, KeptStyle>,
+}
+
+struct KeptStyle {
+    own: Option<Arc<Vec<crate::css::rules::Declaration>>>,
+    attributes: u64,
+    parent: u64,
+    style: Rc<Style>,
+}
+
+impl KeptStyle {
+    fn fits(&self, own: Option<&Arc<Vec<crate::css::rules::Declaration>>>, attributes: u64, parent: u64) -> bool {
+        let same = match (&self.own, own) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        same && self.attributes == attributes && self.parent == parent
+    }
+}
+
+thread_local! {
+    static KEPT: RefCell<Kept> = RefCell::new(Kept::default());
+    /// The number of the last style computed.
+    static STAMP: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Runs `work`, a layout, with the styles kept from the page's last one.
+pub fn with_kept<R>(kept: &mut Kept, work: impl FnOnce() -> R) -> R {
+    KEPT.with(|cell| std::mem::swap(&mut *cell.borrow_mut(), kept));
+    let result = work();
+    KEPT.with(|cell| std::mem::swap(&mut *cell.borrow_mut(), kept));
+    result
+}
+
+/// A hash of an element's attributes.
+fn attribute_hash(node: &Node) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if let NodeType::Element { attributes, .. } = node.node_type() {
+        for attribute in attributes {
+            (&attribute.name, &attribute.value).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
 }
 
 /// Laid-out child documents of `<iframe>` elements, by the iframe's node ID.
@@ -168,11 +222,12 @@ fn generated(node: &Node, pseudo: Pseudo, cascade: &Cascade, out: &mut Cascade, 
     let declarations = cascade.get(&pseudo_key(node.id(), pseudo))?;
     counters.enter(declarations);
     let text = generated_text(node, declarations, counters)?;
-    let mut generated = Node::new(NodeType::Element { tag_name: GENERATED_TAG.into(), attributes: Vec::new(), events: Vec::new() });
+    let key = pseudo_key(node.id(), pseudo);
+    let mut generated = Node::with_id(NodeType::Element { tag_name: GENERATED_TAG.into(), attributes: Vec::new(), events: Vec::new() }, key);
     if !text.is_empty() {
-        generated.children_mut().push(Node::new(NodeType::Text(text)));
+        generated.children_mut().push(Node::with_id(NodeType::Text(text), generated_text_id(key)));
     }
-    out.insert(generated.id(), Arc::new(declarations.iter().filter(|d| d.property != "content").cloned().collect()));
+    out.insert(key, Arc::clone(declarations));
     Some(generated)
 }
 
@@ -341,8 +396,28 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         (root, initial)
     };
     computed::set_rem(None);
+    KEPT.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        let around = (viewport.width.to_bits(), viewport.height.to_bits(), computed::quirks());
+        if kept.around != around {
+            kept.around = around;
+            kept.styles.clear();
+        }
+    });
     let style = context.style(node, &parent);
     computed::set_rem(Some(style.font_size));
+    KEPT.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        // Every `rem` counts by the root's font size.
+        if kept.rem != style.font_size.to_bits() {
+            kept.rem = style.font_size.to_bits();
+            kept.styles.retain(|id, _| *id == node.id());
+        }
+        // The styles of elements that are gone.
+        if kept.styles.len() > cascade.len() * 2 + 64 {
+            kept.styles.retain(|id, _| cascade.contains_key(id));
+        }
+    });
     if style.display == Display::None {
         return list;
     }
@@ -916,7 +991,13 @@ impl<'a> Context<'a> {
         if let Some(style) = self.styles.borrow().get(&node.id()) {
             return Rc::clone(style);
         }
-        let own = self.cascade.get(&node.id()).map_or(&[][..], |own| own.as_slice());
+        let list = self.cascade.get(&node.id());
+        let attributes = attribute_hash(node);
+        if let Some(style) = KEPT.with(|kept| kept.borrow().styles.get(&node.id()).filter(|kept| kept.fits(list, attributes, parent.stamp)).map(|kept| Rc::clone(&kept.style))) {
+            self.styles.borrow_mut().insert(node.id(), Rc::clone(&style));
+            return style;
+        }
+        let own = list.map_or(&[][..], |own| own.as_slice());
         let mut style = profile::part(profile::STYLES, || computed::compute(node, own, parent, self.viewport));
         if style.display == Display::Contents {
             style.display = Display::Block;
@@ -926,7 +1007,15 @@ impl<'a> Context<'a> {
             style.background = None;
         }
         style.font_line = self.font_line(&style, parent);
+        style.stamp = STAMP.with(|stamp| {
+            stamp.set(stamp.get() + 1);
+            stamp.get()
+        });
         let style = Rc::new(style);
+        KEPT.with(|kept| {
+            let entry = KeptStyle { own: list.cloned(), attributes, parent: parent.stamp, style: Rc::clone(&style) };
+            kept.borrow_mut().styles.insert(node.id(), entry);
+        });
         self.styles.borrow_mut().insert(node.id(), Rc::clone(&style));
         style
     }
@@ -1085,9 +1174,10 @@ impl<'a> Context<'a> {
         }
         let mut laid = crate::stack::grow(|| self.layout_box_contents(node, style, cb, avail, sizing, in_line));
         // Every rendered element has a box, whether or not it takes pointer input.
-        laid.frag.element = Some(node.id());
+        laid.frag.element = (host_of(node.id()) == node.id()).then(|| node.id());
         if style.visible && !style.no_pointer {
-            laid.frag.node = Some(node.id());
+            // A press on a generated box is a press on its element.
+            laid.frag.node = Some(host_of(node.id()));
         }
         // Any box that is an `<a href>` is a link over its whole border box, however
         // it is laid out (block, inline-block, flex item, cell).
@@ -4097,6 +4187,24 @@ mod tests {
         let cascade = StyleEngine::new(sheet).cascade(&root, &Media { width, height: 600.0, dark: false });
         let list = layout(&root, &cascade, &Fixed, Viewport { width, height: 600.0 }, &ImageSizes::new(), &Frames::new(), &Default::default());
         (list, ids)
+    }
+
+    #[test]
+    fn kept_styles_follow_the_viewport_and_the_root() {
+        let dom = crate::html::parser::Parser::new("<html><body><div><p>x</p></div></body></html>".into()).parse();
+        let root = dom.root().expect("root").clone();
+        let p = root.children()[0].children()[1].children()[0].children()[0].id();
+        let mut kept = Kept::default();
+        let mut width = |css: &str, view: f32| {
+            let cascade = StyleEngine::new(crate::css::parser::CssParser::new(css.into()).parse()).cascade(&root, &Media { width: view, height: 600.0, dark: false });
+            let list = with_kept(&mut kept, || layout(&root, &cascade, &Fixed, Viewport { width: view, height: 600.0 }, &ImageSizes::new(), &Frames::new(), &Default::default()));
+            list.element_boxes().iter().find(|(id, _)| *id == p).map(|(_, b)| b[2])
+        };
+        let css = "html{font-size:2vw} p{width:10rem}";
+        assert_eq!(width(css, 1000.0), Some(200.0));
+        assert_eq!(width(css, 1000.0), Some(200.0));
+        assert_eq!(width(css, 500.0), Some(100.0));
+        assert_eq!(width("div{font-size:30px} p{width:1em}", 500.0), Some(30.0), "a parent's change reaches the child");
     }
 
     #[test]

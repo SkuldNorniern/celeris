@@ -48,6 +48,11 @@ impl Node {
         }
     }
 
+    /// A node a layout makes, under an id of its own choosing.
+    pub(crate) fn with_id(node_type: NodeType, id: usize) -> Self {
+        Self { node_type, children: Vec::new(), id }
+    }
+
     pub fn add_child(&mut self, child: Node) {
         match &self.node_type {
             NodeType::Element { tag_name, .. } => {

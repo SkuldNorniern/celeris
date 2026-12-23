@@ -12,6 +12,8 @@ pub struct StyleEngine {
     user_action: std::cell::OnceCell<Vec<UserAction>>,
     /// The rules by what they can match, for the media last styled for.
     index: std::cell::RefCell<Option<(Media, std::rc::Rc<RuleIndex>)>>,
+    /// The style lists made with that index, so an element whose rules stay the same keeps its list.
+    lists: std::cell::RefCell<Shared>,
 }
 
 /// What `@media` conditions are checked against, in CSS pixels.
@@ -47,6 +49,18 @@ pub fn pseudo_key(id: usize, pseudo: Pseudo) -> usize {
         Pseudo::After => PSEUDO_FLAG | AFTER_FLAG,
         Pseudo::Marker => MARKER_FLAG,
     }
+}
+
+const TEXT_FLAG: usize = 1 << (usize::BITS - 4);
+
+/// The id of the text in the generated box with the cascade key `key`.
+pub fn generated_text_id(key: usize) -> usize {
+    key | TEXT_FLAG
+}
+
+/// The element a generated box belongs to; any other id is its own.
+pub fn host_of(id: usize) -> usize {
+    id & !(PSEUDO_FLAG | AFTER_FLAG | MARKER_FLAG | TEXT_FLAG)
 }
 
 /// Whether a cascade key belongs to a generated box.
@@ -193,6 +207,8 @@ struct Matching<'a> {
     index: &'a RuleIndex,
     rules: &'a [(&'a [Selector], &'a [Declaration])],
     sizes: &'a HashMap<usize, ContainerBox>,
+    /// The lists of earlier cascades.
+    lists: &'a Shared,
 }
 
 impl<'a> Matching<'a> {
@@ -654,7 +670,7 @@ fn keywords_of(property: &str) -> Option<&'static [&'static str]> {
 
 impl StyleEngine {
     pub fn new(stylesheet: StyleSheet) -> Self {
-        Self { stylesheet, user_action: std::cell::OnceCell::new(), index: Default::default() }
+        Self { stylesheet, user_action: std::cell::OnceCell::new(), index: Default::default(), lists: Default::default() }
     }
 
     /// Each element's own winning declarations (inheritance is the layout's
@@ -716,6 +732,7 @@ impl StyleEngine {
             log::info!(target: "profile", "cascade index: id={} class={} tag={} attribute={} other={}", ids, classes, tags, index.by_attribute.values().map(Vec::len).sum::<usize>(), index.other.len());
         }
         let index = std::rc::Rc::new(index);
+        self.lists.borrow_mut().clear();
         *self.index.borrow_mut() = Some((*media, std::rc::Rc::clone(&index)));
         index
     }
@@ -724,13 +741,20 @@ impl StyleEngine {
         let index = crate::script::profile::part(crate::script::profile::INDEX, || self.index(media));
         let mut rules = Vec::new();
         style_rules(&mut self.stylesheet.rules().iter(), &mut rules);
-        let matching = Matching { index: &index, rules: &rules, sizes };
-        let mut out = HashMap::new();
-        if parallel {
-            cascade_parallel(root, &matching, &mut out);
-        } else {
-            cascade_node(root, &mut Vec::new(), &Names::of(&[]), &matching, &mut Shared::default(), &mut out);
+        let mut lists = self.lists.borrow_mut();
+        // Inline styles that keep changing (an animation by script) leave lists behind.
+        if lists.len() > MAX_KEPT_LISTS {
+            lists.clear();
         }
+        let mut made = Shared::default();
+        let mut out = HashMap::new();
+        let matching = Matching { index: &index, rules: &rules, sizes, lists: &lists };
+        if parallel {
+            cascade_parallel(root, &matching, &mut made, &mut out);
+        } else {
+            cascade_node(root, &mut Vec::new(), &Names::of(&[]), &matching, &mut made, &mut out);
+        }
+        lists.extend(made);
         out
     }
 
@@ -869,6 +893,9 @@ fn in_order(winners: Winners<'_>) -> Arc<Vec<Declaration>> {
     Arc::new(own.into_iter().map(|(_, d)| d.clone()).collect())
 }
 
+/// The lists kept between cascades at most.
+const MAX_KEPT_LISTS: usize = 20_000;
+
 /// The styles worked out so far, by the rules matched and the `style` attribute: elements that
 /// match the same rules share one list.
 type Shared = HashMap<(Vec<usize>, Option<String>), Arc<Vec<Declaration>>>;
@@ -898,8 +925,7 @@ fn element_count(node: &Node, limit: usize) -> usize {
 /// parallel. The largest subtree is split (its root styled here, its children
 /// queued) until every unit is a small share of the document; workers then
 /// take whole units.
-fn cascade_parallel(root: &Node, index: &Matching<'_>, out: &mut Cascade) {
-    let mut shared = Shared::default();
+fn cascade_parallel(root: &Node, index: &Matching<'_>, shared: &mut Shared, out: &mut Cascade) {
     let mut sizes = HashMap::new();
     let total = subtree_sizes(root, &mut sizes);
     let target = (total / (crate::parallel::threads() * 8)).max(64);
@@ -910,7 +936,7 @@ fn cascade_parallel(root: &Node, index: &Matching<'_>, out: &mut Cascade) {
             break;
         }
         let (node, ancestors) = units.swap_remove(largest);
-        cascade_element(node, &ancestors, &Names::of(&ancestors), index, &mut shared, out);
+        cascade_element(node, &ancestors, &Names::of(&ancestors), index, shared, out);
         let mut path = ancestors;
         path.push(node);
         units.extend(
@@ -921,12 +947,13 @@ fn cascade_parallel(root: &Node, index: &Matching<'_>, out: &mut Cascade) {
         );
     }
     let styled = crate::parallel::map(&units, |(node, ancestors)| {
-        let mut part = HashMap::new();
-        cascade_node(node, &mut ancestors.clone(), &Names::of(ancestors), index, &mut Shared::default(), &mut part);
-        part
+        let (mut part, mut made) = (HashMap::new(), Shared::default());
+        cascade_node(node, &mut ancestors.clone(), &Names::of(ancestors), index, &mut made, &mut part);
+        (part, made)
     });
-    for part in styled {
+    for (part, made) in styled {
         out.extend(part);
+        shared.extend(made);
     }
 }
 
@@ -1005,12 +1032,18 @@ fn cascade_element(node: &Node, ancestors: &[&Node], names: &Names, matching: &M
     let key = |matched: &[&Candidate]| matched.iter().map(|c| std::ptr::from_ref::<Candidate>(c) as usize).collect::<Vec<_>>();
     for (pseudo, matched) in [Pseudo::Before, Pseudo::After, Pseudo::Marker].into_iter().zip(&boxes) {
         if matched.iter().any(|candidate| !matching.rule(candidate).1.is_empty()) {
-            let list = shared.entry((key(matched), None)).or_insert_with(|| in_order(won(matched)));
-            out.insert(pseudo_key(node.id(), pseudo), Arc::clone(list));
+            let key = (key(matched), None);
+            let list = matching.lists.get(&key).cloned().unwrap_or_else(|| Arc::clone(shared.entry(key).or_insert_with(|| in_order(won(matched)))));
+            out.insert(pseudo_key(node.id(), pseudo), list);
         }
     }
     let inline = node.get_attribute("style");
-    let list = shared.entry((key(&own), inline.map(str::to_string))).or_insert_with(|| {
+    let key = (key(&own), inline.map(str::to_string));
+    if let Some(list) = matching.lists.get(&key) {
+        out.insert(node.id(), Arc::clone(list));
+        return;
+    }
+    let list = shared.entry(key).or_insert_with(|| {
         let mut winners = won(&own);
         let Some(inline) = inline else { return in_order(winners) };
         let parsed = super::parser::CssParser::new(format!("* {{{inline}}}")).parse();

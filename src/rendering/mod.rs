@@ -543,6 +543,7 @@ pub struct LayoutService {
     unselectable: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// The horizontal scroll of each text field, kept between layouts.
     field_scrolls: std::cell::RefCell<HashMap<usize, f32>>,
+    kept: std::cell::RefCell<flow::Kept>,
     /// The page's own sheets, in document order.
     sheets: std::cell::RefCell<Vec<SheetEntry>>,
     /// The text of the stylesheet links inserted after load, by element.
@@ -645,6 +646,7 @@ impl LayoutService {
             field_caret: std::cell::Cell::new(None),
             unselectable: Default::default(),
             field_scrolls: std::cell::RefCell::new(HashMap::new()),
+            kept: Default::default(),
             sheets: std::cell::RefCell::new(Vec::new()),
             link_texts: std::cell::RefCell::new(std::collections::HashMap::new()),
             image_changes: std::cell::RefCell::new(Vec::new()),
@@ -708,10 +710,16 @@ impl LayoutService {
         let mut found = Vec::new();
         collect_sheet_nodes(&self.root.borrow(), &mut found);
         let previous = std::mem::take(&mut *self.sheets.borrow_mut());
+        let before: Vec<usize> = previous.iter().map(|entry| entry.owner).collect();
+        let mut previous: Vec<Option<SheetEntry>> = previous.into_iter().map(Some).collect();
+        let mut changed = found.len() != before.len();
         let mut next = Vec::new();
-        for (owner, key, is_style) in found {
-            match previous.iter().position(|entry| entry.owner == owner && entry.key == key) {
-                Some(index) => next.push(previous[index].clone()),
+        for (at, (owner, key, is_style)) in found.into_iter().enumerate() {
+            let same = |entry: &Option<SheetEntry>| entry.as_ref().is_some_and(|entry| entry.owner == owner && entry.key == key);
+            let known = previous.iter().position(same);
+            changed |= known != Some(at);
+            match known.and_then(|index| previous[index].take()) {
+                Some(entry) => next.push(entry),
                 None if is_style => next.push(SheetEntry { owner, rules: parse_css(&key), key }),
                 // A stylesheet link whose text arrived (inserted after load): its rules.
                 None => {
@@ -720,8 +728,6 @@ impl LayoutService {
                 }
             }
         }
-        let changed = next.len() != previous.len()
-            || next.iter().zip(previous.iter()).any(|(a, b)| a.owner != b.owner || a.key != b.key);
         *self.sheets.borrow_mut() = next;
         if changed {
             self.rebuild_styles();
@@ -963,6 +969,7 @@ impl LayoutService {
 
     pub fn set_measure(&self, measure: Arc<dyn TextMeasure>) {
         *self.measure.borrow_mut() = measure;
+        *self.kept.borrow_mut() = flow::Kept::default();
         self.mark_dirty();
     }
 
@@ -975,18 +982,19 @@ impl LayoutService {
         }
     }
 
-    pub fn relayout(&self) -> DisplayList {
+    pub fn relayout(&self) {
         let started = crate::script::profile::enabled().then(std::time::Instant::now);
         let mut view = flow::FieldView { caret: self.field_caret.get(), scrolls: self.field_scrolls.borrow().clone() };
-        let list = flow::with_field_view(&mut view, || self.relayout_now());
+        let mut kept = std::mem::take(&mut *self.kept.borrow_mut());
+        flow::with_field_view(&mut view, || flow::with_kept(&mut kept, || self.relayout_now()));
+        *self.kept.borrow_mut() = kept;
         *self.field_scrolls.borrow_mut() = view.scrolls;
         if let Some(started) = started {
             crate::script::profile::record(crate::script::profile::LAYOUT, started.elapsed());
         }
-        list
     }
 
-    fn relayout_now(&self) -> DisplayList {
+    fn relayout_now(&self) {
         self.refresh_sheets();
         let zoom = self.zoom.get();
         let (width, height) = self.viewport.get();
@@ -1022,13 +1030,12 @@ impl LayoutService {
         *self.element_index.borrow_mut() = index;
         *self.edges.borrow_mut() = std::mem::take(&mut list.edges);
         self.layouts.set(self.layouts.get() + 1);
-        *self.current.borrow_mut() = Some(list.clone());
+        *self.current.borrow_mut() = Some(list);
         *self.cascade.borrow_mut() = cascade;
         self.resolved.borrow_mut().clear();
         if let Some(after) = after {
             crate::script::profile::record(crate::script::profile::AFTER, after.elapsed());
         }
-        list
     }
 
     /// The value of a property the page declares for an element (its cascaded

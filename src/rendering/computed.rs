@@ -274,6 +274,8 @@ pub enum LineHeight {
 
 #[derive(Clone, Debug)]
 pub struct Style {
+    /// Names this style: two styles with the same stamp are the same (0: made by layout itself).
+    pub stamp: u64,
     pub display: Display,
     pub position: Position,
     pub inset: [Len; 4],
@@ -455,6 +457,7 @@ impl Style {
     /// The style of the root's parent: initial values.
     pub fn initial() -> Self {
         Style {
+            stamp: 0,
             display: Display::Inline,
             position: Position::Static,
             inset: [Len::Auto; 4],
