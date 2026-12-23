@@ -63,7 +63,6 @@ fn invalid_receivers_and_arguments_throw_without_mutating() {
         "element.setAttribute.call({}, 'id', 'wrong')",
         "element.getAttribute.call(document, 'id')",
         "element.setAttribute('id')",
-        "element.setAttribute('id', {})",
         "element.setAttribute('id', Symbol('x'))",
     ] {
         engine

@@ -1838,8 +1838,11 @@ fn string_value(value: &Value) -> Result<String, Value> {
         Value::Undefined | Value::Null | Value::Bool(_) | Value::Int(_) | Value::Number(_) | Value::BigInt(_) | Value::String(_) => {
             Ok(value.to_string())
         }
-        // Full ToPrimitive must invoke JS and is intentionally still unsupported.
-        _ => Err(type_error("DOM string conversion requires a primitive value")),
+        // Converting an object may run script: the engine does it and calls again.
+        _ => {
+            liora::host::want_text(value);
+            Err(type_error("DOM string conversion requires a primitive value"))
+        }
     }
 }
 
