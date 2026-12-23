@@ -423,9 +423,15 @@ pub(super) fn parse_inline_style(text: &str) -> Vec<(String, String)> {
             let (name, value) = declaration.split_once(':')?;
             let name = name.trim().to_ascii_lowercase();
             let value = value.trim();
-            (!name.is_empty() && !value.is_empty()).then(|| (name, value.to_string()))
+            (!name.is_empty() && !value.is_empty()).then(|| (name, style_value(value)))
         })
         .collect()
+}
+
+/// A value as styles give it back: a number has its leading zero.
+pub(super) fn style_value(value: &str) -> String {
+    let bare = value.strip_prefix('.').is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+    if bare { format!("0{value}") } else { value.to_string() }
 }
 
 pub(super) fn serialize_inline_style(declarations: &[(String, String)]) -> String {

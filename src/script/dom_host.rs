@@ -1673,9 +1673,7 @@ impl DocumentHost {
             declarations.retain(|(n, _)| *n != name);
             let value = value.trim();
             if !value.is_empty() {
-                // A number is written with its leading zero.
-                let bare = value.starts_with('.') && value[1..].bytes().all(|b| b.is_ascii_digit()) && value.len() > 1;
-                declarations.push((name, if bare { format!("0{value}") } else { value.to_string() }));
+                declarations.push((name, dom_tree::style_value(value)));
             }
         };
         // A value without its `!important`.
