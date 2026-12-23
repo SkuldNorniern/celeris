@@ -15,6 +15,8 @@ pub struct StyleEngine {
 pub struct Media {
     pub width: f32,
     pub height: f32,
+    /// The colour scheme the page prefers is dark.
+    pub dark: bool,
 }
 
 /// Each element's own winning declarations, keyed by node ID, in cascade
@@ -243,7 +245,7 @@ fn media_feature(feature: &str, media: &Media) -> bool {
         "min-height" => px(value).is_some_and(|v| media.height >= v),
         "max-height" => px(value).is_some_and(|v| media.height <= v),
         "orientation" => (value == "landscape") == (media.width >= media.height),
-        "prefers-color-scheme" => value == "light",
+        "prefers-color-scheme" => value == if media.dark { "dark" } else { "light" },
         "prefers-reduced-motion" | "prefers-contrast" | "forced-colors" | "inverted-colors" => {
             value == "no-preference" || value == "none"
         }
@@ -1184,6 +1186,16 @@ fn attribute_value_matches(actual: &str, value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_colour_scheme_media_feature_follows_the_flag() {
+        let light = Media { width: 800.0, height: 600.0, dark: false };
+        let dark = Media { dark: true, ..light };
+        assert!(media_matches("(prefers-color-scheme: light)", &light));
+        assert!(!media_matches("(prefers-color-scheme: dark)", &light));
+        assert!(media_matches("(prefers-color-scheme: dark)", &dark));
+        assert!(!media_matches("(prefers-color-scheme: light)", &dark));
+    }
+
     use super::*;
     use crate::css::Value;
 
@@ -1276,7 +1288,7 @@ mod pseudo_tests {
         let dom = crate::html::parser::Parser::new(html.into()).parse();
         let root = dom.root().expect("root").clone();
         let sheet = crate::css::parser::CssParser::new(css.into()).parse();
-        let cascade = StyleEngine::new(sheet).cascade(&root, &Media { width: 800.0, height: 600.0 });
+        let cascade = StyleEngine::new(sheet).cascade(&root, &Media { width: 800.0, height: 600.0, dark: false });
         let mut out = Vec::new();
         fn walk(node: &Node, cascade: &Cascade, out: &mut Vec<String>) {
             if cascade.get(&node.id()).is_some_and(|d| d.iter().any(|d| d.property == "color")) {
@@ -1308,7 +1320,7 @@ mod pseudo_tests {
         )
         .parse();
         let engine = StyleEngine::new(sheet);
-        let media = Media { width: 800.0, height: 600.0 };
+        let media = Media { width: 800.0, height: 600.0, dark: false };
         let serial = engine.cascade_with(&root, &media, false, &HashMap::new());
         let parallel = engine.cascade_with(&root, &media, true, &HashMap::new());
         assert!(serial.len() > 2000);

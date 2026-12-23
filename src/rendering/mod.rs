@@ -310,7 +310,7 @@ impl Renderer {
         frames: &flow::Frames,
     ) -> DisplayList {
         let viewport = (self.layout_engine.viewport_width(), self.layout_engine.viewport_height());
-        layout_page(root, styles, images, frames, self.layout_engine.measure(), viewport, &HashMap::new(), &HashMap::new()).0
+        layout_page(root, styles, images, frames, self.layout_engine.measure(), viewport, false, &HashMap::new(), &HashMap::new()).0
     }
 
     /// The text measure layout uses, shared so a layout service can lay out with it too.
@@ -369,11 +369,12 @@ pub fn layout_page(
     frames: &flow::Frames,
     measure: &dyn TextMeasure,
     (width, height): (u32, u32),
+    dark: bool,
     scrolls: &HashMap<usize, f32>,
     sizes: &HashMap<usize, crate::css::container::ContainerBox>,
 ) -> (DisplayList, crate::css::style::Cascade) {
     let viewport = computed::Viewport { width: width as f32, height: height as f32 };
-    let media = crate::css::style::Media { width: viewport.width, height: viewport.height };
+    let media = crate::css::style::Media { width: viewport.width, height: viewport.height, dark };
     let composed = shadow::compose(root);
     let root: &crate::dom::Node = &composed;
     let cascading = crate::script::profile::enabled().then(std::time::Instant::now);
@@ -413,6 +414,8 @@ pub struct LayoutService {
     scroll: std::cell::Cell<(f32, f32)>,
     /// The page zoom: layout runs at the viewport divided by this, and the display list is scaled by it.
     zoom: std::cell::Cell<f32>,
+    /// Whether the page prefers a dark colour scheme.
+    dark: std::cell::Cell<bool>,
     /// The rules adopted sheets add, after the page's own.
     adopted: std::cell::RefCell<Vec<crate::css::rules::Rule>>,
     /// The border box of each element in the current layout (the union of its fragments).
@@ -498,6 +501,7 @@ impl LayoutService {
             link_texts: std::cell::RefCell::new(std::collections::HashMap::new()),
             scroll: std::cell::Cell::new((0.0, 0.0)),
             zoom: std::cell::Cell::new(1.0),
+            dark: std::cell::Cell::new(false),
             adopted: std::cell::RefCell::new(Vec::new()),
             element_index: std::cell::RefCell::new(HashMap::new()),
             style_fresh: std::cell::Cell::new(false),
@@ -691,6 +695,14 @@ impl LayoutService {
         self.zoom.get()
     }
 
+    /// Sets whether the page prefers a dark colour scheme. Styles match again at the next read.
+    pub fn set_dark(&self, dark: bool) {
+        if self.dark.get() != dark {
+            self.dark.set(dark);
+            self.mark_dirty();
+        }
+    }
+
     pub fn set_viewport(&self, width: u32, height: u32) {
         self.viewport.set((width, height));
         self.mark_dirty();
@@ -735,7 +747,7 @@ impl LayoutService {
             let frames = self.frames.borrow();
             let measure = self.measure.borrow().clone();
             let scrolls = self.scrolls.borrow();
-            layout_page(&root, &styles, &images, &frames, measure.as_ref(), css_viewport, &scrolls, sizes)
+            layout_page(&root, &styles, &images, &frames, measure.as_ref(), css_viewport, self.dark.get(), &scrolls, sizes)
         };
         let mut sizes = HashMap::new();
         let (mut list, mut cascade) = layout_with(&sizes);
@@ -795,7 +807,7 @@ impl LayoutService {
         let zoom = self.zoom.get();
         let (width, height) = self.viewport.get();
         let css_viewport = ((width as f32 / zoom).round() as u32, (height as f32 / zoom).round() as u32);
-        let media = crate::css::style::Media { width: css_viewport.0 as f32, height: css_viewport.1 as f32 };
+        let media = crate::css::style::Media { width: css_viewport.0 as f32, height: css_viewport.1 as f32, dark: self.dark.get() };
         let cascade = {
             let root = self.root.borrow();
             let composed = shadow::compose(&root);

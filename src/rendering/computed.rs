@@ -2226,7 +2226,7 @@ mod tests {
         let dom = crate::html::parser::Parser::new(html.into()).parse();
         let root = dom.root().expect("root").clone();
         let sheet = crate::css::parser::CssParser::new(css.into()).parse();
-        let cascade = crate::css::style::StyleEngine::new(sheet).cascade(&root, &crate::css::style::Media { width: 1000.0, height: 800.0 });
+        let cascade = crate::css::style::StyleEngine::new(sheet).cascade(&root, &crate::css::style::Media { width: 1000.0, height: 800.0, dark: false });
         fn find<'a>(node: &'a Node, id: &str) -> Option<Vec<&'a Node>> {
             if node.get_attribute("id") == Some(id) {
                 return Some(vec![node]);

@@ -2898,7 +2898,7 @@ mod tests {
         }
         walk(&root, &mut ids);
         let sheet = crate::css::parser::CssParser::new(css.into()).parse();
-        let cascade = StyleEngine::new(sheet).cascade(&root, &Media { width, height: 600.0 });
+        let cascade = StyleEngine::new(sheet).cascade(&root, &Media { width, height: 600.0, dark: false });
         let list = layout(&root, &cascade, &Fixed, Viewport { width, height: 600.0 }, &ImageSizes::new(), &Frames::new(), &Default::default());
         (list, ids)
     }
@@ -3019,7 +3019,7 @@ mod tests {
             sheet.add_rule(rule.clone());
         }
         let viewport = Viewport { width, height: 600.0 };
-        let cascade = StyleEngine::new(sheet).cascade(&root, &Media { width, height: 600.0 });
+        let cascade = StyleEngine::new(sheet).cascade(&root, &Media { width, height: 600.0, dark: false });
         layout(&root, &cascade, &Fixed, viewport, &ImageSizes::new(), &Frames::new(), &Default::default()).items().to_vec()
     }
 

@@ -79,6 +79,8 @@ pub struct Browser {
     page: Option<Page>,
     viewport: (u32, u32),
     zoom: f32,
+    /// Whether the page prefers a dark colour scheme.
+    dark: bool,
     /// Where the held primary press began: a drag from it extends the selection.
     pressing: Option<(f32, f32)>,
     /// The held press has moved far enough to be a drag, not a click.
@@ -301,6 +303,7 @@ impl Browser {
             page: None,
             viewport: (1280, 800),
             zoom: 1.0,
+            dark: false,
             pressing: None,
             dragging: false,
             select_popup: None,
@@ -356,6 +359,14 @@ impl Browser {
     /// The page zoom factor.
     pub fn zoom(&self) -> f32 {
         self.zoom
+    }
+
+    /// Tells the page whether the user prefers a dark colour scheme, for `prefers-color-scheme`.
+    pub fn set_prefers_dark(&mut self, dark: bool) {
+        self.dark = dark;
+        if let Some(page) = self.page.as_ref() {
+            page.layout.set_dark(dark);
+        }
     }
 
     /// Stops page bytecode at interpreter checkpoints when the host sets the
@@ -1447,6 +1458,7 @@ impl Browser {
             self.viewport,
         );
         layout.set_zoom(self.zoom);
+        layout.set_dark(self.dark);
         self.script.set_layout_service(std::rc::Rc::clone(&layout));
         if self.config.enable_javascript {
             self.script.begin_page();
