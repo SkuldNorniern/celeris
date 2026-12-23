@@ -33,12 +33,34 @@ struct Open {
     parent: Option<usize>,
 }
 
+/// Whether the text of a doctype asks for quirks mode.
+fn old_doctype(text: &str) -> bool {
+    let text = text.trim().to_ascii_lowercase();
+    let text = text.trim_start_matches("<!").trim_start_matches("doctype").trim_start();
+    let Some(rest) = text.strip_prefix("html").filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace)) else { return true };
+    let mut quoted = rest.split(['"', '\'']).skip(1).step_by(2);
+    if !rest.trim_start().starts_with("public") {
+        return false;
+    }
+    let (public, system) = (quoted.next().unwrap_or_default(), quoted.next());
+    let loose = ["-//w3c//dtd html 4.01 transitional//", "-//w3c//dtd html 4.01 frameset//"].iter().any(|id| public.starts_with(id));
+    if loose {
+        return system.is_none();
+    }
+    ["-//ietf//", "-//w3c//dtd html 3", "-//w3c//dtd html 4.0 ", "-//w3c//dtd w3 html", "-//w3o//", "-//netscape", "-//microsoft"]
+        .iter()
+        .any(|id| public.starts_with(id))
+        && public != "-//w3c//dtd html 4.0//en"
+}
+
 pub struct Parser {
     tokenizer: Tokenizer,
     stack: Vec<Open>,
     /// Inline elements a block's end closed too early; they open again before the next content.
     reopen: Vec<Node>,
     fragment: bool,
+    /// No doctype, or an old one: the page is laid out by the rules browsers had then.
+    quirks: bool,
 }
 
 impl Parser {
@@ -50,6 +72,7 @@ impl Parser {
             stack: vec![Open { node: document, name: String::from("#document"), parent: None }],
             reopen: Vec::new(),
             fragment: false,
+            quirks: true,
         }
     }
 
@@ -86,7 +109,13 @@ impl Parser {
                 Token::Text(text) | Token::CData(text) | Token::CharacterReference(text) => self.text(text),
                 Token::EntityReference(entity) => self.text(super::entities::decode_html_entities(&format!("&{entity}"))),
                 Token::Comment(text) => self.insert(Node::new(NodeType::Comment(text))),
-                Token::Doctype { .. } | Token::ProcessingInstruction { .. } => {}
+                Token::Doctype { name, .. } => {
+                    // Only a doctype ahead of everything counts.
+                    if self.stack.len() == 1 && !self.current_has_element() {
+                        self.quirks = old_doctype(name.as_deref().unwrap_or_default());
+                    }
+                }
+                Token::ProcessingInstruction { .. } => {}
             }
         }
         if !self.fragment {
@@ -95,6 +124,15 @@ impl Parser {
         while self.stack.len() > 1 {
             self.pop();
         }
+    }
+
+    /// Whether the parsed page is in quirks mode.
+    pub fn quirks(&self) -> bool {
+        self.quirks
+    }
+
+    fn current_has_element(&self) -> bool {
+        self.stack.last().is_some_and(|open| open.node.children().iter().any(|n| matches!(n.node_type(), NodeType::Element { .. })))
     }
 
     fn current(&self) -> &str {
@@ -530,6 +568,22 @@ mod tests {
         for child in node.children() {
             tags(child, out);
         }
+    }
+
+    #[test]
+    fn old_doctypes_ask_for_quirks_mode() {
+        let quirks = |html: &str| {
+            let mut parser = Parser::new(html.into());
+            parser.parse();
+            parser.quirks()
+        };
+        assert!(quirks("<html><body>x</body></html>"));
+        assert!(quirks("<p>x</p><!DOCTYPE html>"));
+        assert!(quirks("<!DOCTYPE HTML PUBLIC '-//W3C//DTD HTML 4.01 Transitional//EN'><p>x"));
+        assert!(quirks("<!DOCTYPE HTML PUBLIC '-//W3C//DTD HTML 3.2 Final//EN'><p>x"));
+        assert!(!quirks("<!-- note --><!doctype html><p>x"));
+        assert!(!quirks("<!DOCTYPE HTML PUBLIC '-//W3C//DTD HTML 4.01 Transitional//EN' 'http://www.w3.org/TR/html4/loose.dtd'><p>x"));
+        assert!(!quirks("<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd'><p>x"));
     }
 
     #[test]

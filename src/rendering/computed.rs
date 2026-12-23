@@ -417,6 +417,23 @@ thread_local! {
     static REM: std::cell::Cell<f32> = const { std::cell::Cell::new(ROOT_FONT) };
 }
 
+thread_local! {
+    /// Whether the page this thread lays out is in quirks mode.
+    static QUIRKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `work` for a page that is in quirks mode or not.
+pub(super) fn with_quirks<T>(quirks: bool, work: impl FnOnce() -> T) -> T {
+    let before = QUIRKS.with(|q| q.replace(quirks));
+    let out = work();
+    QUIRKS.with(|q| q.set(before));
+    out
+}
+
+pub(super) fn quirks() -> bool {
+    QUIRKS.with(std::cell::Cell::get)
+}
+
 /// Sets what `rem` counts: the root element's font size, or its initial value for `None`.
 pub(super) fn set_rem(size: Option<f32>) {
     REM.with(|rem| rem.set(size.unwrap_or(ROOT_FONT)));
@@ -1973,6 +1990,17 @@ fn presentational_hints(tag: &str, node: &Node, style: &mut Style, parent: &Styl
     }
     if let Some(color) = attr("bgcolor").and_then(|c| html_color(c)) {
         style.background = Some(color);
+    }
+    if tag == "table" && quirks() {
+        // An old page's table does not take these from around it.
+        style.align = Align::Start;
+        style.center_blocks = false;
+        style.font_size = ROOT_FONT;
+        style.weight = 400;
+        style.italic = false;
+        style.line_height = LineHeight::Normal;
+        style.pre = false;
+        style.nowrap = false;
     }
     match attr("align").map(|a| a.to_ascii_lowercase()).as_deref() {
         Some("center") | Some("middle") if tag != "img" => {

@@ -1444,6 +1444,7 @@ impl Browser {
         let mut parser = html::parser::Parser::new(html_content);
         parser.set_scripting(cfg!(any(feature = "liora", feature = "legacy-js")));
         let dom = parser.parse();
+        let quirks = parser.quirks() && url != "about:srcdoc";
 
         let dom_root = dom.root().ok_or("No root node found")?;
         self.title = self
@@ -1506,6 +1507,7 @@ impl Browser {
             self.viewport,
         );
         layout.set_zoom(self.zoom);
+        layout.set_quirks(quirks);
         layout.set_dark(self.dark);
         self.script.set_layout_service(std::rc::Rc::clone(&layout));
         // Scripts see the styled page, as they wait for the sheets before them in a browser.
@@ -1516,6 +1518,9 @@ impl Browser {
             self.script.set_page(url, self.css_viewport());
             self.script.run_host_call(&format!("window.__celeris_prefers_dark = {};", self.dark));
             self.script.bind_document(Rc::clone(&shared_dom_root));
+            if quirks {
+                self.script.run_host_call("document.compatMode = 'BackCompat';");
+            }
 
             let scripts = page_scripts(&shared_dom_root.borrow());
             self.run_page_scripts(scripts, base_uri.as_ref(), &mut prefetch).await;

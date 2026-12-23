@@ -2191,8 +2191,9 @@ impl<'a> Context<'a> {
         let mut first_baseline = None;
         let strut = Strut::of(parent);
         for line in lines {
-            let mut ascent = strut.ascent;
-            let mut descent = strut.descent;
+            // An old page's line is only as high as what is in it.
+            let bare = computed::quirks() && line.placed.iter().any(|(i, _)| matches!(atoms[*i], Atom::Word { .. } | Atom::Box { .. }));
+            let (mut ascent, mut descent) = if bare { (f32::MIN, f32::MIN) } else { (strut.ascent, strut.descent) };
             // Boxes aligned to the line's top or bottom only make it taller.
             let mut tallest = 0.0f32;
             for &(i, _) in &line.placed {
@@ -2222,6 +2223,9 @@ impl<'a> Context<'a> {
             }
             if line.placed.is_empty() && !line.forced {
                 continue;
+            }
+            if ascent == f32::MIN {
+                (ascent, descent) = (0.0, 0.0);
             }
             let height = (ascent + descent).max(tallest);
             let baseline = y + ascent;
@@ -3599,13 +3603,13 @@ impl<'a> Context<'a> {
                     let down = (h - l.frag.h) / 2.0;
                     shift_contents(&mut l.frag, down);
                 }
+                if let Some(clip) = &mut l.frag.clip {
+                    clip[3] += h - l.frag.h;
+                }
                 l.frag.h = h;
                 l.frag.decoration.clear();
                 self.decorate(&mut l.frag, &cell.style);
             }
-                if let Some(clip) = &mut l.frag.clip {
-                    clip[3] += h - l.frag.h;
-                }
             // The table's baseline is its first row's: a cell on the baseline, else the lowest content edge.
             if cell.row == 0 {
                 if cell.style.vertical_middle {
@@ -4589,6 +4593,21 @@ mod tests {
             _ => None,
         });
         assert_eq!(link, Some(("/next".to_string(), 0.0, 0.0, 200.0, 40.0)));
+    }
+
+    #[test]
+    fn a_table_of_an_old_page_does_not_centre_its_text() {
+        let left = |quirks: bool| {
+            let items = computed::with_quirks(quirks, || render("<center><table width='300'><tr><td>a</td></tr></table></center>", "body { margin: 0 }", 400.0));
+            items.iter().find_map(|i| if let DisplayItem::Text { x, .. } = i { Some(*x) } else { None }).expect("text")
+        };
+        assert!(left(true) + 100.0 < left(false), "{} {}", left(true), left(false));
+    }
+
+    #[test]
+    fn a_cell_made_taller_by_its_row_clips_at_its_new_height() {
+        let items = render("<table><tr><td id='a' style='overflow:hidden'>a</td><td style='height:80px'>b</td></tr></table>", "body { margin: 0 } td { padding: 0 }", 400.0);
+        assert!(items.iter().any(|i| matches!(i, DisplayItem::Clip { height, .. } if *height == 80.0)), "{items:?}");
     }
 
     #[test]

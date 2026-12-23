@@ -552,6 +552,8 @@ pub struct LayoutService {
     layouts: std::cell::Cell<u64>,
     /// The page zoom: layout runs at the viewport divided by this, and the display list is scaled by it.
     zoom: std::cell::Cell<f32>,
+    /// The page has no doctype or an old one.
+    quirks: std::cell::Cell<bool>,
     /// Whether the page prefers a dark colour scheme.
     dark: std::cell::Cell<bool>,
     /// The rules adopted sheets add, after the page's own.
@@ -644,6 +646,7 @@ impl LayoutService {
             edges: std::cell::RefCell::new(HashMap::new()),
             layouts: std::cell::Cell::new(0),
             zoom: std::cell::Cell::new(1.0),
+            quirks: std::cell::Cell::new(false),
             dark: std::cell::Cell::new(false),
             adopted: std::cell::RefCell::new(Vec::new()),
             element_index: Default::default(),
@@ -926,6 +929,12 @@ impl LayoutService {
         self.mark_dirty();
     }
 
+    /// Lays the page out by the rules old pages count on.
+    pub fn set_quirks(&self, quirks: bool) {
+        self.quirks.set(quirks);
+        self.mark_dirty();
+    }
+
     /// The page zoom factor (1.0 unless set).
     pub fn zoom(&self) -> f32 {
         self.zoom.get()
@@ -983,7 +992,9 @@ impl LayoutService {
             let frames = self.frames.borrow();
             let measure = self.measure.borrow().clone();
             let scrolls = self.scrolls.borrow();
-            layout_page(&root, &styles, &images, &frames, measure.as_ref(), css_viewport, self.dark.get(), &scrolls, &mut sizes)
+            computed::with_quirks(self.quirks.get(), || {
+                layout_page(&root, &styles, &images, &frames, measure.as_ref(), css_viewport, self.dark.get(), &scrolls, &mut sizes)
+            })
         };
         let mut list = if zoom == 1.0 { list } else { list.scaled(zoom) };
         let ignored = inheriting_none(&self.root.borrow(), &cascade, &["pointer-events"], &[]);
