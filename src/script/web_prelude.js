@@ -1816,6 +1816,9 @@
   // load or error event fires. Module scripts are not run: they fire error.
   var insertedQueue = [];
   var insertedWaiting = {};
+  window.__celeris_inserted_left = function () { return Object.keys(insertedWaiting).length; };
+  // While a page loads in steps, what its scripts insert is loaded at once too.
+  function insertedLive() { return document.readyState === 'complete' || window.__celeris_live_load === true; }
   function insertedFlush() {
     var blocked = false;
     for (var i = 0; i < insertedQueue.length; i++) {
@@ -1977,11 +1980,11 @@
     var tag = child.tagName ? child.tagName.toUpperCase() : '';
     if (tag === 'LINK') {
       var rel = (child.getAttribute('rel') || '').toLowerCase().split(/\s+/);
-      if (rel.indexOf('stylesheet') >= 0) { if (document.readyState === 'complete') insertedLink(child); }
+      if (rel.indexOf('stylesheet') >= 0) { if (insertedLive()) insertedLink(child); }
       else insertedOtherLink(child);
       return;
     }
-    if (document.readyState !== 'complete') return;
+    if (!insertedLive()) return;
     if (tag === 'SCRIPT') insertedScript(child);
   }
   var appendToNode = nodeProto.appendChild;

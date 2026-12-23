@@ -282,8 +282,12 @@ pub fn default_engine() -> Box<dyn ScriptEngine> {
     }
 }
 
+/// The document's own scripts have run, and everything it needs is loaded.
+pub(crate) const INTERACTIVE: &str = "document.readyState = 'interactive'; __celeris_fire(document, 'DOMContentLoaded', true);";
+pub(crate) const COMPLETE: &str = "document.readyState = 'complete'; __celeris_fire(window, 'load', false);";
+
 /// Drops terminal colour codes from engine error text.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
@@ -377,8 +381,8 @@ mod liora_engine {
     /// The document finished parsing and its scripts ran: the load events
     /// fire as separate tasks, so microtasks queued by one run before the next.
     const LOADED: [&str; 2] = [
-        "document.readyState = 'interactive'; __celeris_fire(document, 'DOMContentLoaded', true);",
-        "document.readyState = 'complete'; __celeris_fire(window, 'load', false);",
+        super::INTERACTIVE,
+        super::COMPLETE,
     ];
 
     /// One timer task: the earliest timer due within the delay runs; the

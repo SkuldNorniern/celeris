@@ -12,10 +12,12 @@ pub mod logger;
 mod networking;
 pub mod parallel;
 mod prefetch;
+mod loading;
 pub mod rendering;
 pub mod storage;
 pub mod url;
 
+pub use loading::Loading;
 pub use script::{PageRequest, SelectOptionInfo};
 #[cfg(feature = "legacy-js")]
 mod javascript;
@@ -1438,6 +1440,40 @@ impl Browser {
     /// Relative resources resolve against `base_url`. Useful for deterministic
     /// embedders and fixtures without fetching the main document.
     pub async fn load_html(&mut self, source: &str, base_url: &str) -> Result<(rendering::DisplayList, String), Box<dyn Error>> {
+        let mut loading = self.begin(source, base_url).await?;
+        let shared_dom_root = std::rc::Rc::clone(&loading.root);
+        let base_uri = loading.base_uri.clone();
+        let layout = std::rc::Rc::clone(&loading.layout);
+        if self.config.enable_javascript {
+            self.import_map = base_uri.as_ref().map(|base| import_map::ImportMap::of(&shared_dom_root.borrow(), base)).unwrap_or_default();
+            for script in std::mem::take(&mut loading.scripts) {
+                self.run_page_script(script, base_uri.as_ref(), &mut loading.prefetch).await;
+            }
+            if let Err(e) = self.script.dom_content_loaded() {
+                log::warn!(target: "javascript", "Error firing DOMContentLoaded: {}", e);
+            }
+            self.run_inserted_scripts(&shared_dom_root, base_uri.as_ref(), &mut loading.prefetch).await;
+            self.script.run_tasks();
+        }
+        self.scroll_to_fragment(&loading);
+
+        // The sheets that scripts added or changed.
+        let sheets = self.load_stylesheets(&shared_dom_root.borrow(), base_uri.as_ref(), &mut loading.prefetch, &layout.sheets()).await;
+        log::info!(target: "browser", "Loaded stylesheets with {} rules", sheets.iter().map(|s| s.rules.len()).sum::<usize>());
+        layout.set_sheets(sheets);
+        layout.mark_dirty();
+        self.show_page(&loading);
+        drop(loading);
+        self.queue_favicon();
+        self.load_frames().await;
+        let display_list = self.reflow().ok_or("No loaded document")?;
+        self.renderer.paint(&display_list)?;
+        let root = shared_dom_root.borrow();
+        Ok((display_list, self.extract_text_content(&root)))
+    }
+
+    /// Parses a document, loads its style sheets and lays it out, with none of its scripts run.
+    async fn begin(&mut self, source: &str, base_url: &str) -> Result<loading::Loading, Box<dyn Error>> {
         let url = base_url;
         // Use the full HTML content as-is - the parser should handle DOCTYPE, comments, etc.
         let html_content = source.to_string();
@@ -1529,74 +1565,8 @@ impl Browser {
             if quirks {
                 self.script.run_host_call("document.compatMode = 'BackCompat';");
             }
-
-            let scripts = page_scripts(&shared_dom_root.borrow());
-            self.import_map = base_uri.as_ref().map(|base| import_map::ImportMap::of(&shared_dom_root.borrow(), base)).unwrap_or_default();
-            self.run_page_scripts(scripts, base_uri.as_ref(), &mut prefetch).await;
-            if let Err(e) = self.script.dom_content_loaded() {
-                log::warn!(target: "javascript", "Error firing DOMContentLoaded: {}", e);
-            }
-            self.run_inserted_scripts(&shared_dom_root, base_uri.as_ref(), &mut prefetch).await;
-            self.script.run_tasks();
         }
-
-        // A URL with a fragment opens at the element of that id, as a browser does.
-        let fragment = url::Url::parse(url).ok().and_then(|u| u.fragment().map(str::to_string));
-        if let Some(fragment) = fragment.filter(|f| !f.is_empty()) {
-            let target = element_with_id(&shared_dom_root.borrow(), &fragment).map(|n| n.id());
-            if let Some([_, top, _, _]) = target.and_then(|id| layout.element_box(id)) {
-                layout.set_scroll(0.0, top);
-            }
-        }
-
-        // Use the shared DOM root for rendering (may have been modified by JS)
-        let root = shared_dom_root.borrow();
-        
-
-        // Add debug information about the root node
-        log::trace!(target: "browser", "DOM Root Node Info - Tag: {:?}, Children count: {}", root.node_type(), root.children().len());
-
-        // Print first level children
-        for (i, child) in root.children().iter().enumerate() {
-            log::trace!(target: "browser", "Child {}: {:?}", i, child.node_type());
-        }
-
-        // Continue with DOM structure printing
-        log::trace!(target: "browser", "Parsed DOM Structure:");
-        self.print_dom_structure(&*root, 0);
-
-        debug!(target: "browser", "Found root node with {} children", root.children().len());
-
-        // The sheets that scripts added or changed.
-        let sheets = self.load_stylesheets(&root, base_uri.as_ref(), &mut prefetch, &layout.sheets()).await;
-        drop(prefetch);
-        log::info!(target: "browser", "Loaded stylesheets with {} rules", sheets.iter().map(|s| s.rules.len()).sum::<usize>());
-        drop(root);
-        layout.set_sheets(sheets);
-        layout.mark_dirty();
-        self.motion_animations.clear();
-        self.motion_transitions.clear();
-        self.page = Some(Page {
-            root: std::rc::Rc::clone(&shared_dom_root),
-            base_url,
-            url: url.to_string(),
-            images: Default::default(),
-            told: (0, (0.0, 0.0)),
-            requests: Vec::new(),
-            layout,
-            child_frames: std::collections::HashMap::new(),
-        });
-        self.queue_favicon();
-        self.load_frames().await;
-        let display_list = self.reflow().ok_or("No loaded document")?;
-        self.renderer.paint(&display_list)?;
-
-        // Print text content (trace level)
-        log::trace!(target: "browser", "Page Content:");
-        let root = shared_dom_root.borrow();
-        self.extract_content(&root);
-
-        Ok((display_list, self.extract_text_content(&root)))
+        Ok(loading::Loading::new(shared_dom_root, layout, url.to_string(), base_url, base_uri, prefetch, self.config.enable_javascript))
     }
     
     /// Execute a classic script against the retained page. Call `reflow` after
@@ -1762,66 +1732,65 @@ impl Browser {
         }
     }
 
-    /// Runs the page's scripts: in document order, then the deferred ones.
-    async fn run_page_scripts(
-        &mut self,
-        scripts: Vec<PageScript>,
-        base_uri: Option<&crate::networking::Uri>,
-        prefetch: &mut prefetch::Prefetch,
-    ) {
-        let (now, later): (Vec<_>, Vec<_>) = scripts.into_iter().partition(|s| !s.deferred());
-        for script in now.into_iter().chain(later) {
-            debug!(target: "browser", "Script start: {}", match &script {
-                PageScript::Inline { label, .. } => label.clone(),
-                PageScript::External { src, deferred, .. } => format!("external {src} (deferred: {deferred})"),
-                PageScript::Module { label, src, .. } => format!("{label} {}", src.as_deref().unwrap_or("inline")),
-            });
-            match script {
-                PageScript::Inline { source, node, label } => {
-                    debug!(target: "browser", "Executing {label}");
-                    self.script.set_current_script(Some(node));
-                    if let Err(e) = self.script.run_script(&source, &label) {
-                        log::warn!(target: "javascript", "Inline script error: {}", e);
-                        self.report_script_error(&e);
-                    }
-                }
-                PageScript::External { src, node, .. } => {
-                    let Some(base_uri) = base_uri else {
-                        continue;
-                    };
-                    self.script.set_current_script(Some(node));
-                    let ran = self.run_external_script(&src, base_uri, prefetch).await;
-                    // `load` (or `error`) follows the script's execution, before the next script runs.
-                    self.script.set_current_script(None);
-                    self.script.fire_event(node, if ran { "load" } else { "error" });
-                }
-                PageScript::Module { src, source, label, .. } => {
-                    let Some(base_uri) = base_uri else {
-                        continue;
-                    };
-                    // `document.currentScript` is null in module code.
-                    self.run_module_script(src.as_deref(), source, &label, base_uri, prefetch).await;
+    /// Runs one of the document's scripts.
+    async fn run_page_script(&mut self, script: PageScript, base_uri: Option<&crate::networking::Uri>, prefetch: &mut prefetch::Prefetch) {
+        debug!(target: "browser", "Script start: {}", match &script {
+            PageScript::Inline { label, .. } => label.clone(),
+            PageScript::External { src, deferred, .. } => format!("external {src} (deferred: {deferred})"),
+            PageScript::Module { label, src, .. } => format!("{label} {}", src.as_deref().unwrap_or("inline")),
+        });
+        match script {
+            PageScript::Inline { source, node, label } => {
+                debug!(target: "browser", "Executing {label}");
+                self.script.set_current_script(Some(node));
+                if let Err(e) = self.script.run_script(&source, &label) {
+                    log::warn!(target: "javascript", "Inline script error: {}", e);
+                    self.report_script_error(&e);
                 }
             }
-            self.script.set_current_script(None);
+            PageScript::External { src, node, .. } => {
+                let Some(base_uri) = base_uri else { return };
+                self.script.set_current_script(Some(node));
+                let ran = self.run_external_script(&src, base_uri, prefetch).await;
+                // `load` (or `error`) follows the script's execution, before the next script runs.
+                self.script.set_current_script(None);
+                self.script.fire_event(node, if ran { "load" } else { "error" });
+            }
+            PageScript::Module { src, source, label, .. } => {
+                let Some(base_uri) = base_uri else { return };
+                // `document.currentScript` is null in module code.
+                self.run_module_script(src.as_deref(), source, &label, base_uri, prefetch).await;
+            }
         }
+        self.script.set_current_script(None);
     }
 
     /// Loads each `<iframe src>` of the page as a document of its own, sized
     /// to the frame, sharing this browser's network and cookies. Frames do
     /// not nest further, and a page gets at most a few.
     async fn load_frames(&mut self) {
+        for (node, child, url) in self.new_frames() {
+            let (node, Some((child, list))) = loading::load_frame(node, child, url).await else { continue };
+            if let Some(page) = self.page.as_mut() {
+                page.layout.frames.borrow_mut().insert(node, std::sync::Arc::new(list));
+                page.layout.mark_dirty();
+                page.child_frames.insert(node, child);
+            }
+        }
+    }
+
+    /// A browser for each `<iframe src>` of the page: its element, the browser and the address.
+    fn new_frames(&self) -> Vec<(usize, Browser, String)> {
         const MAX_FRAMES: usize = 8;
         const MAX_DEPTH: u32 = 1;
         if self.frame_depth >= MAX_DEPTH || !self.config.enable_javascript {
-            return;
+            return Vec::new();
         }
-        let Some(page) = self.page.as_ref() else { return };
-        let Ok(base) = crate::networking::Uri::parse(&page.base_url) else { return };
+        let Some(page) = self.page.as_ref() else { return Vec::new() };
+        let Ok(base) = crate::networking::Uri::parse(&page.base_url) else { return Vec::new() };
         let mut wanted = Vec::new();
         collect_frames(&page.root.borrow(), &mut wanted);
-        let mut frames = rendering::flow::Frames::new();
-        let mut children = std::collections::HashMap::new();
+        let mut frames = Vec::new();
         for (node, src, width, height) in wanted.into_iter().take(MAX_FRAMES) {
             let Ok(url) = base.resolve_reference(&src) else { continue };
             if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -1837,20 +1806,9 @@ impl Browser {
                 child.set_console_log_sender(console.clone());
             }
             child.set_viewport_size(width, height);
-            match Box::pin(child.load_url(&url)).await {
-                Ok((list, _)) => {
-                    let list = if child.load_images().await { child.reflow().unwrap_or(list) } else { list };
-                    frames.insert(node, std::sync::Arc::new(list));
-                    children.insert(node, child);
-                }
-                Err(e) => log::warn!(target: "browser", "Frame {url} did not load: {e}"),
-            }
+            frames.push((node, child, url));
         }
-        if let Some(page) = self.page.as_mut() {
-            *page.layout.frames.borrow_mut() = frames;
-            page.layout.mark_dirty();
-            page.child_frames = children;
-        }
+        frames
     }
 
     /// Runs the `<script>` elements page scripts created and inserted (loaders
@@ -1948,13 +1906,12 @@ impl Browser {
                     }
                 },
             };
-            let requests = match self.script.module_requests(&source) {
-                Some(Ok(requests)) => requests,
-                Some(Err(e)) => {
+            let requests = match prefetch.module_requests(&url, &source) {
+                Ok(requests) => requests,
+                Err(e) => {
                     self.report_script_error(&format!("{url}: {e}"));
                     return;
                 }
-                None => return,
             };
             let mut resolved = std::collections::HashMap::new();
             for specifier in requests {
@@ -3255,6 +3212,40 @@ window.addEventListener('mousemove', function (e) { console.log('mouse ' + e.cli
         </body></html>"#, "https://fixture.invalid/").await.unwrap();
         let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
         assert_eq!(logs, ["classic-start undefined", "module", "dcl true", "load"], "{logs:?}");
+    }
+
+    #[tokio::test]
+    async fn a_page_loading_in_steps_shows_and_takes_input_before_its_scripts() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let mut loading = browser.begin_html(r#"<html><body style="margin:0"><input id="q" style="width:200px;height:30px">
+            <script>document.addEventListener('DOMContentLoaded', function () { console.log('dcl', document.readyState); });
+                window.addEventListener('load', function () { console.log('load', typeof late, document.getElementById('q').value); });
+                var script = document.createElement('script');
+                script.src = 'data:text/javascript,var late = 1; console.log("late")';
+                document.head.appendChild(script); console.log('first');</script>
+            <script type="module">console.log('module');</script></body></html>"#, "https://fixture.invalid/").await.unwrap();
+        assert!(browser.reflow().is_some());
+        browser.pointer_down(20.0, 10.0);
+        browser.pointer_up_button(20.0, 10.0, 0);
+        browser.key_down("a", "KeyA", Default::default());
+        assert!(rx.try_iter().next().is_none(), "no script ran yet");
+        for _ in 0..200 {
+            loading.ready().await;
+            if browser.load_step(&mut loading).await.is_none() {
+                break;
+            }
+            browser.pump();
+        }
+        let mut logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        // The inserted script is async: it runs whenever it comes, before `load`.
+        let late = logs.iter().position(|m| m == "late").expect("the inserted script ran");
+        logs.remove(late);
+        assert!(late < logs.len(), "{logs:?}");
+        assert_eq!(logs, ["first", "module", "dcl interactive", "load number a"], "{logs:?}");
     }
 
     #[tokio::test]
