@@ -1175,7 +1175,7 @@ impl<'a> Context<'a> {
         let (content_h, extent, baseline) = match style.display {
             d if d.is_flex() => self.layout_flex(node, style, content_w, explicit_h, sizing.measure, &mut frag, content_x, content_y),
             d if d.is_grid() => self.layout_grid(node, style, content_w, explicit_h, sizing.measure, &mut frag, content_x, content_y),
-            Display::Table => self.layout_table(node, style, content_w, sizing.measure, &mut frag, content_x, content_y),
+            Display::Table => self.layout_table(node, style, content_w, explicit_h, sizing.measure, &mut frag, content_x, content_y),
             Display::TableRow => self.layout_row(node, style, content_w, sizing.measure, &mut frag, content_x, content_y),
             _ => {
                 let joins = in_flow && !new_context;
@@ -1227,6 +1227,8 @@ impl<'a> Context<'a> {
         let to_content_h = |h: f32| if style.border_box { (h - frame_h).max(0.0) } else { h };
         let min_h = definite(style.min_height, base_h).map(to_content_h).unwrap_or(0.0);
         let max_h = definite(style.max_height, base_h).map(to_content_h);
+        // A table is never lower than its rows.
+        let explicit_h = if style.display == Display::Table { explicit_h.map(|h| h.max(content_h)) } else { explicit_h };
         let mut h = explicit_h.unwrap_or(content_h).max(min_h);
         if let Some(max) = max_h {
             h = h.min(max);
@@ -3271,9 +3273,9 @@ impl<'a> Context<'a> {
 
     /// Rows of a table, cells sized by their content.
     #[allow(clippy::too_many_arguments)]
-    fn layout_table(&self, node: &Node, style: &Style, width: f32, measure: bool, frag: &mut Frag, x: f32, y: f32) -> (f32, f32, Option<f32>) {
-        let spacing = if style.collapse { 0.0 } else { style.cell_spacing.unwrap_or(2.0) };
-        let mut rows: Vec<(&Node, Rc<Style>)> = Vec::new();
+    fn layout_table(&self, node: &Node, style: &Style, width: f32, height: Option<f32>, measure: bool, frag: &mut Frag, x: f32, y: f32) -> (f32, f32, Option<f32>) {
+        let spacing = if style.collapse { 0.0 } else { style.cell_spacing.unwrap_or(if node.is_element("table") { 2.0 } else { 0.0 }) };
+        let mut rows: Vec<TableRow> = Vec::new();
         let mut captions: Vec<(&Node, Rc<Style>)> = Vec::new();
         // Widths the page gives columns (`<col>`, or the first row's cells in a fixed table).
         let mut given: Vec<Option<f32>> = Vec::new();
@@ -3291,15 +3293,23 @@ impl<'a> Context<'a> {
                 }
                 continue;
             }
+            if s.display == Display::TableCell {
+                // Cells without a row share one of their own.
+                match rows.last_mut() {
+                    Some(row) if row.node.is_none() => row.cells.push(child),
+                    _ => rows.push(TableRow { node: None, cells: vec![child], style: anonymous_row(style) }),
+                }
+                continue;
+            }
             match s.display {
-                Display::TableRow => rows.push((child, Rc::clone(&s))),
+                Display::TableRow => rows.push(TableRow::of(child, Rc::clone(&s))),
                 Display::TableGroup => {
                     for row in child.children().iter().filter(|row| matches!(row.node_type(), NodeType::Element { .. })) {
                         let rs = self.style(row, &s);
                         if rs.display == Display::TableRow {
                             // A group's background shows behind its rows.
                             let behind = s.background.filter(|_| rs.background.is_none());
-                            rows.push((row, if behind.is_some() { Rc::new(Style { background: behind, ..(*rs).clone() }) } else { rs }));
+                            rows.push(TableRow::of(row, if behind.is_some() { Rc::new(Style { background: behind, ..(*rs).clone() }) } else { rs }));
                         }
                     }
                 }
@@ -3399,7 +3409,7 @@ impl<'a> Context<'a> {
         }
         // Each cell at its width, then the rows as high as their cells need.
         let mut laid: Vec<Laid> = Vec::with_capacity(cells.len());
-        let mut heights: Vec<f32> = rows.iter().map(|(_, rs)| definite(rs.height, INFINITE).unwrap_or(0.0)).collect();
+        let mut heights: Vec<f32> = rows.iter().map(|row| definite(row.style.height, INFINITE).unwrap_or(0.0)).collect();
         for cell in &cells {
             let w = widths[cell.column..cell.column + cell.across].iter().sum::<f32>() + spacing * (cell.across as f32 - 1.0);
             let sizing = Sizing { width: Some(w), height: None, measure };
@@ -3414,15 +3424,32 @@ impl<'a> Context<'a> {
                 }
             }
         }
+        // A table taller than its rows shares the rest among the rows without a height.
+        let used = cursor + heights.iter().map(|h| h + spacing).sum::<f32>();
+        if let Some(rest) = height.map(|h| h - used).filter(|rest| *rest > 0.0 && !rows.is_empty() && !measure) {
+            let mut open: Vec<usize> = (0..rows.len()).filter(|i| rows[*i].style.height.is_auto()).collect();
+            if open.is_empty() {
+                open = (0..rows.len()).collect();
+            }
+            let sum: f32 = open.iter().map(|i| heights[*i]).sum();
+            let count = open.len() as f32;
+            for i in open {
+                heights[i] += rest * if sum > 0.0 { heights[i] / sum } else { 1.0 / count };
+            }
+        }
         let mut tops = Vec::with_capacity(rows.len());
-        for ((row, rs), h) in rows.iter().zip(&heights) {
+        for (row, h) in rows.iter().zip(&heights) {
             tops.push(cursor);
-            let mut row_frag = Frag { element: Some(row.id()), node: (rs.visible && !rs.no_pointer).then(|| row.id()), x, y: y + cursor, w: table_w, h: *h, ..Frag::default() };
-            self.decorate(&mut row_frag, rs);
-            frag.children.push(row_frag);
+            if let Some(node) = row.node {
+                let rs = &row.style;
+                let mut row_frag = Frag { element: Some(node.id()), node: (rs.visible && !rs.no_pointer).then(|| node.id()), x, y: y + cursor, w: table_w, h: *h, ..Frag::default() };
+                self.decorate(&mut row_frag, rs);
+                frag.children.push(row_frag);
+            }
             cursor += h + spacing;
         }
         let mut baseline = None;
+        let mut lowest = None;
         for (cell, mut l) in cells.iter().zip(laid) {
             let h = heights[cell.row..cell.row + cell.down].iter().sum::<f32>() + spacing * (cell.down as f32 - 1.0);
             if h > l.frag.h && !measure {
@@ -3434,25 +3461,31 @@ impl<'a> Context<'a> {
                 l.frag.decoration.clear();
                 self.decorate(&mut l.frag, &cell.style);
             }
-            if baseline.is_none() {
-                baseline = l.baseline.map(|b| b + tops[cell.row]);
+            // The table's baseline is its first row's: a cell on the baseline, else the lowest content edge.
+            if cell.row == 0 {
+                if cell.style.vertical_middle {
+                    let edge = tops[0] + h - cell.style.border[2] - resolve_edges(&cell.style.padding, table_w)[2];
+                    lowest = Some(lowest.map_or(edge, |b: f32| b.max(edge)));
+                } else if baseline.is_none() {
+                    baseline = l.baseline.map(|b| b + tops[0]);
+                }
             }
             l.frag.x = x + lefts[cell.column];
             l.frag.y = y + tops[cell.row];
             frag.children.push(l.frag);
         }
-        (cursor, table_w, baseline)
+        (cursor, table_w, baseline.or(lowest))
     }
 
     /// The shown cells of a table's rows at their places in its grid. In a collapsing table each
     /// cell keeps only the borders its neighbours above and before it do not already draw.
-    fn table_cells<'n>(&self, rows: &[(&'n Node, Rc<Style>)], table: &Style) -> Vec<TableCell<'n>> {
+    fn table_cells<'n>(&self, rows: &[TableRow<'n>], table: &Style) -> Vec<TableCell<'n>> {
         let mut cells: Vec<TableCell> = Vec::new();
         // The rows each column is still taken for, by cells that reach down.
         let mut taken: Vec<usize> = Vec::new();
-        for (row, (node, row_style)) in rows.iter().enumerate() {
+        for (row, TableRow { cells: row_cells, style: row_style, .. }) in rows.iter().enumerate() {
             let mut column = 0;
-            for child in node.children().iter().filter(|c| matches!(c.node_type(), NodeType::Element { .. })) {
+            for &child in row_cells {
                 let style = self.style(child, row_style);
                 if style.display == Display::None {
                     continue;
@@ -3534,6 +3567,25 @@ impl<'a> Context<'a> {
         }
         (h, cx, None)
     }
+}
+
+/// A row of a table: a `<tr>` or the like, or cells the page gave no row.
+struct TableRow<'n> {
+    node: Option<&'n Node>,
+    cells: Vec<&'n Node>,
+    style: Rc<Style>,
+}
+
+impl<'n> TableRow<'n> {
+    fn of(node: &'n Node, style: Rc<Style>) -> Self {
+        let cells = node.children().iter().filter(|c| matches!(c.node_type(), NodeType::Element { .. })).collect();
+        Self { node: Some(node), cells, style }
+    }
+}
+
+/// The style of a row no element makes: the table's, for its cells to inherit from.
+fn anonymous_row(table: &Style) -> Rc<Style> {
+    Rc::new(Style { display: Display::TableRow, height: Len::Auto, ..table.clone() })
 }
 
 /// A table cell at its place in the grid.
@@ -4280,6 +4332,22 @@ mod tests {
         let (gx, gy) = text_at(&items, "Go");
         assert!(gx > sx + 50.0, "button after the field: {:?}", texts(&items));
         assert!((sy - gy).abs() < 6.0);
+    }
+
+    #[test]
+    fn css_table_cells_without_a_row_are_centred_and_sized() {
+        let css = "body{margin:0} .i{display:inline-block;height:100px;vertical-align:top} .t{display:table;height:100%} .c{display:table-cell;vertical-align:middle} .box{width:30px;height:20px;background:#00ff00}";
+        let html = "<html><body><div style='height:100px'><div class='i'><div class='t'><div class='c'><div class='box'></div></div></div></div><div class='i'><div class='t'><div class='c' style='width:80px'>label</div><div class='c'>next</div></div></div></div></body></html>";
+        let items = render(html, css, 400.0);
+        let (x, y) = items.iter().find_map(|i| match i {
+            DisplayItem::Rectangle { x, y, width, height, .. } if (*width, *height) == (30.0, 20.0) => Some((*x, *y)),
+            _ => None,
+        }).expect("the box");
+        assert_eq!((x, y), (0.0, 40.0));
+        let (label_x, label_y) = text_at(&items, "label");
+        assert_eq!(label_x, 30.0, "the second table sits beside the first");
+        assert!((35.0..50.0).contains(&label_y), "{label_y}");
+        assert_eq!(text_at(&items, "next").0, 110.0);
     }
 
     #[test]

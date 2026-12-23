@@ -4282,6 +4282,19 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn a_checkbox_and_its_label_in_css_tables_sit_side_by_side() {
+        // Places from Edge.
+        let html = r##"<html><head><style>.w{height:74px;width:206px;display:inline-block;font:14px/17px sans-serif}.i{display:inline-block;height:100%}.t{display:table;height:100%}.c{display:table-cell;vertical-align:middle}.k{display:inline-block;position:relative;width:28px;height:28px;margin:0 12px 2px;vertical-align:middle}.b{border:2px solid #000;width:24px;height:24px;position:absolute}</style></head><body style="margin:0"><div class="w"><div class="i" id="i1"><div class="t"><div class="c"><span class="k" id="s"><div class="b"></div></span></div></div></div><div class="i" id="i2"><div class="t"><label class="c" id="l" style="width:152px">I'm not a robot</label></div></div></div></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(html, "https://example.test/table").await.unwrap();
+        let _ = center_of(&mut browser, "s");
+        let lines = page_log(&mut browser, &rx, "console.log(['i1','s','i2','l'].map(function (id) { var r = document.getElementById(id).getBoundingClientRect(); return [r.left, r.top, r.width, r.height].join(','); }).join(' '));");
+        assert_eq!(lines, ["0,0,52,74 12,22,28,28 52,0,152,74 52,0,152,74"]);
+    }
+
+    #[tokio::test]
     async fn text_positions_are_found_under_the_pointer() {
         let html = r##"<html><body style="margin:0"><p id="p" style="margin:0;font-size:20px">hello world</p></body></html>"##;
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
