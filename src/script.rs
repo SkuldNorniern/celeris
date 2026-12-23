@@ -468,7 +468,9 @@ mod liora_engine {
     }
 
     impl LioraEngine {
-        /// Runs engine-provided shim code; its functions print as native.
+        /// Runs engine-provided shim code under the name `celeris:<origin>`. Liora's native mode
+        /// drops the script name (its frames then print as `<anonymous>`), so the shim is run as
+        /// a named script; its functions then show their file in stacks, and the source is shown.
         fn run_native_script(&mut self, source: &str, origin: &str) -> Result<(), String> {
             let host = ConsoleHost {
                 console: self.console.clone(),
@@ -476,8 +478,9 @@ mod liora_engine {
                 document: self.document.clone(),
                 imports: Rc::clone(&self.imports),
             };
+            let name = format!("celeris:{}", origin.replace(' ', "-"));
             self.realm
-                .run_native_script(&host, source)
+                .run_script_named(&host, &name, source)
                 .map_err(|e| format!("{}: {}", origin, plain(&e.to_string())))
         }
 
