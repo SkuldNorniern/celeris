@@ -2072,8 +2072,9 @@
     metric('clientLeft', function () { return 0; });
     metric('clientTop', function () { return 0; });
     function extent(element, axis) {
-      var own = axis === 'x' ? box(element).width : box(element).height;
-      var start = axis === 'x' ? box(element).left : box(element).top;
+      var rect = box(element);
+      var own = axis === 'x' ? rect.width : rect.height;
+      var start = axis === 'x' ? rect.left : rect.top;
       var end = start + own;
       var descendants = element.querySelectorAll('*');
       for (var i = 0; i < descendants.length; i++) {
