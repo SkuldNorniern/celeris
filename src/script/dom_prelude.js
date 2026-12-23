@@ -452,6 +452,12 @@
   Object.defineProperty(NamedNodeMapProto, 'length', {
     get: function () { return this.__entries.length; }
   });
+  // NamedNodeMap is iterable: for...of and Array.from walk its attributes.
+  if (typeof Symbol !== 'undefined' && Symbol.iterator) {
+    Object.defineProperty(NamedNodeMapProto, Symbol.iterator, {
+      value: function () { return this.__entries[Symbol.iterator](); }
+    });
+  }
   Object.defineProperty(elementProto, 'attributes', {
     configurable: true,
     get: function () {

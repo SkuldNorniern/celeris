@@ -1504,3 +1504,10 @@ fn mutation_observers_deliver_in_creation_order_and_respect_disconnect() {
     "#, "mo-order.js").unwrap();
     assert_eq!(rx.try_recv().unwrap().1, "a2,c2 1");
 }
+
+#[test]
+fn attributes_are_iterable() {
+    let (mut engine, _root, rx) = fixture();
+    engine.run_script("var p = document.getElementById('target'); p.setAttribute('data-x', '1'); var names = []; for (var a of p.attributes) names.push(a.name); console.log(names.join(','), Array.from(p.attributes).length);", "attr-iter.js").unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "id,data-x 2");
+}
