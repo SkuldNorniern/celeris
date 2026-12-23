@@ -101,7 +101,7 @@ const STYLE_SET: u32 = 6000;
 const NODE_ID: u32 = 7000;
 /// `document.__celeris_wrap(node)`: the wrapper object of a node, for pointer events.
 const WRAP_NODE: u32 = 7001;
-/// `element.__celerisDeclared(property)`: the value the page declares for it, as CSS text.
+/// `element.__celerisDeclared(property)`: its computed value, unless that is the initial one.
 const DECLARED: u32 = 7002;
 /// `element.__celerisIsInvalid()`: whether the element fails a form constraint.
 const INVALID: u32 = 7007;
@@ -1100,7 +1100,7 @@ impl DocumentHost {
             NOTHING => Ok(Value::Undefined),
             DECLARED => {
                 let property = string_argument(args, 0)?;
-                Ok(match self.layout.as_ref().and_then(|layout| layout.computed_text(id, &property)) {
+                Ok(match self.layout.as_ref().and_then(|layout| layout.resolved_text(id, &property)) {
                     Some(text) => Value::String(JsStr::from(text)),
                     None => Value::Undefined,
                 })

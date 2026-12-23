@@ -674,39 +674,42 @@
   function camel(name) {
     return name.replace(/-([a-z])/g, function (_, c) { return c.toUpperCase(); });
   }
-  // The properties `getComputedStyle` reports. A declared value comes from the
-  // page's cascade; an inherited property the element does not declare takes its
-  // parent's; anything else falls back to its initial value.
-  var COMPUTED_INHERITED = { color: 1, 'font-size': 1, 'font-family': 1, 'font-weight': 1, 'font-style': 1, 'line-height': 1, 'letter-spacing': 1, 'text-align': 1, 'text-transform': 1, 'white-space': 1, 'word-spacing': 1, 'list-style-type': 1, visibility: 1, direction: 1, cursor: 1 };
+  // The properties `getComputedStyle` reports, with their initial values. The engine
+  // answers for the ones that differ.
   var COMPUTED_INITIAL = {
-    display: 'inline', position: 'static', visibility: 'visible', opacity: '1', 'z-index': 'auto',
-    'background-color': 'rgba(0, 0, 0, 0)', color: 'rgb(0, 0, 0)', 'font-size': '16px', 'font-family': 'serif',
-    'font-weight': '400', 'line-height': 'normal', overflow: 'visible', 'overflow-x': 'visible', 'overflow-y': 'visible',
-    transform: 'none', transition: 'all 0s ease 0s 1 normal none running', animation: 'none', direction: 'ltr',
-    'box-sizing': 'content-box', 'pointer-events': 'auto', cursor: 'auto', float: 'none', clear: 'none',
-    top: 'auto', left: 'auto', right: 'auto', bottom: 'auto', width: 'auto', height: 'auto',
-    'margin-top': '0px', 'margin-bottom': '0px', 'margin-left': '0px', 'margin-right': '0px',
-    'padding-top': '0px', 'padding-bottom': '0px', 'padding-left': '0px', 'padding-right': '0px'
+    'align-content': 'normal', 'align-items': 'normal', 'align-self': 'auto', animation: 'none', 'animation-delay': '0s',
+    'animation-duration': '0s', 'animation-name': 'none', appearance: 'none', 'aspect-ratio': 'auto', 'backdrop-filter': 'none',
+    'background-attachment': 'scroll', 'background-color': 'rgba(0, 0, 0, 0)', 'background-image': 'none', 'background-position': '0% 0%',
+    'background-repeat': 'repeat', 'background-size': 'auto', border: '', 'border-collapse': 'separate', 'border-color': '', 'border-radius': '0px',
+    'border-style': '', 'border-width': '0px', 'box-shadow': 'none', 'box-sizing': 'content-box', 'caret-color': 'auto', clear: 'none', 'clip-path': 'none',
+    color: 'rgb(0, 0, 0)', 'column-count': 'auto', 'column-gap': 'normal', contain: 'none', content: 'normal', cursor: 'auto', direction: 'ltr',
+    display: 'inline', fill: 'rgb(0, 0, 0)', filter: 'none', 'flex-basis': 'auto', 'flex-direction': 'row', 'flex-grow': '0', 'flex-shrink': '1',
+    'flex-wrap': 'nowrap', float: 'none', 'font-family': 'serif', 'font-size': '16px', 'font-style': 'normal', 'font-weight': '400', gap: 'normal',
+    'grid-template-columns': 'none', 'grid-template-rows': 'none', height: 'auto', inset: 'auto', isolation: 'auto', 'justify-content': 'normal',
+    'letter-spacing': 'normal', 'line-height': 'normal', 'list-style-type': 'disc', margin: '0px', 'max-height': 'none', 'max-width': 'none',
+    'min-height': '0px', 'min-width': '0px', 'mix-blend-mode': 'normal', 'object-fit': 'fill', 'object-position': '50% 50%', opacity: '1', order: '0',
+    'outline-color': 'rgb(0, 0, 0)', 'outline-style': 'none', 'outline-width': '0px', overflow: 'visible', 'overflow-anchor': 'auto', 'overflow-wrap': 'normal',
+    'overflow-x': 'visible', 'overflow-y': 'visible', 'overscroll-behavior': 'auto', padding: '0px', perspective: 'none', 'pointer-events': 'auto',
+    position: 'static', resize: 'none', 'row-gap': 'normal', 'scroll-behavior': 'auto', stroke: 'none', 'table-layout': 'auto', 'text-align': 'start',
+    'text-decoration': 'none', 'text-indent': '0px', 'text-overflow': 'clip', 'text-shadow': 'none', 'text-transform': 'none', 'touch-action': 'auto',
+    transform: 'none', 'transform-origin': '50% 50%', transition: 'all', 'transition-delay': '0s', 'transition-duration': '0s', 'transition-property': 'all',
+    'transition-timing-function': 'ease', 'user-select': 'auto', 'vertical-align': 'baseline', visibility: 'visible', 'white-space': 'normal', width: 'auto',
+    'will-change': 'auto', 'word-break': 'normal', 'word-spacing': '0px', 'writing-mode': 'horizontal-tb', 'z-index': 'auto', zoom: '1'
   };
-  var COMPUTED_KEYS = Object.keys(COMPUTED_INITIAL);
-  function declaredValue(element, property) {
-    if (!element || typeof element.__celerisDeclared !== 'function') return undefined;
-    var value = element.__celerisDeclared(property);
-    return value === undefined || value === '' ? undefined : value;
-  }
+  ['top', 'right', 'bottom', 'left'].forEach(function (side) {
+    COMPUTED_INITIAL[side] = 'auto';
+    COMPUTED_INITIAL['margin-' + side] = COMPUTED_INITIAL['padding-' + side] = COMPUTED_INITIAL['border-' + side + '-width'] = '0px';
+    COMPUTED_INITIAL['border-' + side + '-style'] = 'none';
+    COMPUTED_INITIAL['border-' + side + '-color'] = 'rgb(0, 0, 0)';
+  });
+  ['top-left', 'top-right', 'bottom-right', 'bottom-left'].forEach(function (corner) {
+    COMPUTED_INITIAL['border-' + corner + '-radius'] = '0px';
+  });
+  var COMPUTED_KEYS = Object.keys(COMPUTED_INITIAL).sort();
   function computedValue(element, property) {
-    var node = element;
-    while (node && node.nodeType === 1) {
-      var value = declaredValue(node, property);
-      if (value !== undefined) return value;
-      if (!COMPUTED_INHERITED[property]) break;
-      node = node.parentElement;
-    }
-    if (element && (property === 'width' || property === 'height') && element.getBoundingClientRect) {
-      var rect = element.getBoundingClientRect();
-      return (property === 'width' ? rect.width : rect.height) + 'px';
-    }
-    if (element && property === 'display' && element.tagName && /^(div|p|section|article|header|footer|nav|main|ul|ol|li|h[1-6]|table|form|body|html)$/i.test(element.tagName)) return 'block';
+    if (!element || element.isConnected === false) return '';
+    var value = typeof element.__celerisDeclared === 'function' ? element.__celerisDeclared(property) : undefined;
+    if (value !== undefined && value !== '') return value;
     return COMPUTED_INITIAL[property] !== undefined ? COMPUTED_INITIAL[property] : '';
   }
   // One prototype holds the property getters and getPropertyValue; each call only records its element.
@@ -715,16 +718,13 @@
     if (computedStyleProto) return computedStyleProto;
     var proto = {
       getPropertyValue: function (name) {
-        var element = this.__element;
         name = String(name);
-        if (name.indexOf('--') === 0) {
-          var custom = declaredValue(element, name);
-          return custom === undefined ? '' : custom;
-        }
-        var inline = element && element.style ? element.style[camel(name)] : '';
-        if (inline) return inline;
-        return computedValue(element, name);
-      }
+        return computedValue(this.__element, name.indexOf('--') === 0 ? name : name.toLowerCase());
+      },
+      getPropertyPriority: function () { return ''; },
+      item: function (index) { return COMPUTED_KEYS[index] || ''; },
+      length: COMPUTED_KEYS.length,
+      cssText: ''
     };
     // Each property is read when the page asks for it.
     COMPUTED_KEYS.forEach(function (dashed) {
@@ -733,7 +733,10 @@
         enumerable: true,
         configurable: true
       });
+      if (dashed.indexOf('-') > 0) Object.defineProperty(proto, dashed, { get: function () { return this.getPropertyValue(dashed); }, configurable: true });
     });
+    COMPUTED_KEYS.forEach(function (dashed, index) { Object.defineProperty(proto, index, { value: dashed, enumerable: true }); });
+    Object.defineProperty(proto, 'cssFloat', { get: function () { return this.getPropertyValue('float'); }, enumerable: true, configurable: true });
     computedStyleProto = proto;
     return proto;
   }

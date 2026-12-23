@@ -3624,7 +3624,37 @@ window.addEventListener('mousemove', function (e) { console.log('mouse ' + e.cli
             "resolved.js",
         ).unwrap();
         let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
-        assert!(lines.contains(&"resolved rgb(255, 0, 0) 32px 48px rgb(255, 0, 0) 32px".to_string()), "{lines:?}");
+        assert!(lines.contains(&"resolved rgb(255, 0, 0) 32px 96px rgb(255, 0, 0) 32px".to_string()), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn computed_style_gives_what_the_layout_uses() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(
+            "<!DOCTYPE html><html><head><style>html{font-size:62.5%;--gap:4px} body{margin:0} #f{display:flex;width:300px;padding:1rem;gap:var(--gap)}\
+             #a{flex:1;margin:2px 4px;border:1px solid red;border-radius:50%;transform:translateX(10px) scale(2);transition:opacity .3s ease 20ms, color 1s;white-space:nowrap;overflow-x:hidden}\
+             #a.wide{line-height:1.5;font-size:2rem;background:blue;color:var(--none, green)}</style></head>\
+             <body><div id='f'><span id='a' class='wide'><b id='b'>x</b></span></div><p id='n' style='display:none;width:50%'>n</p></body></html>",
+            "https://example.test/",
+        ).await.unwrap();
+        browser.evaluate_script(
+            "var s = function (id, names) { var c = getComputedStyle(document.getElementById(id)); console.log(id + ' ' + names.split(' ').map(function (n) { return c[n]; }).join('|')); };\
+             s('f', 'display width padding paddingLeft gap flexGrow');\
+             s('a', 'display margin marginTop borderTopWidth borderLeftColor borderRadius transform transitionDuration transitionDelay lineHeight backgroundColor color overflowX overflowY');\
+             s('b', 'fontSize whiteSpace fontWeight width backgroundColor'); s('n', 'display width position zIndex');\
+             console.log('var ' + getComputedStyle(document.getElementById('b')).getPropertyValue('--gap') + ' ' + (getComputedStyle(document.createElement('i')).display === ''));",
+            "used.js",
+        ).unwrap();
+        let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert_eq!(lines, [
+            "f flex|300px|10px|10px|4px|0",
+            "a block|2px 4px|2px|1px|rgb(255, 0, 0)|50%|matrix(2, 0, 0, 2, 10, 0)|0.3s, 1s|0.02s, 0s|30px|rgb(0, 0, 255)|rgb(0, 128, 0)|hidden|auto",
+            "b 20px|nowrap|700|auto|rgba(0, 0, 0, 0)",
+            "n none|50%|static|auto",
+            "var 4px true",
+        ]);
     }
 
     #[tokio::test]

@@ -839,8 +839,14 @@ fn translate(frag: &mut Frag, style: &Style) {
 /// The matrix of a box's `transform` functions about `transform-origin`, in the box's own
 /// coordinates (its top-left corner is the origin of the functions' frame).
 fn transform_matrix(style: &Style, w: f32, h: f32) -> [f32; 6] {
-    use crate::rendering::transform::{IDENTITY, mul, translation};
+    use crate::rendering::transform::{mul, translation};
     let (ox, oy) = (style.transform_origin[0].or_zero(w), style.transform_origin[1].or_zero(h));
+    mul(translation(ox, oy), mul(functions_matrix(style, w, h), translation(-ox, -oy)))
+}
+
+/// The product of a box's `transform` functions.
+pub(super) fn functions_matrix(style: &Style, w: f32, h: f32) -> [f32; 6] {
+    use crate::rendering::transform::{IDENTITY, mul, translation};
     let mut matrix = IDENTITY;
     for op in &style.transform_ops {
         let step = match *op {
@@ -855,7 +861,7 @@ fn transform_matrix(style: &Style, w: f32, h: f32) -> [f32; 6] {
         };
         matrix = mul(matrix, step);
     }
-    mul(translation(ox, oy), mul(matrix, translation(-ox, -oy)))
+    matrix
 }
 
 fn shift_contents(frag: &mut Frag, dy: f32) {

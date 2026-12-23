@@ -10,6 +10,7 @@ pub mod flow;
 pub mod layout;
 pub mod painter;
 mod pins;
+mod resolved;
 pub mod shadow;
 pub(crate) mod widths;
 
@@ -562,6 +563,8 @@ pub struct LayoutService {
     element_index: std::cell::RefCell<ElementIndex>,
     /// Whether `cascade` matches the page as it is now. A change clears it; a restyle or a layout sets it.
     style_fresh: std::cell::Cell<bool>,
+    /// The computed styles asked for since `cascade` was made.
+    resolved: std::cell::RefCell<HashMap<usize, resolved::Resolved>>,
     /// The query container sizes of the last layout, which a restyle reuses.
     container_sizes: std::cell::RefCell<HashMap<usize, crate::css::container::ContainerBox>>,
 }
@@ -651,6 +654,7 @@ impl LayoutService {
             adopted: std::cell::RefCell::new(Vec::new()),
             element_index: Default::default(),
             style_fresh: std::cell::Cell::new(false),
+            resolved: Default::default(),
             container_sizes: std::cell::RefCell::new(HashMap::new()),
         })
     }
@@ -1015,6 +1019,7 @@ impl LayoutService {
         self.layouts.set(self.layouts.get() + 1);
         *self.current.borrow_mut() = Some(list.clone());
         *self.cascade.borrow_mut() = cascade;
+        self.resolved.borrow_mut().clear();
         list
     }
 
@@ -1028,11 +1033,7 @@ impl LayoutService {
     /// The value the page's rules give an element for a property, `!important`
     /// first, laying the page out again first if it changed.
     fn cascade_value(&self, node: usize, property: &str) -> Option<crate::css::values::Value> {
-        if self.current.borrow().is_none() {
-            self.relayout();
-        } else if !self.style_fresh.get() {
-            self.restyle();
-        }
+        self.freshen_cascade();
         let cascade = self.cascade.borrow();
         let declarations = cascade.get(&node)?;
         declarations
@@ -1041,6 +1042,14 @@ impl LayoutService {
             .find(|d| d.property == property && d.important)
             .or_else(|| declarations.iter().rev().find(|d| d.property == property))
             .map(|d| d.value.clone())
+    }
+
+    fn freshen_cascade(&self) {
+        if self.current.borrow().is_none() {
+            self.relayout();
+        } else if !self.style_fresh.get() {
+            self.restyle();
+        }
     }
 
     /// Matches the rules again without laying the page out: a declared value does not need geometry.
@@ -1058,6 +1067,7 @@ impl LayoutService {
             styles.cascade_sized(&composed, &media, &self.container_sizes.borrow())
         };
         *self.cascade.borrow_mut() = cascade;
+        self.resolved.borrow_mut().clear();
         self.style_fresh.set(true);
     }
 

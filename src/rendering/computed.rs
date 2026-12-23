@@ -1272,7 +1272,7 @@ fn refers_to(value: Option<&Value>, target: &str, vars: &HashMap<String, Value>,
 }
 
 /// Replaces `var(--x)` references, depth-limited against cycles.
-fn substitute(value: &Value, vars: &HashMap<String, Value>, depth: u8) -> Value {
+pub(super) fn substitute(value: &Value, vars: &HashMap<String, Value>, depth: u8) -> Value {
     if depth > 8 {
         return value.clone();
     }
@@ -1342,7 +1342,7 @@ pub(crate) fn length_text(text: &str, width: f32, height: f32) -> Option<f32> {
 }
 
 /// A length in pixels or percent, `em` against `font`.
-fn length(value: &Value, font: f32, viewport: Viewport) -> Option<Len> {
+pub(super) fn length(value: &Value, font: f32, viewport: Viewport) -> Option<Len> {
     Some(match value {
         Value::Length(n, unit) => match unit {
             Unit::Px => Len::px(*n),
