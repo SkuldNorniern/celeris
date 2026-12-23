@@ -3252,6 +3252,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn declared_styles_follow_class_changes_without_a_layout() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(
+            "<html><head></head><body><p id='p'>x</p></body></html>",
+            "https://example.test/",
+        ).await.unwrap();
+        browser.evaluate_script(
+            "var st = document.createElement('style'); st.textContent = '.hot { color: rgb(4, 5, 6); }'; document.body.appendChild(st);\
+             var p = document.getElementById('p');\
+             var before = getComputedStyle(p).color; p.className = 'hot';\
+             var after = getComputedStyle(p).color; p.className = '';\
+             console.log(before + ' ' + after + ' ' + getComputedStyle(p).color + ' ' + (p.getBoundingClientRect().width >= 0));",
+            "restyle.js",
+        ).unwrap();
+        let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(lines.contains(&"rgb(0, 0, 0) rgb(4, 5, 6) rgb(0, 0, 0) true".to_string()), "{lines:?}");
+    }
+
+    #[tokio::test]
     async fn style_element_rules_edit_through_the_cssom_and_the_page_follows() {
         let mut browser = super::Browser::new(super::BrowserConfig {
             headless: true, debug: false, enable_javascript: true,

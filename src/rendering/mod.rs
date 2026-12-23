@@ -417,6 +417,10 @@ pub struct LayoutService {
     adopted: std::cell::RefCell<Vec<crate::css::rules::Rule>>,
     /// The border box of each element in the current layout (the union of its fragments).
     element_index: std::cell::RefCell<HashMap<usize, [f32; 4]>>,
+    /// Whether `cascade` matches the page as it is now. A change clears it; a restyle or a layout sets it.
+    style_fresh: std::cell::Cell<bool>,
+    /// The query container sizes of the last layout, which a restyle reuses.
+    container_sizes: std::cell::RefCell<HashMap<usize, crate::css::container::ContainerBox>>,
 }
 
 /// One of the page's own stylesheets: the `<style>` or `<link>` element it
@@ -496,6 +500,8 @@ impl LayoutService {
             zoom: std::cell::Cell::new(1.0),
             adopted: std::cell::RefCell::new(Vec::new()),
             element_index: std::cell::RefCell::new(HashMap::new()),
+            style_fresh: std::cell::Cell::new(false),
+            container_sizes: std::cell::RefCell::new(HashMap::new()),
         })
     }
 
@@ -586,6 +592,7 @@ impl LayoutService {
             crate::script::profile::record(crate::script::profile::DIRTY, std::time::Duration::ZERO);
         }
         self.dirty.set(true);
+        self.style_fresh.set(false);
     }
 
     /// The node under `point` in the current layout, laying the page out first when it changed.
@@ -748,6 +755,8 @@ impl LayoutService {
             list.without_hits_where(|node| pointer_events_none(&root, &cascade, node))
         };
         self.dirty.set(false);
+        self.style_fresh.set(true);
+        *self.container_sizes.borrow_mut() = sizes;
         *self.element_index.borrow_mut() = element_union_boxes(list.element_boxes());
         *self.current.borrow_mut() = Some(list.clone());
         *self.cascade.borrow_mut() = cascade;
@@ -764,8 +773,10 @@ impl LayoutService {
     /// The value the page's rules give an element for a property, `!important`
     /// first, laying the page out again first if it changed.
     fn cascade_value(&self, node: usize, property: &str) -> Option<crate::css::values::Value> {
-        if self.dirty.get() || self.current.borrow().is_none() {
+        if self.current.borrow().is_none() {
             self.relayout();
+        } else if !self.style_fresh.get() {
+            self.restyle();
         }
         let cascade = self.cascade.borrow();
         let declarations = cascade.get(&node)?;
@@ -775,6 +786,24 @@ impl LayoutService {
             .find(|d| d.property == property && d.important)
             .or_else(|| declarations.iter().rev().find(|d| d.property == property))
             .map(|d| d.value.clone())
+    }
+
+    /// Matches the rules again without laying the page out: a declared value does not need geometry.
+    /// The page stays dirty, so the next geometry read still lays it out.
+    fn restyle(&self) {
+        self.refresh_sheets();
+        let zoom = self.zoom.get();
+        let (width, height) = self.viewport.get();
+        let css_viewport = ((width as f32 / zoom).round() as u32, (height as f32 / zoom).round() as u32);
+        let media = crate::css::style::Media { width: css_viewport.0 as f32, height: css_viewport.1 as f32 };
+        let cascade = {
+            let root = self.root.borrow();
+            let composed = shadow::compose(&root);
+            let styles = self.styles.borrow();
+            styles.cascade_sized(&composed, &media, &self.container_sizes.borrow())
+        };
+        *self.cascade.borrow_mut() = cascade;
+        self.style_fresh.set(true);
     }
 
     /// The resolved value of a property the page declares for an element, in
