@@ -23,6 +23,7 @@ use super::computed::{self, Align, ClipShape, ContentSize, Display, GridPlacemen
 use super::{Color, ControlKind, DisplayItem, DisplayList, TextMeasure, TextStyle};
 use crate::css::style::{Cascade, Pseudo, is_pseudo_key, pseudo_key};
 use crate::dom::{Node, NodeType};
+use crate::script::profile;
 
 const INFINITE: f32 = 1.0e7;
 /// Room from here up is no limit: `INFINITE`, less the margins and padding on the way in.
@@ -126,7 +127,7 @@ pub fn layout(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpor
     // elements are replaced by their children in that copy.
     if cascade.keys().any(|key| is_pseudo_key(*key)) || cascade.values().any(|own| is_contents(own)) {
         let mut styled = cascade.clone();
-        let tree = with_generated_content(root, cascade, &mut styled, &mut Counters::default());
+        let tree = profile::part(profile::GENERATED, || with_generated_content(root, cascade, &mut styled, &mut Counters::default()));
         return layout_tree(&tree, &styled, measure, viewport, images, frames, scrolls);
     }
     layout_tree(root, cascade, measure, viewport, images, frames, scrolls)
@@ -171,7 +172,7 @@ fn generated(node: &Node, pseudo: Pseudo, cascade: &Cascade, out: &mut Cascade, 
     if !text.is_empty() {
         generated.children_mut().push(Node::new(NodeType::Text(text)));
     }
-    out.insert(generated.id(), declarations.iter().filter(|d| d.property != "content").cloned().collect());
+    out.insert(generated.id(), Arc::new(declarations.iter().filter(|d| d.property != "content").cloned().collect()));
     Some(generated)
 }
 
@@ -237,7 +238,7 @@ fn splice_contents(element: Node, cascade: &Cascade, out: &mut Cascade, into: &m
     for child in std::mem::take(element.children_mut()) {
         if !inherited.is_empty() && matches!(child.node_type(), NodeType::Element { .. }) {
             let own = out.get(&child.id()).cloned().unwrap_or_default();
-            out.insert(child.id(), inherited.iter().cloned().chain(own).collect());
+            out.insert(child.id(), Arc::new(inherited.iter().chain(own.iter()).cloned().collect()));
         }
         into.push(child);
     }
@@ -353,7 +354,7 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         _ => None,
     };
     context.canvas.set(pictures.as_ref().map(|(id, _)| *id));
-    let laid = context.layout_box(node, &style, viewport.width, viewport.width, Sizing::fill(), false);
+    let laid = profile::part(profile::PLACE, || context.layout_box(node, &style, viewport.width, viewport.width, Sizing::fill(), false));
     // The root's background, or else the body's, covers the whole canvas.
     let canvas = style.background.or_else(|| {
         node.children()
@@ -377,7 +378,7 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         // Fixed boxes inside this one had no style until it was laid out.
         waiting.extend(context.escaped(node, true, true));
     }
-    flatten(&frag, 0.0, 0.0, &mut list);
+    profile::part(profile::PAINT, || flatten(&frag, 0.0, 0.0, &mut list));
     if canvas.is_some() || pictures.is_some() {
         // Content can overflow a root sized to the viewport (`height: 100%`).
         let bottom = list.items().iter().fold(page_h, |max, item| match item {
@@ -915,8 +916,8 @@ impl<'a> Context<'a> {
         if let Some(style) = self.styles.borrow().get(&node.id()) {
             return Rc::clone(style);
         }
-        let own = self.cascade.get(&node.id()).map(Vec::as_slice).unwrap_or(&[]);
-        let mut style = computed::compute(node, own, parent, self.viewport);
+        let own = self.cascade.get(&node.id()).map_or(&[][..], |own| own.as_slice());
+        let mut style = profile::part(profile::STYLES, || computed::compute(node, own, parent, self.viewport));
         if style.display == Display::Contents {
             style.display = Display::Block;
             style.margin = [Len::ZERO; 4];
@@ -1038,7 +1039,7 @@ impl<'a> Context<'a> {
             return 0.0;
         }
         let tracking = if style.tracking == 0.0 { 0.0 } else { style.tracking * text.chars().count() as f32 };
-        self.measure.width_styled(text, style) + tracking
+        profile::part(profile::WIDTHS, || self.measure.width_styled(text, style)) + tracking
     }
 
     /// Width the element wants with unlimited room (border box + margins).
@@ -1079,6 +1080,9 @@ impl<'a> Context<'a> {
     /// Lays out an element box. `cb` is the containing block width (for
     /// percentages), `avail` the room for the margin box.
     fn layout_box(&self, node: &Node, style: &Style, cb: f32, avail: f32, sizing: Sizing, in_line: bool) -> Laid {
+        if profile::enabled() {
+            profile::record(profile::BOXES, std::time::Duration::ZERO);
+        }
         let mut laid = crate::stack::grow(|| self.layout_box_contents(node, style, cb, avail, sizing, in_line));
         // Every rendered element has a box, whether or not it takes pointer input.
         laid.frag.element = Some(node.id());
@@ -1564,7 +1568,7 @@ impl<'a> Context<'a> {
         if style.display != Display::ListItem {
             return None;
         }
-        let own = self.cascade.get(&pseudo_key(node.id(), Pseudo::Marker)).map(Vec::as_slice).unwrap_or(&[]);
+        let own = self.cascade.get(&pseudo_key(node.id(), Pseudo::Marker)).map_or(&[][..], |own| own.as_slice());
         let text = match generated_text(node, own, &Counters::default()) {
             Some(text) => text,
             None if style.list_style == ListStyle::None => return None,

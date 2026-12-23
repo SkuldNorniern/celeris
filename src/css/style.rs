@@ -10,10 +10,12 @@ pub struct StyleEngine {
     stylesheet: StyleSheet,
     /// The compounds that follow the pointer, a press or focus, found on first use.
     user_action: std::cell::OnceCell<Vec<UserAction>>,
+    /// The rules by what they can match, for the media last styled for.
+    index: std::cell::RefCell<Option<(Media, std::rc::Rc<RuleIndex>)>>,
 }
 
 /// What `@media` conditions are checked against, in CSS pixels.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Media {
     pub width: f32,
     pub height: f32,
@@ -23,7 +25,7 @@ pub struct Media {
 
 /// Each element's own winning declarations, keyed by node ID, in cascade
 /// order: a later declaration of a property beats an earlier one.
-pub type Cascade = HashMap<usize, Vec<Declaration>>;
+pub type Cascade = HashMap<usize, Arc<Vec<Declaration>>>;
 
 /// Which generated box a cascade entry styles.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -77,10 +79,13 @@ fn pseudo_target(selector: &Selector) -> Option<(Pseudo, Vec<SelectorComponent>)
     Some((pseudo, rest))
 }
 
-/// One selector of one style rule, ready to match.
-struct Candidate<'a> {
-    selector: &'a Selector,
-    declarations: &'a [Declaration],
+/// One selector of one style rule, ready to match. The rule itself is named by its place in the
+/// sheet, so the index can be kept from one layout to the next.
+struct Candidate {
+    /// The style rule, counted over the whole sheet, or a registered property (see `EXTRA`).
+    rule: u32,
+    /// Which of the rule's selectors.
+    selector: u32,
     order: usize,
     /// The cascade layer, by position in layer order; `None` is unlayered.
     layer: Option<u32>,
@@ -90,6 +95,9 @@ struct Candidate<'a> {
     /// The `@container` conditions the rule sits under, outermost first; `None` outside any.
     containers: Option<Arc<Vec<ContainerCondition>>>,
 }
+
+/// Rule numbers from here on are registered properties' initial values, in `RuleIndex::extra`.
+const EXTRA: u32 = 1 << 31;
 
 /// Where a declaration's layer puts it in the cascade: unlayered beats every
 /// layer and later layers beat earlier ones, reversed for `!important`.
@@ -105,19 +113,54 @@ fn layer_rank(layer: Option<u32>, important: bool) -> u32 {
 /// Selectors bucketed by what their rightmost compound needs, so an
 /// element only tries rules that can match it.
 #[derive(Default)]
-struct RuleIndex<'a> {
-    by_id: HashMap<String, Vec<Candidate<'a>>>,
-    by_class: HashMap<String, Vec<Candidate<'a>>>,
-    by_tag: HashMap<String, Vec<Candidate<'a>>>,
-    other: Vec<Candidate<'a>>,
+struct RuleIndex {
+    by_id: HashMap<String, Vec<Candidate>>,
+    by_class: HashMap<String, Vec<Candidate>>,
+    by_tag: HashMap<String, Vec<Candidate>>,
+    other: Vec<Candidate>,
     /// The `@container` conditions new rules are added under.
     containers: Option<Arc<Vec<ContainerCondition>>>,
-    /// The laid-out size of each query container, by element.
-    sizes: HashMap<usize, ContainerBox>,
+    /// Registered properties' initial values, each as a rule.
+    extra: Vec<(Selector, Declaration)>,
 }
 
-impl<'a> RuleIndex<'a> {
-    fn add(&mut self, selector: &'a Selector, declarations: &'a [Declaration], order: usize, layer: Option<u32>) {
+/// What an element is matched against: the index, the sheet's style rules by number, and the
+/// laid-out size of each query container, by element.
+struct Matching<'a> {
+    index: &'a RuleIndex,
+    rules: &'a [(&'a [Selector], &'a [Declaration])],
+    sizes: &'a HashMap<usize, ContainerBox>,
+}
+
+impl<'a> Matching<'a> {
+    fn rule(&self, candidate: &Candidate) -> (&'a Selector, &'a [Declaration]) {
+        if candidate.rule >= EXTRA {
+            let (selector, declaration) = &self.index.extra[(candidate.rule - EXTRA) as usize];
+            return (selector, std::slice::from_ref(declaration));
+        }
+        let (selectors, declarations) = self.rules[candidate.rule as usize];
+        (&selectors[candidate.selector as usize], declarations)
+    }
+}
+
+/// Every style rule of a sheet, those inside at-rules included, in order.
+fn style_rules<'a>(rules: &mut dyn Iterator<Item = &'a Rule>, out: &mut Vec<(&'a [Selector], &'a [Declaration])>) {
+    for rule in rules {
+        match rule {
+            Rule::StyleRule { selectors, declarations } => out.push((selectors, declarations)),
+            Rule::AtRule(
+                super::AtRule::Media { rules, .. }
+                | super::AtRule::Supports { rules, .. }
+                | super::AtRule::Layer { rules, .. }
+                | super::AtRule::Container { rules, .. },
+            ) => style_rules(&mut rules.iter().map(|rule| rule.as_ref()), out),
+            _ => {}
+        }
+    }
+}
+
+impl RuleIndex {
+    fn add(&mut self, selector: &Selector, place: (u32, u32), order: usize, layer: Option<u32>) {
         let components = &selector.components;
         // A pseudo-element other than ::before, ::after and ::marker matches no element here, so such a
         // rule is never tried.
@@ -132,7 +175,7 @@ impl<'a> RuleIndex<'a> {
             .rposition(|c| matches!(c, SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent | SelectorComponent::Sibling))
             .map_or(0, |i| i + 1);
         let right = &components[start..];
-        let candidate = Candidate { selector, declarations, order, layer, pseudo: pseudo_target(selector), containers: self.containers.clone() };
+        let candidate = Candidate { rule: place.0, selector: place.1, order, layer, pseudo: pseudo_target(selector), containers: self.containers.clone() };
         if let Some(id) = right.iter().find_map(|c| match c { SelectorComponent::Id(id) => Some(id), _ => None }) {
             self.by_id.entry(id.clone()).or_default().push(candidate);
         } else if let Some(class) = right.iter().find_map(|c| match c { SelectorComponent::Class(c) => Some(c), _ => None }) {
@@ -144,8 +187,8 @@ impl<'a> RuleIndex<'a> {
         }
     }
 
-    fn candidates(&self, node: &Node, tag: &str) -> Vec<&Candidate<'a>> {
-        let mut out: Vec<&Candidate<'a>> = self.other.iter().collect();
+    fn candidates(&self, node: &Node, tag: &str) -> Vec<&Candidate> {
+        let mut out: Vec<&Candidate> = self.other.iter().collect();
         if let Some(list) = self.by_tag.get(tag) {
             out.extend(list);
         }
@@ -315,23 +358,33 @@ thread_local! {
     };
 }
 
-struct Walk<'a, 'm> {
+struct Walk<'m> {
     media: &'m Media,
-    index: RuleIndex<'a>,
+    index: RuleIndex,
+    /// The number of the next style rule.
+    rule: u32,
     order: usize,
     layers: Layers,
     conditions: Vec<ContainerCondition>,
 }
 
-fn walk_rules<'a>(rules: &mut dyn Iterator<Item = &'a Rule>, walk: &mut Walk<'a, '_>, layer: Option<&str>) {
+/// Skips the numbers of the style rules in a group that does not apply.
+fn skip_rules(rules: &[Box<Rule>], walk: &mut Walk<'_>) {
+    let mut skipped = Vec::new();
+    style_rules(&mut rules.iter().map(|r| r.as_ref()), &mut skipped);
+    walk.rule += skipped.len() as u32;
+}
+
+fn walk_rules(rules: &mut dyn Iterator<Item = &Rule>, walk: &mut Walk<'_>, layer: Option<&str>) {
     for rule in rules {
         match rule {
             Rule::StyleRule { selectors, declarations } => {
                 let position = layer.map(|name| walk.layers.position(name));
                 walk.index.containers = (!walk.conditions.is_empty()).then(|| Arc::new(walk.conditions.clone()));
-                for selector in selectors {
-                    walk.index.add(selector, declarations, walk.order, position);
+                for (i, selector) in selectors.iter().enumerate() {
+                    walk.index.add(selector, (walk.rule, i as u32), walk.order, position);
                 }
+                walk.rule += 1;
                 walk.order += declarations.len().max(1);
             }
             Rule::AtRule(super::AtRule::Media { condition, rules }) if media_matches(condition, walk.media) => {
@@ -340,6 +393,7 @@ fn walk_rules<'a>(rules: &mut dyn Iterator<Item = &'a Rule>, walk: &mut Walk<'a,
             Rule::AtRule(super::AtRule::Supports { condition, rules }) if supports_matches(condition) => {
                 walk_rules(&mut rules.iter().map(|r| r.as_ref()), walk, layer);
             }
+            Rule::AtRule(super::AtRule::Media { rules, .. } | super::AtRule::Supports { rules, .. }) => skip_rules(rules, walk),
             Rule::AtRule(super::AtRule::Container { name, condition, rules }) => {
                 walk.conditions.push(ContainerCondition { name: name.clone(), condition: condition.clone() });
                 walk_rules(&mut rules.iter().map(|r| r.as_ref()), walk, layer);
@@ -510,7 +564,7 @@ fn keywords_of(property: &str) -> Option<&'static [&'static str]> {
 
 impl StyleEngine {
     pub fn new(stylesheet: StyleSheet) -> Self {
-        Self { stylesheet, user_action: std::cell::OnceCell::new() }
+        Self { stylesheet, user_action: std::cell::OnceCell::new(), index: Default::default() }
     }
 
     /// Each element's own winning declarations (inheritance is the layout's
@@ -542,19 +596,25 @@ impl StyleEngine {
         self.stylesheet.rules().iter().any(queries)
     }
 
-    fn cascade_with(&self, root: &Node, media: &Media, parallel: bool, sizes: &HashMap<usize, ContainerBox>) -> Cascade {
+    /// The rules that apply for `media`, by what they can match. Kept until the media change.
+    fn index(&self, media: &Media) -> std::rc::Rc<RuleIndex> {
+        if let Some((known, index)) = self.index.borrow().as_ref()
+            && known == media
+        {
+            return std::rc::Rc::clone(index);
+        }
         let mut properties = Vec::new();
         collect_properties(&mut self.stylesheet.rules().iter(), media, &mut properties);
         let (universal, root_selector) = PROPERTY_SELECTORS.with(|selectors| selectors.clone());
-        let mut walk = Walk { media, index: RuleIndex::default(), order: 0, layers: Layers::default(), conditions: Vec::new() };
+        let mut walk = Walk { media, index: RuleIndex::default(), rule: 0, order: 0, layers: Layers::default(), conditions: Vec::new() };
         // Registered properties' initial values sit below every layer.
-        for (inherits, declaration) in &properties {
-            let selector = if *inherits { &root_selector } else { &universal };
-            walk.index.add(selector, std::slice::from_ref(declaration), 0, Some(0));
+        for (i, (inherits, declaration)) in properties.into_iter().enumerate() {
+            let selector = if inherits { &root_selector } else { &universal };
+            walk.index.add(selector, (EXTRA + i as u32, 0), 0, Some(0));
+            walk.index.extra.push((selector.clone(), declaration));
         }
         walk_rules(&mut self.stylesheet.rules().iter(), &mut walk, None);
         let mut index = walk.index;
-        index.sizes = sizes.clone();
         index.containers = None;
         if super::super::script::profile::enabled() {
             let classes: usize = index.by_class.values().map(Vec::len).sum();
@@ -562,11 +622,21 @@ impl StyleEngine {
             let ids: usize = index.by_id.values().map(Vec::len).sum();
             log::info!(target: "profile", "cascade index: id={} class={} tag={} other={}", ids, classes, tags, index.other.len());
         }
+        let index = std::rc::Rc::new(index);
+        *self.index.borrow_mut() = Some((*media, std::rc::Rc::clone(&index)));
+        index
+    }
+
+    fn cascade_with(&self, root: &Node, media: &Media, parallel: bool, sizes: &HashMap<usize, ContainerBox>) -> Cascade {
+        let index = self.index(media);
+        let mut rules = Vec::new();
+        style_rules(&mut self.stylesheet.rules().iter(), &mut rules);
+        let matching = Matching { index: &index, rules: &rules, sizes };
         let mut out = HashMap::new();
         if parallel {
-            cascade_parallel(root, &index, &mut out);
+            cascade_parallel(root, &matching, &mut out);
         } else {
-            cascade_node(root, &mut Vec::new(), &index, &mut out);
+            cascade_node(root, &mut Vec::new(), &matching, &mut Shared::default(), &mut out);
         }
         out
     }
@@ -677,19 +747,38 @@ impl StyleEngine {
 
 type Rank = (bool, u32, (u32, u32, u32), usize);
 
-fn keep(declaration: &Declaration, rank: Rank, winners: &mut HashMap<String, (Rank, Declaration)>) {
+/// The winning declaration of each property, by its lowercase name.
+type Winners<'a> = HashMap<std::borrow::Cow<'a, str>, (Rank, &'a Declaration)>;
+
+fn keep<'a>(declaration: &'a Declaration, rank: Rank, winners: &mut Winners<'a>) {
     // Most property names are already lowercase: look them up without allocating a copy.
-    let lowered;
-    let property: &str = if declaration.property.bytes().any(|b| b.is_ascii_uppercase()) {
-        lowered = declaration.property.to_ascii_lowercase();
-        &lowered
+    let property: std::borrow::Cow<'a, str> = if declaration.property.bytes().any(|b| b.is_ascii_uppercase()) {
+        declaration.property.to_ascii_lowercase().into()
     } else {
-        &declaration.property
+        declaration.property.as_str().into()
     };
-    if winners.get(property).is_none_or(|(previous, _)| rank >= *previous) {
-        winners.insert(property.to_string(), (rank, declaration.clone()));
+    match winners.entry(property) {
+        std::collections::hash_map::Entry::Occupied(mut won) => {
+            if rank >= won.get().0 {
+                won.insert((rank, declaration));
+            }
+        }
+        std::collections::hash_map::Entry::Vacant(free) => {
+            free.insert((rank, declaration));
+        }
     }
 }
+
+/// The winners in cascade order.
+fn in_order(winners: Winners<'_>) -> Arc<Vec<Declaration>> {
+    let mut own: Vec<(Rank, &Declaration)> = winners.into_values().collect();
+    own.sort_by_key(|(rank, _)| *rank);
+    Arc::new(own.into_iter().map(|(_, d)| d.clone()).collect())
+}
+
+/// The styles worked out so far, by the rules matched and the `style` attribute: elements that
+/// match the same rules share one list.
+type Shared = HashMap<(Vec<usize>, Option<String>), Arc<Vec<Declaration>>>;
 
 /// Documents smaller than this are styled on the calling thread; spawning
 /// workers costs more than it saves.
@@ -716,7 +805,8 @@ fn element_count(node: &Node, limit: usize) -> usize {
 /// parallel. The largest subtree is split (its root styled here, its children
 /// queued) until every unit is a small share of the document; workers then
 /// take whole units.
-fn cascade_parallel(root: &Node, index: &RuleIndex<'_>, out: &mut Cascade) {
+fn cascade_parallel(root: &Node, index: &Matching<'_>, out: &mut Cascade) {
+    let mut shared = Shared::default();
     let mut sizes = HashMap::new();
     let total = subtree_sizes(root, &mut sizes);
     let target = (total / (crate::parallel::threads() * 8)).max(64);
@@ -727,7 +817,7 @@ fn cascade_parallel(root: &Node, index: &RuleIndex<'_>, out: &mut Cascade) {
             break;
         }
         let (node, ancestors) = units.swap_remove(largest);
-        cascade_element(node, &ancestors, index, out);
+        cascade_element(node, &ancestors, index, &mut shared, out);
         let mut path = ancestors;
         path.push(node);
         units.extend(
@@ -739,7 +829,7 @@ fn cascade_parallel(root: &Node, index: &RuleIndex<'_>, out: &mut Cascade) {
     }
     let styled = crate::parallel::map(&units, |(node, ancestors)| {
         let mut part = HashMap::new();
-        cascade_node(node, &mut ancestors.clone(), index, &mut part);
+        cascade_node(node, &mut ancestors.clone(), index, &mut Shared::default(), &mut part);
         part
     });
     for part in styled {
@@ -757,67 +847,75 @@ fn subtree_sizes(node: &Node, sizes: &mut HashMap<usize, usize>) -> usize {
     size
 }
 
-fn cascade_node<'a>(node: &'a Node, ancestors: &mut Vec<&'a Node>, index: &RuleIndex<'_>, out: &mut Cascade) {
+fn cascade_node<'a>(node: &'a Node, ancestors: &mut Vec<&'a Node>, index: &Matching<'_>, shared: &mut Shared, out: &mut Cascade) {
     if !matches!(node.node_type(), NodeType::Element { .. }) {
         return;
     }
     crate::stack::grow(|| {
-        cascade_element(node, ancestors, index, out);
+        cascade_element(node, ancestors, index, shared, out);
         ancestors.push(node);
         for child in node.children() {
-            cascade_node(child, ancestors, index, out);
+            cascade_node(child, ancestors, index, shared, out);
         }
         ancestors.pop();
     });
 }
 
 /// One element's winning declarations, and its `::before`/`::after` ones.
-fn cascade_element(node: &Node, ancestors: &[&Node], index: &RuleIndex<'_>, out: &mut Cascade) {
+fn cascade_element(node: &Node, ancestors: &[&Node], matching: &Matching<'_>, shared: &mut Shared, out: &mut Cascade) {
     let NodeType::Element { tag_name, .. } = node.node_type() else {
         return;
     };
-    let mut winners: HashMap<String, (Rank, Declaration)> = HashMap::new();
-    let mut before: HashMap<String, (Rank, Declaration)> = HashMap::new();
-    let mut after: HashMap<String, (Rank, Declaration)> = HashMap::new();
-    let mut marker: HashMap<String, (Rank, Declaration)> = HashMap::new();
-    for candidate in index.candidates(node, &tag_name.to_ascii_lowercase()) {
+    // The rules that match, for the element itself and for its generated boxes.
+    let mut own: Vec<&Candidate> = Vec::new();
+    let mut boxes: [Vec<&Candidate>; 3] = Default::default();
+    for candidate in matching.index.candidates(node, &tag_name.to_ascii_lowercase()) {
         if let Some(conditions) = &candidate.containers {
-            if !conditions.iter().all(|condition| container_holds(condition, ancestors, &index.sizes)) {
+            if !conditions.iter().all(|condition| container_holds(condition, ancestors, matching.sizes)) {
                 continue;
             }
         }
-        let s = &candidate.selector.specificity;
-        let target = match candidate.pseudo.as_ref() {
+        match candidate.pseudo.as_ref() {
             Some((pseudo, rest)) => {
-                if !matches_components(node, ancestors, rest) {
-                    continue;
-                }
-                match pseudo {
-                    Pseudo::Before => &mut before,
-                    Pseudo::After => &mut after,
-                    Pseudo::Marker => &mut marker,
+                if matches_components(node, ancestors, rest) {
+                    boxes[match pseudo {
+                        Pseudo::Before => 0,
+                        Pseudo::After => 1,
+                        Pseudo::Marker => 2,
+                    }]
+                    .push(candidate);
                 }
             }
             None => {
-                if !matches_selector(node, ancestors, candidate.selector) {
-                    continue;
+                if matches_selector(node, ancestors, matching.rule(candidate).0) {
+                    own.push(candidate);
                 }
-                &mut winners
             }
-        };
-        for (offset, declaration) in candidate.declarations.iter().enumerate() {
-            let layer = layer_rank(candidate.layer, declaration.important);
-            keep(declaration, (declaration.important, layer, (s.0, s.1, s.2), candidate.order + offset), target);
         }
     }
-    for (pseudo, found) in [(Pseudo::Before, before), (Pseudo::After, after), (Pseudo::Marker, marker)] {
-        if !found.is_empty() {
-            let mut own: Vec<(Rank, Declaration)> = found.into_values().collect();
-            own.sort_by_key(|(rank, _)| *rank);
-            out.insert(pseudo_key(node.id(), pseudo), own.into_iter().map(|(_, d)| d).collect());
+    let won = |matched: &[&Candidate]| {
+        let mut winners = Winners::new();
+        for candidate in matched {
+            let (selector, declarations) = matching.rule(candidate);
+            let s = &selector.specificity;
+            for (offset, declaration) in declarations.iter().enumerate() {
+                let layer = layer_rank(candidate.layer, declaration.important);
+                keep(declaration, (declaration.important, layer, (s.0, s.1, s.2), candidate.order + offset), &mut winners);
+            }
+        }
+        winners
+    };
+    let key = |matched: &[&Candidate]| matched.iter().map(|c| std::ptr::from_ref::<Candidate>(c) as usize).collect::<Vec<_>>();
+    for (pseudo, matched) in [Pseudo::Before, Pseudo::After, Pseudo::Marker].into_iter().zip(&boxes) {
+        if matched.iter().any(|candidate| !matching.rule(candidate).1.is_empty()) {
+            let list = shared.entry((key(matched), None)).or_insert_with(|| in_order(won(matched)));
+            out.insert(pseudo_key(node.id(), pseudo), Arc::clone(list));
         }
     }
-    if let Some(inline) = node.get_attribute("style") {
+    let inline = node.get_attribute("style");
+    let list = shared.entry((key(&own), inline.map(str::to_string))).or_insert_with(|| {
+        let mut winners = won(&own);
+        let Some(inline) = inline else { return in_order(winners) };
         let parsed = super::parser::CssParser::new(format!("* {{{inline}}}")).parse();
         let mut order = usize::MAX / 2;
         for rule in parsed.style_rules() {
@@ -828,10 +926,9 @@ fn cascade_element(node: &Node, ancestors: &[&Node], index: &RuleIndex<'_>, out:
                 }
             }
         }
-    }
-    let mut own: Vec<(Rank, Declaration)> = winners.into_values().collect();
-    own.sort_by_key(|(rank, _)| *rank);
-    out.insert(node.id(), own.into_iter().map(|(_, d)| d).collect());
+        in_order(winners)
+    });
+    out.insert(node.id(), Arc::clone(list));
 }
 
 /// Whether a container condition holds for the nearest ancestor that is a matching container.

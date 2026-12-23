@@ -448,7 +448,7 @@ fn container_sizes(
     for (node, declarations) in cascade {
         let mut kind = None;
         let mut name = None;
-        for declaration in declarations {
+        for declaration in declarations.iter() {
             let value = match &declaration.value {
                 Value::Keyword(word) => Some(word.clone()),
                 Value::String(text) => Some(text.clone()),
@@ -486,7 +486,7 @@ pub fn layout_page(
 ) -> (DisplayList, crate::css::style::Cascade) {
     let viewport = computed::Viewport { width: width as f32, height: height as f32 };
     let media = crate::css::style::Media { width: viewport.width, height: viewport.height, dark };
-    let composed = shadow::compose(root);
+    let composed = crate::script::profile::part(crate::script::profile::COMPOSE, || shadow::compose(root));
     let root: &crate::dom::Node = &composed;
     let style = |sizes: &HashMap<usize, crate::css::container::ContainerBox>| {
         let cascading = crate::script::profile::enabled().then(std::time::Instant::now);
@@ -1004,6 +1004,7 @@ impl LayoutService {
                 layout_page(&root, &styles, &images, &frames, measure.as_ref(), css_viewport, self.dark.get(), &scrolls, &mut sizes)
             })
         };
+        let after = crate::script::profile::enabled().then(std::time::Instant::now);
         let mut list = if zoom == 1.0 { list } else { list.scaled(zoom) };
         let ignored = inheriting_none(&self.root.borrow(), &cascade, &["pointer-events"], &[]);
         *self.unselectable.borrow_mut() = inheriting_none(&self.root.borrow(), &cascade, &["user-select", "-webkit-user-select"], &["button"]);
@@ -1024,6 +1025,9 @@ impl LayoutService {
         *self.current.borrow_mut() = Some(list.clone());
         *self.cascade.borrow_mut() = cascade;
         self.resolved.borrow_mut().clear();
+        if let Some(after) = after {
+            crate::script::profile::record(crate::script::profile::AFTER, after.elapsed());
+        }
         list
     }
 

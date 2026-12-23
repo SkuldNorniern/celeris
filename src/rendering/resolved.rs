@@ -141,7 +141,7 @@ impl LayoutService {
         computed::with_quirks(self.quirks.get(), || {
             for at in path.iter().rev().filter(|at| !at.is_element("#document") && !at.is_element(super::shadow::SHADOW_ROOT_TAG)) {
                 let entry = resolved.entry(at.id()).or_insert_with(|| {
-                    let own = cascade.get(&at.id()).map(Vec::as_slice).unwrap_or(&[]);
+                    let own = cascade.get(&at.id()).map_or(&[][..], |own| own.as_slice());
                     let above = parent.as_ref().map(|(_, style)| Rc::clone(style)).unwrap_or_else(|| Rc::new(Style::initial()));
                     Resolved {
                         style: Rc::new(computed::compute(at, own, &above, viewport)),

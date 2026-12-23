@@ -20,6 +20,18 @@ pub const TIMERS: u32 = u32::MAX - 7;
 pub const NETWORK: u32 = u32::MAX - 8;
 /// Time computing the cascade (style matching) of a layout.
 pub const CASCADE: u32 = u32::MAX - 9;
+/// The parts of a layout: shadow trees put in place, generated boxes, computed styles, text
+/// widths (within placing), boxes placed, the display list made of them, and the indexes after.
+pub const COMPOSE: u32 = u32::MAX - 10;
+pub const GENERATED: u32 = u32::MAX - 11;
+pub const STYLES: u32 = u32::MAX - 12;
+pub const WIDTHS: u32 = u32::MAX - 13;
+pub const BOXES: u32 = u32::MAX - 14;
+pub const PLACE: u32 = u32::MAX - 15;
+pub const PAINT: u32 = u32::MAX - 16;
+pub const AFTER: u32 = u32::MAX - 17;
+/// Animation and transition events looked for after a layout.
+pub const MOTION: u32 = u32::MAX - 18;
 
 const REPORT_EVERY: Duration = Duration::from_secs(2);
 
@@ -42,6 +54,17 @@ pub fn record(key: u32, took: Duration) {
         entry.0 += 1;
         entry.1 += took;
     });
+}
+
+/// Runs `work`, recording its time under `key` when profiling is on.
+pub fn part<T>(key: u32, work: impl FnOnce() -> T) -> T {
+    if !enabled() {
+        return work();
+    }
+    let started = Instant::now();
+    let result = work();
+    record(key, started.elapsed());
+    result
 }
 
 /// Awaits `future`, recording its wall time under `key` when profiling is on.
@@ -72,7 +95,7 @@ pub fn report_if_due(name: impl Fn(u32) -> String) {
     STATS.with(|stats| {
         let mut rows: Vec<(u32, u64, Duration)> = stats.borrow().iter().map(|(k, (n, t))| (*k, *n, *t)).collect();
         rows.sort_by(|a, b| b.2.cmp(&a.2));
-        for (key, calls, total) in rows.iter().take(12) {
+        for (key, calls, total) in rows.iter().take(20) {
             eprintln!("[profile] {} calls={} total={} ms", name(*key), calls, total.as_millis());
         }
         stats.borrow_mut().clear();
@@ -90,6 +113,15 @@ pub fn label(key: u32) -> String {
         TIMERS => "timers and their tasks".to_string(),
         NETWORK => "network wait".to_string(),
         CASCADE => "cascade (style matching)".to_string(),
+        COMPOSE => "layout: shadow trees".to_string(),
+        GENERATED => "layout: generated boxes".to_string(),
+        STYLES => "layout: computed styles".to_string(),
+        WIDTHS => "layout: text widths".to_string(),
+        BOXES => "layout: boxes tried".to_string(),
+        PLACE => "layout: placing".to_string(),
+        PAINT => "layout: display list".to_string(),
+        AFTER => "layout: indexes".to_string(),
+        MOTION => "motion events".to_string(),
         key if key >= 10_000 => format!("web host op +{}", key - 10_000),
         key => format!("dom binding {key}"),
     }

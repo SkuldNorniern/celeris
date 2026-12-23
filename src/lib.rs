@@ -426,7 +426,7 @@ impl Browser {
         let page = self.page.as_ref()?;
         let mut list = page.layout.current_list();
         self.paint_selection(&mut list);
-        self.schedule_motion_events();
+        script::profile::part(script::profile::MOTION, || self.schedule_motion_events());
         if let Some(page) = self.page.as_mut() {
             page.images.scan_due = true;
         }
