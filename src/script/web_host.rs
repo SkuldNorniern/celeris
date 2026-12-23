@@ -196,7 +196,7 @@ fn bytes_of(value: Option<&Value>, heap: &Heap) -> Option<Vec<u8>> {
 fn uint8_array(bytes: Vec<u8>, heap: &mut Heap) -> Value {
     let length = bytes.len();
     let buffer = heap.alloc_array_buffer(bytes);
-    Value::Object(heap.alloc_typed_view(TypedView { kind: ElementKind::Uint8, buffer, offset: 0, length }))
+    Value::Object(heap.alloc_typed_view(TypedView { kind: ElementKind::Uint8, buffer, offset: 0, length, tracking: false }))
 }
 
 fn int_arg(args: &[Value], index: usize) -> u32 {
