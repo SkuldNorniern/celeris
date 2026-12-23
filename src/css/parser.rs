@@ -112,6 +112,12 @@ mod regression_tests {
     }
 
     #[test]
+    fn escaped_brackets_do_not_swallow_the_rules_after_them() {
+        let sheet = CssParser::new(r".a[%\:has\(\.x]:after{color:red}.b[*|\:has\(\.x\%20]:after{color:red}.c{color:red}".into()).parse();
+        assert_eq!(sheet.rules().len(), 2);
+    }
+
+    #[test]
     fn media_rule_recovers_after_an_unsupported_child() {
         let sheet = CssParser::new("@media screen { svg|a { color: blue } p { color: red } } h1 { color: black }".into()).parse();
         assert_eq!(sheet.rules().len(), 2);
@@ -256,6 +262,8 @@ impl CssParser {
                 continue;
             }
             match ch {
+                // An escaped bracket is part of a name.
+                '\\' => { self.next_char(); if self.eof() { return; } }
                 '\'' | '"' => { quote = Some(ch); }
                 '(' | '[' => parentheses += 1,
                 ')' | ']' => parentheses = parentheses.saturating_sub(1),
@@ -800,6 +808,11 @@ impl CssParser {
                 }
                 '[' => {
                     self.next_char();
+                    // `[*|name]`: the name in any namespace.
+                    if self.input[self.position..].starts_with("*|") {
+                        self.next_char();
+                        self.next_char();
+                    }
                     let attr_name = self.parse_identifier();
                     if attr_name.is_empty() {
                         break;
