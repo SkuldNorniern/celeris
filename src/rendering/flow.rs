@@ -3002,13 +3002,14 @@ impl<'a> Context<'a> {
             let frame_w = resolve_edges(&s.padding, width)[1] + resolve_edges(&s.padding, width)[3] + s.border[1] + s.border[3];
             let to_border = |w: f32| if s.border_box { w } else { w + frame_w };
             let max = self.item_max_content(node, s, style) - margins[1] - margins[3];
-            // A zero basis (flex: 1) would otherwise measure as its min-content in intrinsic sizing.
-            let zero_basis = matches!(s.basis, Len::Fixed { px, pct } if px == 0.0 && pct == 0.0);
-            let base = if measure && zero_basis {
-                max
+            let basis = definite(s.basis, width).map(to_border);
+            let base = if let (true, Some(basis)) = (measure, basis) {
+                // In intrinsic sizing an item wants its content's width. The basis only limits
+                // an item that cannot grow, or cannot shrink, away from it.
+                let most = if s.grow > 0.0 { max } else { max.min(basis) };
+                if s.shrink > 0.0 { most } else { most.max(basis) }
             } else {
-                definite(s.basis, width)
-                    .map(to_border)
+                basis
                     .or_else(|| definite(s.width, width).map(to_border))
                     .unwrap_or(max)
             };
@@ -3867,6 +3868,18 @@ mod tests {
         );
         let h = |id: &str| list.hits().iter().rev().find(|h| h.node == ids[id]).map(|h| h.height);
         assert_eq!(h("empty"), Some(0.0), "empty item height");
+    }
+
+    #[test]
+    fn a_tiny_flex_basis_does_not_collapse_a_shrink_to_fit_row() {
+        let (list, ids) = laid_out(
+            "<html><body style='margin:0'><div id='outer' class='o'><div class='s'><div class='b'><div id='text' class='t'>hello</div></div></div></div></body></html>",
+            ".o{display:inline-block} .s{display:flex;flex:1;flex-basis:0.000000001px} .b{display:flex;flex:1;flex-basis:0.000000001px;min-width:0} .t{flex:1 1 0.0001px;overflow:hidden}",
+            600.0,
+        );
+        let width = |id: &str| list.hits().iter().find(|h| h.node == ids[id]).map(|h| h.width);
+        assert_eq!(width("outer"), Some(40.0));
+        assert_eq!(width("text"), Some(40.0));
     }
 
     #[test]
