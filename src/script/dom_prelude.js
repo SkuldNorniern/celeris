@@ -14,6 +14,15 @@
   // The engine's console joins plain String() of each argument, so an object prints as "[object Object]"
   // and an Error loses its stack. Format the arguments here: errors as message and stack, objects and arrays
   // as short JSON-like text (depth and length capped), everything else as String().
+  // JSON.parse converts its argument with ToString, as the spec says. Liora throws "JSON.parse requires
+  // a string" for null and undefined, which Polymer's attribute decoding hits (`JSON.parse(null)` is null).
+  if (typeof JSON.parse === 'function') {
+    var nativeJsonParse = JSON.parse;
+    JSON.parse = function parse(text, reviver) {
+      return arguments.length > 1 ? nativeJsonParse(String(text), reviver) : nativeJsonParse(String(text));
+    };
+  }
+
   var CONSOLE_DEPTH = 3;
   var CONSOLE_LENGTH = 400;
   function capped(text) {
@@ -433,6 +442,9 @@
         map[i] = attr;
         if (!(names[i] in map)) map[names[i]] = attr;
       }
+      // `length` is an own data property: Liora's Array.from and slice read an inherited or getter
+      // `length` as 0 (repro in the commit notes), and pages turn this map into arrays with them.
+      Object.defineProperty(map, 'length', { value: entries.length });
       Object.defineProperty(map, '__entries', { value: entries });
       Object.defineProperty(map, '__version', { value: version });
       Object.defineProperty(this, '__celerisAttrMap', { value: map, configurable: true, writable: true });
