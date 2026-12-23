@@ -8,6 +8,8 @@ use crate::dom::{Node, NodeType};
 
 pub struct StyleEngine {
     stylesheet: StyleSheet,
+    /// The compounds that follow the pointer, a press or focus, found on first use.
+    user_action: std::cell::OnceCell<Vec<UserAction>>,
 }
 
 /// What `@media` conditions are checked against, in CSS pixels.
@@ -500,7 +502,7 @@ fn keywords_of(property: &str) -> Option<&'static [&'static str]> {
 
 impl StyleEngine {
     pub fn new(stylesheet: StyleSheet) -> Self {
-        Self { stylesheet }
+        Self { stylesheet, user_action: std::cell::OnceCell::new() }
     }
 
     /// Each element's own winning declarations (inheritance is the layout's
@@ -854,6 +856,114 @@ thread_local! {
 /// Replaces the interaction state the cascade matches on this thread.
 pub fn set_interaction(state: Interaction) {
     INTERACTION.with(|current| *current.borrow_mut() = state);
+}
+
+/// A compound with a user-action pseudo-class: the states it follows, and its simple parts that
+/// an element must match for the state to matter.
+struct UserAction {
+    hover: bool,
+    active: bool,
+    focus: bool,
+    parts: Vec<SelectorComponent>,
+}
+
+/// The user-action compounds of `rules`, each once.
+fn user_actions<'a>(rules: &mut dyn Iterator<Item = &'a Rule>, seen: &mut std::collections::HashSet<String>, out: &mut Vec<UserAction>) {
+    for rule in rules {
+        match rule {
+            Rule::StyleRule { selectors, .. } => {
+                for selector in selectors {
+                    let compounds = selector.components.split(|c| {
+                        matches!(c, SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent | SelectorComponent::Sibling)
+                    });
+                    for compound in compounds {
+                        let Some(found) = user_action(compound) else { continue };
+                        if seen.insert(format!("{:?}{}{}{}", found.parts, found.hover, found.active, found.focus)) {
+                            out.push(found);
+                        }
+                    }
+                }
+            }
+            Rule::AtRule(
+                super::AtRule::Media { rules, .. }
+                | super::AtRule::Supports { rules, .. }
+                | super::AtRule::Layer { rules, .. }
+                | super::AtRule::Container { rules, .. },
+            ) => user_actions(&mut rules.iter().map(|rule| rule.as_ref()), seen, out),
+            _ => {}
+        }
+    }
+}
+
+fn user_action(compound: &[SelectorComponent]) -> Option<UserAction> {
+    let mut found = UserAction { hover: false, active: false, focus: false, parts: Vec::new() };
+    let mut anywhere = false;
+    for component in compound {
+        match component {
+            SelectorComponent::PseudoClass(name) => {
+                let name = name.to_ascii_lowercase();
+                let (head, argument) = name.split_once('(').unwrap_or((&name, ""));
+                let follows = |state: &str| head.starts_with(state) || argument.contains(&format!(":{state}"));
+                let (hover, active, focus) = (follows("hover"), follows("active"), follows("focus"));
+                found.hover |= hover;
+                found.active |= active;
+                found.focus |= focus;
+                // An argument can test other elements than the compound's own.
+                let nested = !argument.is_empty() && (hover || active || focus);
+                anywhere |= nested && (head == "has" || argument.contains([' ', '>', '+', '~']));
+            }
+            // Marks the composed shadow tree adds, absent from the page's own tree.
+            SelectorComponent::Attribute(name, _) if name.starts_with("data-celeris-") => {}
+            SelectorComponent::PseudoElement(_) => {}
+            _ => found.parts.push(component.clone()),
+        }
+    }
+    if anywhere {
+        found.parts.clear();
+    }
+    (found.hover || found.active || found.focus).then_some(found)
+}
+
+impl StyleEngine {
+    /// Whether going from the current interaction to `next` can change which rules apply in the
+    /// tree under `root`.
+    pub fn interaction_matters(&self, root: &Node, next: &Interaction) -> bool {
+        let changed = |a: &[usize], b: &[usize]| -> Vec<usize> {
+            a.iter().filter(|id| !b.contains(id)).chain(b.iter().filter(|id| !a.contains(id))).copied().collect()
+        };
+        let (hover, active, focus) = INTERACTION.with(|state| {
+            let state = state.borrow();
+            let mut focus = changed(&state.focus_chain, &next.focus_chain);
+            if state.focus != next.focus || state.focus_visible != next.focus_visible {
+                focus.extend(state.focus.into_iter().chain(next.focus));
+            }
+            (changed(&state.hover, &next.hover), changed(&state.active, &next.active), focus)
+        });
+        if hover.is_empty() && active.is_empty() && focus.is_empty() {
+            return false;
+        }
+        let actions = self.user_action.get_or_init(|| {
+            let mut out = Vec::new();
+            user_actions(&mut self.stylesheet.rules().iter(), &mut Default::default(), &mut out);
+            out
+        });
+        if actions.is_empty() {
+            return false;
+        }
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            let id = node.id();
+            let (hover, active, focus) = (hover.contains(&id), active.contains(&id), focus.contains(&id));
+            let touched = |action: &UserAction| (action.hover && hover) || (action.active && active) || (action.focus && focus);
+            if (hover || active || focus)
+                && actions.iter().any(|action| touched(action) && action.parts.iter().all(|part| matches_simple(node, part)))
+            {
+                return true;
+            }
+            stack.extend(node.children());
+        }
+        false
+    }
 }
 
 /// Whether a user-action pseudo-class holds for the element `id`.

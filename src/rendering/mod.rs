@@ -654,6 +654,11 @@ impl LayoutService {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty.get()
+    }
+
     /// Records that the page changed, so the next geometry read lays it out again.
     pub fn mark_dirty(&self) {
         if crate::script::profile::enabled() {
@@ -741,7 +746,7 @@ impl LayoutService {
     }
 
     /// Records the user's interaction (the hovered, pressed and focused elements) for the
-    /// cascade, and lays the page out again on the next read.
+    /// cascade. The page is laid out again on the next read when a rule follows the change.
     pub fn set_interaction(&self, hover: Option<usize>, active: Option<usize>, focus: Option<usize>, focus_visible: bool) {
         let state = {
             let root = self.root.borrow();
@@ -753,8 +758,11 @@ impl LayoutService {
                 focus_visible,
             }
         };
+        let matters = self.styles.borrow().interaction_matters(&self.root.borrow(), &state);
         crate::css::style::set_interaction(state);
-        self.mark_dirty();
+        if matters {
+            self.mark_dirty();
+        }
     }
 
     /// The document's scroll offset (x, y) in page pixels.

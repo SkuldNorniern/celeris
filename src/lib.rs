@@ -388,21 +388,11 @@ impl Browser {
     }
 
     /// Rebuilds the current document's frame without fetching resources or
-    /// re-running scripts. Returns None before a page has loaded.
+    /// re-running scripts, laying the page out only if it changed. Returns None before a page has loaded.
     pub fn reflow(&mut self) -> Option<rendering::DisplayList> {
-        self.frame(true)
-    }
-
-    /// The frame for a change that cannot alter the layout: a scroll or a selection. The last list is
-    /// reused with the selection painted; a page that did change is laid out again all the same.
-    pub fn repaint(&mut self) -> Option<rendering::DisplayList> {
-        self.frame(false)
-    }
-
-    fn frame(&mut self, laid_out: bool) -> Option<rendering::DisplayList> {
         self.sync_field_caret();
         let page = self.page.as_ref()?;
-        let mut list = if laid_out { page.layout.relayout() } else { page.layout.current_list() };
+        let mut list = page.layout.current_list();
         self.paint_selection(&mut list);
         self.schedule_motion_events();
         if let Some(page) = self.page.as_mut() {
@@ -571,6 +561,7 @@ impl Browser {
             if let Some(page) = self.page.as_mut() {
                 if let Some(list) = reflowed {
                     page.layout.frames.borrow_mut().insert(node, std::sync::Arc::new(list));
+                    page.layout.mark_dirty();
                 }
                 page.child_frames.insert(node, child);
             }
@@ -740,6 +731,7 @@ impl Browser {
             }
             for (node, list) in repainted.iter() {
                 page.layout.frames.borrow_mut().insert(*node, list.clone());
+                page.layout.mark_dirty();
             }
         }
         ran |= !repainted.is_empty();
@@ -887,6 +879,7 @@ impl Browser {
             }
         };
         if changed {
+            page.layout.mark_dirty();
             self.script.dispatch_event(node, "input");
         }
         changed
@@ -1120,6 +1113,7 @@ impl Browser {
 
     fn toggle_checked(&mut self, node: usize, set: Option<bool>) {
         let Some(page) = self.page.as_ref() else { return };
+        page.layout.mark_dirty();
         let mut root = page.root.borrow_mut();
         let group = find_node(&root, node).and_then(|n| n.get_attribute("name").map(str::to_string));
         let checked = match find_node(&root, node) {
@@ -4751,6 +4745,20 @@ window.__log = log;
         assert!(browser.page.as_ref().unwrap().layout.hit_test((x, y)).is_some(), "hits use window pixels");
         browser.set_zoom(1.0);
         assert_eq!(box_width(&browser), 100.0);
+    }
+
+    #[tokio::test]
+    async fn a_hover_lays_the_page_out_only_when_a_rule_follows_it() {
+        let html = r##"<style>.menu:hover .item { width: 50px } p:not(.x:active) { margin: 0 } div { height: 20px }</style>
+<div id="plain">a</div><div class="menu" id="menu"><div class="item" id="item">b</div></div>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/").await.unwrap();
+        browser.reflow().unwrap();
+        let (plain, item) = (center_of(&mut browser, "plain"), center_of(&mut browser, "item"));
+        browser.pointer_move(plain.0, plain.1);
+        assert!(!browser.page.as_ref().unwrap().layout.is_dirty(), "no rule follows a hover of the plain block");
+        browser.pointer_move(item.0, item.1);
+        assert!(browser.page.as_ref().unwrap().layout.is_dirty(), "the menu's rule follows it");
     }
 
     #[tokio::test]
