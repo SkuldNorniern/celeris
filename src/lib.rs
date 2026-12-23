@@ -287,6 +287,24 @@ struct Page {
     told: (u64, (f32, f32)),
 }
 
+impl Page {
+    /// The nearest link at or above `node`: its node and absolute address.
+    fn link_at(&self, node: usize) -> Option<(usize, String)> {
+        fn walk<'a>(node: &'a dom::Node, id: usize, link: Option<&'a dom::Node>) -> Option<Option<&'a dom::Node>> {
+            let link = if node.is_element("a") && node.get_attribute("href").is_some() { Some(node) } else { link };
+            if node.id() == id {
+                return Some(link);
+            }
+            node.children().iter().find_map(|child| walk(child, id, link))
+        }
+        let root = self.root.borrow();
+        let link = walk(&root, node, None).flatten()?;
+        let base = url::Url::parse(&self.base_url).ok();
+        let url = url::Url::parse_with_base(link.get_attribute("href")?.trim(), base.as_ref()).ok()?.to_string();
+        (!url.starts_with("javascript:")).then(|| (link.id(), url))
+    }
+}
+
 #[derive(Clone)]
 pub struct BrowserConfig {
     pub headless: bool,
@@ -1287,12 +1305,21 @@ impl Browser {
     /// [`Browser::pointer_up`] for the given button. Only the primary button clicks; another
     /// button's release sends auxclick instead, and its outcome has no navigation or target.
     pub fn pointer_up_button(&mut self, x: f32, y: f32, button: u8) -> ClickOutcome {
+        let pressed = if button == 0 { self.pressing.take() } else { None };
         if button == 0 {
-            self.pressing = None;
             self.dragging = false;
         }
         let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
-        let result = self.script.dispatch_pointer_up(node as u32, x, y, button);
+        let mut result = self.script.dispatch_pointer_up(node as u32, x, y, button);
+        // A page whose scripts were stopped still has working links.
+        if result.refused
+            && let Some(at) = pressed
+            && let Some(page) = self.page.as_ref()
+            && let Some((link, url)) = page.link_at(node)
+            && page.layout.hit_test(at).and_then(|from| page.link_at(from)).is_some_and(|(from, _)| from == link)
+        {
+            result.navigate = Some(url);
+        }
         if !result.prevented && result.target != 0 {
             self.control_default(result.target);
         }
@@ -2839,6 +2866,17 @@ mod tests {
     }
 
     #[cfg(feature = "liora")]
+    #[tokio::test]
+    async fn links_work_after_the_page_scripts_were_stopped() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html("<body style='margin:0'><a href='next.html' style='display:block;height:50px'><b>go</b></a></body>", "https://fixture.invalid/a/").await.unwrap();
+        browser.set_interrupt_flag(Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))));
+        browser.pointer_down_clicks(5.0, 5.0, 0, 1);
+        assert_eq!(browser.pointer_up(5.0, 5.0).navigate.as_deref(), Some("https://fixture.invalid/a/next.html"));
+        browser.pointer_down_clicks(5.0, 300.0, 0, 1);
+        assert_eq!(browser.pointer_up(5.0, 5.0).navigate, None, "the press began elsewhere");
+    }
+
     #[tokio::test]
     async fn pump_runs_scheduled_work_and_reports_whether_anything_ran() {
         let mut browser = super::Browser::new(super::BrowserConfig {

@@ -45,6 +45,8 @@ pub struct PointerOutcome {
     pub target: usize,
     /// The address a link the click was on leads to in a new tab, when it was not prevented.
     pub open_tab: Option<String>,
+    /// Whether the page's scripts could not run, so no event fired.
+    pub refused: bool,
 }
 
 /// Something a page asked of the browser it runs in.
@@ -422,7 +424,7 @@ mod liora_engine {
             Value::String(url) if !url.is_empty() => Some(url.to_string()),
             _ => None,
         };
-        super::PointerOutcome { prevented, navigate, target, open_tab }
+        super::PointerOutcome { prevented, navigate, target, open_tab, refused: false }
     }
 
     fn page_realm() -> Realm {
@@ -821,7 +823,7 @@ impl ScriptEngine for LioraEngine {
 
         fn dispatch_pointer_up(&mut self, node: u32, x: f32, y: f32, button: u8) -> super::PointerOutcome {
             if self.run_script(&format!("__celeris_pointer_up({node}, {x}, {y}, {button});"), "pointer up").is_err() {
-                return super::PointerOutcome::default();
+                return super::PointerOutcome { refused: true, ..Default::default() };
             }
             pointer_outcome(&self.realm)
         }
@@ -869,13 +871,20 @@ impl ScriptEngine for LioraEngine {
         }
 
         fn microtask_checkpoint(&mut self) {
+            // A stopped page runs nothing more; its waiting jobs would fail at every turn.
+            if self.watch.memory_stopped() || self.watch.stopped() {
+                return;
+            }
             let host = ConsoleHost {
                 console: self.console.clone(),
                 web: Rc::clone(&self.web),
                 document: self.document.clone(),
                 imports: Rc::clone(&self.imports),
             };
-            if let Err(error) = self.realm.perform_microtask_checkpoint(&host) {
+            self.watch.begin();
+            let result = self.realm.perform_microtask_checkpoint(&host);
+            self.watch.end();
+            if let Err(error) = result {
                 log::warn!(target: "javascript", "microtasks: {}", plain(&error.to_string()));
             }
         }
