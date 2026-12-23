@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use aurea::elements::{Orientation, Stack};
+use aurea::elements::{Axis, Stack};
 use aurea::render::{Canvas, RendererBackend, request_canvas_redraw};
 use aurea::ui::UiState;
 use aurea::{Container, Window, WindowEvent};
@@ -16,8 +16,8 @@ const HEIGHT: u32 = 800;
 const HOME_URL: &str = "https://example.com";
 
 pub fn run(start: Option<&str>) -> aurea::AureaResult<()> {
-    let mut window = Window::new("Celeris Shell", WIDTH as i32, HEIGHT as i32)?;
-    let canvas = Canvas::new(WIDTH, HEIGHT, RendererBackend::Cpu)?;
+    let mut window = Window::new("Celeris Shell", (WIDTH, HEIGHT))?;
+    let canvas = Canvas::new((WIDTH, HEIGHT), RendererBackend::Cpu)?;
     canvas.set_background_color(color::CHROME);
     let id = canvas.id();
 
@@ -79,7 +79,7 @@ pub fn run(start: Option<&str>) -> aurea::AureaResult<()> {
     let first = lock(&shared).navigate(start.unwrap_or(HOME_URL), true);
     loader::spawn(Arc::clone(&shared), id, first);
 
-    let mut layout = Stack::new(Orientation::Vertical)?;
+    let mut layout = Stack::new(Axis::Vertical)?;
     layout.add(canvas)?;
     window.set_content(layout)?;
     let window = Rc::new(window);
