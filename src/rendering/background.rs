@@ -182,6 +182,15 @@ pub fn paint(
     }
 }
 
+/// Where a mask image sits in its box: x, y, width, height, kept inside the box.
+pub fn mask_rect(size: Size, position: &[Len; 2], natural: Option<(f32, f32)>, w: f32, h: f32) -> [f32; 4] {
+    let (tw, th) = tile_size(size, natural, w, h);
+    if tw <= 0.0 || th <= 0.0 || tw > w + 0.5 || th > h + 0.5 {
+        return [0.0, 0.0, w, h];
+    }
+    [position[0].or_zero(w - tw), position[1].or_zero(h - th), tw, th]
+}
+
 fn tile_size(size: Size, natural: Option<(f32, f32)>, aw: f32, ah: f32) -> (f32, f32) {
     match (size, natural) {
         (Size::Cover, Some((w, h))) => {

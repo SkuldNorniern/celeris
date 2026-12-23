@@ -11,6 +11,15 @@ use super::background::{Extent, Fit, Layers, Line, Picture, Shadow, Size, Stop};
 use crate::css::{Declaration, Unit, Value};
 use crate::dom::Node;
 
+/// Where an inline-level box sits in its line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineAlign {
+    Baseline,
+    Middle,
+    Top,
+    Bottom,
+}
+
 /// A length that may depend on the containing block: `px + pct% of base`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Len {
@@ -208,6 +217,12 @@ pub struct Style {
     pub background_image: Option<String>,
     /// `mask-image: url(...)`: the box shows the image's shape in its background colour.
     pub mask_image: Option<String>,
+    /// `mask-size` and `mask-position`.
+    pub mask_size: Size,
+    pub mask_position: [Len; 2],
+    /// `vertical-align` of an inline-level box, with its rise above the baseline.
+    pub line_align: LineAlign,
+    pub box_rise: f32,
     pub overflow_hidden: bool,
     /// `overflow: auto` or `scroll` (on either axis): the box scrolls its content with the wheel.
     pub overflow_scroll: bool,
@@ -314,6 +329,10 @@ impl Style {
             background: None,
             background_image: None,
             mask_image: None,
+            mask_size: Size::AUTO,
+            mask_position: [Len::ZERO; 2],
+            line_align: LineAlign::Baseline,
+            box_rise: 0.0,
             overflow_hidden: false,
             overflow_scroll: false,
             appearance_none: false,
@@ -442,13 +461,29 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
     let custom: Vec<&Declaration> = own.iter().filter(|d| d.property.starts_with("--")).collect();
     if !custom.is_empty() {
         let mut vars = (*style.vars).clone();
-        for declaration in custom {
+        for declaration in &custom {
             // `initial` is the guaranteed-invalid value: references to the property use their fallback.
             if matches!(&declaration.value, Value::Keyword(k) if k.eq_ignore_ascii_case("initial")) {
                 vars.remove(&declaration.property);
             } else {
                 vars.insert(declaration.property.clone(), declaration.value.clone());
             }
+        }
+        // A property that refers to itself, directly or through others, is invalid.
+        let looped: Vec<&String> = custom.iter().map(|d| &d.property).filter(|name| refers_to(vars.get(*name), name, &vars, 0)).collect();
+        for name in looped {
+            vars.remove(name);
+        }
+        // References are resolved here, with this element's values, and inherited resolved.
+        let resolved: Vec<(String, Value)> = custom
+            .iter()
+            .filter_map(|d| vars.get(&d.property).filter(|v| has_reference(v)).map(|v| (d.property.clone(), substitute(v, &vars, 0))))
+            .collect();
+        for (name, value) in resolved {
+            match value {
+                Value::None => vars.remove(&name),
+                value => vars.insert(name, value),
+            };
         }
         style.vars = Rc::new(vars);
     }
@@ -467,6 +502,7 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
         style.display = Display::None;
     }
     if style.display != Display::Inline {
+        style.box_rise = style.rise;
         style.rise = 0.0;
     }
     if style.clip_text {
@@ -957,6 +993,29 @@ fn placement_side(tokens: &[String], mut placement: GridPlacement, start: bool) 
         if start { placement.start = Some(line) } else { placement.end = Some(line) }
     }
     placement
+}
+
+fn has_reference(value: &Value) -> bool {
+    match value {
+        Value::Variable(_) => true,
+        Value::Function(name, args) => name == "var" || args.iter().any(has_reference),
+        Value::Multiple(values) => values.iter().any(has_reference),
+        _ => false,
+    }
+}
+
+/// Whether `value` leads back to the custom property `target` through `var()` references.
+fn refers_to(value: Option<&Value>, target: &str, vars: &HashMap<String, Value>, depth: u8) -> bool {
+    let Some(value) = value.filter(|_| depth < 32) else { return false };
+    let through = |name: &str| name == target || refers_to(vars.get(name), target, vars, depth + 1);
+    match value {
+        Value::Variable(name) => through(name),
+        Value::Function(name, args) => {
+            (name == "var" && matches!(args.first(), Some(Value::Keyword(name)) if through(name))) || args.iter().any(|a| refers_to(Some(a), target, vars, depth + 1))
+        }
+        Value::Multiple(values) => values.iter().any(|v| refers_to(Some(v), target, vars, depth + 1)),
+        _ => false,
+    }
 }
 
 /// Replaces `var(--x)` references, depth-limited against cycles.
@@ -2098,6 +2157,22 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                 style.background = (c.a > 0).then_some(c);
             }
         }
+        "mask" | "-webkit-mask" => {
+            let layers = background_layers(value, style.color, font, viewport).unwrap_or_default();
+            style.mask_image = layers.pictures.first().and_then(|p| if let Picture::Url(url) = p { Some(url.clone()) } else { None });
+            style.mask_size = layers.sizes.first().copied().unwrap_or(Size::AUTO);
+            style.mask_position = layers.positions.first().copied().unwrap_or([Len::ZERO; 2]);
+        }
+        "mask-size" | "-webkit-mask-size" => {
+            if let Some(size) = background_size(&parts(value), font, viewport) {
+                style.mask_size = size;
+            }
+        }
+        "mask-position" | "-webkit-mask-position" => {
+            if let Some(p) = position(&parts(value), font, viewport) {
+                style.mask_position = p;
+            }
+        }
         "mask-image" | "-webkit-mask-image" => {
             style.mask_image = match value {
                 Value::Function(name, args) if name.eq_ignore_ascii_case("url") => match args.first() {
@@ -2265,6 +2340,12 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
         }
         "vertical-align" => {
             style.vertical_middle = k.as_deref() == Some("middle");
+            style.line_align = match k.as_deref() {
+                Some("middle") => LineAlign::Middle,
+                Some("top" | "text-top") => LineAlign::Top,
+                Some("bottom" | "text-bottom") => LineAlign::Bottom,
+                _ => LineAlign::Baseline,
+            };
             style.rise = parent.rise + match k.as_deref() {
                 Some("super") => parent.font_size / 3.0 + 1.0,
                 Some("sub") => -(parent.font_size / 5.0 + 1.0),

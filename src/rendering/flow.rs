@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::background;
-use super::computed::{self, Align, Display, GridPlacement, Items, Justify, Len, ListStyle, Position, Style, Track, Viewport};
+use super::computed::{self, Align, Display, GridPlacement, Items, Justify, Len, LineAlign, ListStyle, Position, Style, Track, Viewport};
 use super::{Color, ControlKind, DisplayItem, DisplayList, TextMeasure, TextStyle};
 use crate::css::style::{Cascade, Pseudo, is_pseudo_key, pseudo_key};
 use crate::dom::{Node, NodeType};
@@ -206,6 +206,9 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         // The initial containing block is the viewport.
         cb_height: Cell::new(viewport.height),
         canvas: Cell::new(None),
+        in_flow: Cell::new(false),
+        joined: Cell::new((false, false)),
+        trailing: Cell::new(0.0),
     };
     let initial = Rc::new(Style::initial());
     let mut list = DisplayList::new();
@@ -293,6 +296,13 @@ struct Context<'a> {
     cb_height: Cell<f32>,
     /// The element whose background pictures the canvas paints.
     canvas: Cell<Option<usize>>,
+    /// Set just before a block is laid out in its parent's flow: its margins may join its children's.
+    in_flow: Cell<bool>,
+    /// Whether the first child's top margin and the last child's bottom margin already belong to
+    /// the box whose flow is laid out next.
+    joined: Cell<(bool, bool)>,
+    /// The bottom margin the last flow left for its box to take.
+    trailing: Cell<f32>,
 }
 
 /// A placed float's margin box.
@@ -745,7 +755,8 @@ impl<'a> Context<'a> {
     }
 
     fn layout_box_contents(&self, node: &Node, style: &Style, cb: f32, avail: f32, sizing: Sizing, in_line: bool) -> Laid {
-        let margin = resolve_edges(&style.margin, cb);
+        let mut margin = resolve_edges(&style.margin, cb);
+        let in_flow = self.in_flow.replace(false);
         let auto_margin = [style.margin[0].is_auto(), style.margin[1].is_auto(), style.margin[2].is_auto(), style.margin[3].is_auto()];
         let padding = resolve_edges(&style.padding, cb);
         let border = style.border;
@@ -800,7 +811,12 @@ impl<'a> Context<'a> {
                 }
                 frag.text_runs.push(run);
             }
-            let baseline = Some(margin[0] + h - padding[2] - border[2] - (rh - style.font_size).max(0.0) / 2.0);
+            // Pictures stand on the baseline; a control's text sits in its middle.
+            let baseline = Some(if matches!(tag.as_str(), "input" | "button" | "select" | "textarea" | "meter" | "progress") {
+                margin[0] + h - padding[2] - border[2] - (rh - style.font_size).max(0.0) / 2.0
+            } else {
+                margin[0] + h + margin[2]
+            });
             return Laid { frag, margin, auto_margin, baseline };
         }
 
@@ -858,7 +874,20 @@ impl<'a> Context<'a> {
             d if d.is_grid() => self.layout_grid(node, style, content_w, explicit_h, sizing.measure, &mut frag, content_x, content_y),
             Display::Table => self.layout_table(node, style, content_w, sizing.measure, &mut frag, content_x, content_y),
             Display::TableRow => self.layout_row(node, style, content_w, sizing.measure, &mut frag, content_x, content_y),
-            _ => self.layout_flow(node, style, content_w, sizing.measure, &mut frag, content_x, content_y),
+            _ => {
+                let joins = in_flow && !new_context;
+                let top = joins && joins_top(style);
+                let bottom = joins && explicit_h.is_none() && border[2] == 0.0 && padding[2] == 0.0 && definite(style.min_height, base_h).unwrap_or(0.0) == 0.0;
+                if top {
+                    margin[0] = self.top_margin(node, style, cb);
+                }
+                self.joined.set((top, bottom));
+                let laid = self.layout_flow(node, style, content_w, sizing.measure, &mut frag, content_x, content_y);
+                if bottom {
+                    margin[2] = join_margins(margin[2], self.trailing.get());
+                }
+                laid
+            }
         };
         self.cb_height.set(base_h);
         let mut content_h = content_h;
@@ -918,6 +947,30 @@ impl<'a> Context<'a> {
         }
         let baseline = baseline.map(|b| margin[0] + content_y + b);
         Laid { frag, margin, auto_margin, baseline }
+    }
+
+    /// A block's top margin once it is joined with its first child's.
+    fn top_margin(&self, node: &Node, style: &Style, cb: f32) -> f32 {
+        let own = resolve_edges(&style.margin, cb)[0];
+        if !joins_top(style) || establishes_context(style, &tag(node)) {
+            return own;
+        }
+        for child in node.children() {
+            match child.node_type() {
+                NodeType::Text(text) if !text.trim().is_empty() => return own,
+                NodeType::Element { .. } => {}
+                _ => continue,
+            }
+            let s = self.style(child, style);
+            if s.display == Display::None || s.is_out_of_flow() || s.float {
+                continue;
+            }
+            if s.display.is_inline_level() || s.clear != 0 {
+                return own;
+            }
+            return join_margins(own, self.top_margin(child, &s, cb));
+        }
+        own
     }
 
     /// Absolutely positioned descendants whose containing block is `node`:
@@ -986,8 +1039,10 @@ impl<'a> Context<'a> {
         // A mask shows its image's shape in the background colour instead of a box.
         let masked = style.mask_image.as_ref().filter(|_| style.background.is_some());
         if let (Some(url), Some(bg)) = (masked, style.background) {
-            let data = self.images.get(url).map(|image| Arc::clone(&image.data));
-            frag.decoration.push(DisplayItem::Mask { url: url.clone(), x: 0.0, y: 0.0, width: frag.w, height: frag.h, color: fade(bg), data });
+            let image = self.images.get(url);
+            let [x, y, width, height] = background::mask_rect(style.mask_size, &style.mask_position, image.map(|i| (i.width, i.height)), frag.w, frag.h);
+            let data = image.map(|image| Arc::clone(&image.data));
+            frag.decoration.push(DisplayItem::Mask { url: url.clone(), x, y, width, height, color: fade(bg), data });
         }
         let (w, h) = (frag.w, frag.h);
         let radii = background::radii(&style.radii, w, h);
@@ -1082,6 +1137,11 @@ impl<'a> Context<'a> {
     /// Returns content height, content extent and first baseline.
     #[allow(clippy::too_many_arguments)]
     fn layout_flow(&self, node: &Node, style: &Style, width: f32, measure: bool, frag: &mut Frag, x: f32, y: f32) -> (f32, f32, Option<f32>) {
+        let (join_top, join_bottom) = self.joined.replace((false, false));
+        self.trailing.set(0.0);
+        let mut started = false;
+        // The part of `previous_margin` that this box's own top margin already holds.
+        let hoisted = Cell::new(0.0f32);
         let mut cursor = 0.0f32;
         let mut extent = 0.0f32;
         let mut baseline = None;
@@ -1103,7 +1163,7 @@ impl<'a> Context<'a> {
             if height <= 0.0 {
                 return;
             }
-            *cursor += *previous_margin;
+            *cursor += *previous_margin - hoisted.take();
             *previous_margin = 0.0;
             for mut line in lines {
                 line.x += x;
@@ -1180,7 +1240,12 @@ impl<'a> Context<'a> {
             }
             // The child's position in the formatting context, for floats.
             let child_margin = resolve_edges(&child_style.margin, width);
-            let child_gap = if cursor == 0.0 && previous_margin == 0.0 { child_margin[0] } else { previous_margin.max(child_margin[0]) };
+            // The first child's margin is already part of this box's own.
+            let first = join_top && !started && cursor == 0.0;
+            started = true;
+            let gap_above = |top: f32| if first { 0.0 } else { join_margins(previous_margin, top) - hoisted.get() };
+            let child_gap = gap_above(self.top_margin(child, &child_style, width));
+            self.in_flow.set(true);
             let saved_origin = self.origin.get();
             self.origin.set((saved_origin.0 + x + child_margin[3], saved_origin.1 + y + cursor + child_gap));
             let mut laid = self.layout_box(child, &child_style, width, width, if measure { Sizing::measure() } else { Sizing::fill() }, false);
@@ -1210,12 +1275,16 @@ impl<'a> Context<'a> {
             // its top and bottom margins collapse together and with its neighbours'.
             if laid.frag.h == 0.0 && laid.frag.children.is_empty() && laid.frag.items.is_empty() && laid.frag.decoration.is_empty() {
                 laid.frag.x = x + laid.margin[3];
-                laid.frag.y = y + cursor + previous_margin.max(top);
-                previous_margin = previous_margin.max(top).max(laid.margin[2]);
+                laid.frag.y = y + cursor + gap_above(top);
+                previous_margin = join_margins(join_margins(previous_margin, top), laid.margin[2]);
+                if first {
+                    hoisted.set(top);
+                }
                 frag.children.push(laid.frag);
                 continue;
             }
-            let gap = if cursor == 0.0 && previous_margin == 0.0 { top } else { previous_margin.max(top) };
+            let gap = gap_above(top);
+            hoisted.set(0.0);
             let outer_w = laid.frag.w + laid.margin[1] + laid.margin[3];
             let mut left = laid.margin[3];
             if !measure && laid.frag.w < width {
@@ -1242,7 +1311,11 @@ impl<'a> Context<'a> {
             frag.children.push(laid.frag);
         }
         flush_run(&mut run, &mut cursor, &mut extent, &mut baseline, &mut previous_margin, frag);
-        cursor += previous_margin;
+        if join_bottom {
+            self.trailing.set(previous_margin - hoisted.get());
+        } else {
+            cursor += previous_margin - hoisted.get();
+        }
 
         if !measure {
             for (child, child_style, static_y) in absolutes {
@@ -1641,6 +1714,8 @@ impl<'a> Context<'a> {
         for line in lines {
             let mut ascent = strut.ascent;
             let mut descent = strut.descent;
+            // Boxes aligned to the line's top or bottom only make it taller.
+            let mut tallest = 0.0f32;
             for &(i, _) in &line.placed {
                 match &atoms[i] {
                     Atom::Word { style, .. } | Atom::Space { style, .. } => {
@@ -1648,17 +1723,19 @@ impl<'a> Context<'a> {
                         ascent = ascent.max(s.ascent + style.rise);
                         descent = descent.max(s.descent - style.rise);
                     }
-                    Atom::Box { laid, middle, .. } => {
+                    Atom::Box { laid, style, .. } => {
                         let h = laid.frag.h + laid.margin[0] + laid.margin[2];
-                        if *middle {
+                        if matches!(style.line_align, LineAlign::Top | LineAlign::Bottom) {
+                            tallest = tallest.max(h);
+                        } else if style.line_align == LineAlign::Middle {
                             let half = h / 2.0;
                             let mid = strut.ascent - parent.font_size * 0.3;
                             ascent = ascent.max(half + (strut.ascent - mid));
                             descent = descent.max(half - (strut.ascent - mid));
                         } else {
                             let base = laid.baseline.unwrap_or(h);
-                            ascent = ascent.max(base);
-                            descent = descent.max(h - base);
+                            ascent = ascent.max(base + style.box_rise);
+                            descent = descent.max(h - base - style.box_rise);
                         }
                     }
                     _ => {}
@@ -1667,7 +1744,7 @@ impl<'a> Context<'a> {
             if line.placed.is_empty() && !line.forced {
                 continue;
             }
-            let height = ascent + descent;
+            let height = (ascent + descent).max(tallest);
             let baseline = y + ascent;
             if first_baseline.is_none() {
                 first_baseline = Some(baseline);
@@ -1807,15 +1884,16 @@ impl<'a> Context<'a> {
                         }
                     }
                 }
-                Atom::Box { laid, href, middle, .. } => {
+                Atom::Box { laid, href, style, .. } => {
                     flush(&mut run, frag);
                     let mut child = laid.frag.clone();
-                    child.x = x + laid.margin[3];
+                    child.x += x + laid.margin[3];
                     let h = laid.frag.h + laid.margin[0] + laid.margin[2];
-                    child.y = if *middle {
-                        baseline - parent.font_size * 0.3 - h / 2.0 + laid.margin[0]
-                    } else {
-                        baseline - laid.baseline.unwrap_or(h) + laid.margin[0]
+                    child.y += laid.margin[0] + match style.line_align {
+                        LineAlign::Middle => baseline - parent.font_size * 0.3 - h / 2.0,
+                        LineAlign::Top => 0.0,
+                        LineAlign::Bottom => frag.h - h,
+                        LineAlign::Baseline => baseline - laid.baseline.unwrap_or(h) - style.box_rise,
                     };
                     // An `<a>` box carries its own link (see `layout_box`); other boxes
                     // inside a link get one here.
@@ -1853,8 +1931,11 @@ impl<'a> Context<'a> {
                 // Replaced elements are atomic even when `display: inline`.
                 let replaced = matches!(tag.as_str(), "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" | "input" | "select" | "textarea" | "button" | "meter" | "progress");
                 if style.display != Display::Inline || style.float || replaced {
-                    let laid = self.layout_box(node, &style, width, width, if measure { Sizing::measure() } else { Sizing::fill() }, true);
-                    out.push(Atom::Box { laid, href: href.map(str::to_string), owners: owners.to_vec(), middle: style.vertical_middle });
+                    let mut laid = self.layout_box(node, &style, width, width, if measure { Sizing::measure() } else { Sizing::fill() }, true);
+                    if !measure {
+                        self.offset_relative(&mut laid.frag, &style, width);
+                    }
+                    out.push(Atom::Box { laid, href: href.map(str::to_string), owners: owners.to_vec(), style });
                     return;
                 }
                 let padding = resolve_edges(&style.padding, width);
@@ -2152,6 +2233,7 @@ impl<'a> Context<'a> {
                 .fold(0.0, f32::max)
         };
         let mut sizes = vec![0.0f32; column_count];
+        let mut limits = vec![0.0f32; column_count];
         let mut flex = vec![0.0f32; column_count];
         for (i, track) in columns.iter().enumerate() {
             let (min, max) = match track {
@@ -2164,16 +2246,35 @@ impl<'a> Context<'a> {
                 Track::MaxContent => content(i, true),
                 _ => 0.0,
             };
-            sizes[i] = match max {
+            limits[i] = match max {
                 Track::Fr(f) => {
                     flex[i] = *f;
-                    if measure { content(i, true).max(base) } else { base }
+                    if measure && width >= INFINITE { content(i, true) } else { base }
                 }
-                Track::Fixed(l) => definite(*l, width).unwrap_or(0.0).max(base),
-                Track::MinContent => content(i, false).max(base),
-                Track::MaxContent | Track::Auto => content(i, true).max(base),
+                Track::Fixed(l) => definite(*l, width).unwrap_or(0.0),
+                Track::MinContent => content(i, false),
+                Track::MaxContent | Track::Auto => content(i, true),
                 Track::MinMax(..) => base,
-            };
+            }
+            .max(base);
+            // Without a definite width every track takes what it wants.
+            sizes[i] = if width >= INFINITE { limits[i] } else { base };
+        }
+        // The room left over is shared by the tracks still below their limit.
+        if width < INFINITE {
+            let mut free = width - col_gap * column_count.saturating_sub(1) as f32 - sizes.iter().sum::<f32>();
+            loop {
+                let open: Vec<usize> = (0..column_count).filter(|i| sizes[*i] + 0.01 < limits[*i]).collect();
+                if open.is_empty() || free <= 0.01 {
+                    break;
+                }
+                let share = free / open.len() as f32;
+                for i in open {
+                    let grown = share.min(limits[i] - sizes[i]);
+                    sizes[i] += grown;
+                    free -= grown;
+                }
+            }
         }
         let gaps = col_gap * column_count.saturating_sub(1) as f32;
         if finite {
@@ -2775,6 +2876,16 @@ impl<'a> Context<'a> {
     }
 }
 
+/// Two touching vertical margins as one: the larger, less any negative one.
+fn join_margins(a: f32, b: f32) -> f32 {
+    a.max(b).max(0.0) + a.min(b).min(0.0)
+}
+
+/// Whether nothing separates a block's top margin from its first child's.
+fn joins_top(style: &Style) -> bool {
+    matches!(style.display, Display::Block | Display::ListItem) && style.border[0] == 0.0 && style.padding[0].or_zero(0.0) == 0.0 && !style.padding[0].has_percent()
+}
+
 /// Whether a box starts its own block formatting context.
 fn establishes_context(style: &Style, tag: &str) -> bool {
     style.float
@@ -2839,7 +2950,7 @@ enum Atom {
     Word { text: String, width: f32, style: Rc<Style>, href: Option<String>, owners: Vec<usize>, glue: bool, owner: usize, source: (usize, usize) },
     Space { width: f32, style: Rc<Style>, href: Option<String>, owners: Vec<usize>, owner: usize, source: (usize, usize) },
     Break { style: Rc<Style> },
-    Box { laid: Laid, href: Option<String>, owners: Vec<usize>, middle: bool },
+    Box { laid: Laid, href: Option<String>, owners: Vec<usize>, style: Rc<Style> },
     /// The start or end of an inline element's padding, border and margin.
     Edge { width: f32, owners: Vec<usize>, id: usize },
 }
@@ -3041,6 +3152,44 @@ mod tests {
         let rect = |id: &str| list.hits().iter().find(|h| h.node == ids[id]).map(|h| (h.x, h.y, h.width, h.height));
         assert_eq!(rect("notice").map(|r| r.3), Some(0.0));
         assert!(rect("start").unwrap().0 < 16.0, "{:?}", rect("start"));
+    }
+
+    #[test]
+    fn touching_margins_of_parents_and_children_join() {
+        let (list, ids) = laid_out(
+            "<html><body style='margin:8px'><div id='a' style='margin-top:10px'><h1 id='h' style='margin:20px 0;height:30px'></h1></div><p id='p' style='margin:12px 0;height:10px'></p><div id='n' style='margin-top:-4px;height:5px'></div></body></html>",
+            "",
+            600.0,
+        );
+        let y = |id: &str| list.hits().iter().find(|h| h.node == ids[id]).map(|h| h.y);
+        // The heading's 20 is the largest of the body's 8, the div's 10 and its own.
+        assert_eq!((y("a"), y("h")), (Some(20.0), Some(20.0)));
+        assert_eq!(y("p"), Some(70.0));
+        assert_eq!(y("n"), Some(88.0), "a negative margin pulls up");
+    }
+
+    #[test]
+    fn limited_tracks_shrink_to_leave_room_for_the_others() {
+        let (list, ids) = laid_out(
+            "<html><body style='margin:0'><div style='display:grid;column-gap:20px;grid-template-columns:minmax(0,800px) min-content'><div id='a' style='height:9px'></div><div id='b' style='height:9px'><div style='width:100px'>b</div></div></div></body></html>",
+            "",
+            600.0,
+        );
+        let rect = |id: &str| list.hits().iter().find(|h| h.node == ids[id]).map(|h| (h.x, h.width));
+        assert_eq!((rect("a"), rect("b")), (Some((0.0, 480.0)), Some((500.0, 100.0))));
+    }
+
+    #[test]
+    fn a_custom_property_naming_itself_uses_the_fallback() {
+        let items = render("<div class='a'></div>", "body{margin:0} body{--w:10px} .a{--w:var(--w,1rem);width:var(--w,2rem);height:10px;background:red}", 400.0);
+        assert!(items.iter().any(|i| matches!(i, DisplayItem::Rectangle { width, .. } if *width == 32.0)), "{items:?}");
+    }
+
+    #[test]
+    fn a_rotated_or_moved_inline_block_is_drawn_so() {
+        let items = render("<p><span class='r'>r</span> <span class='m'>m</span></p>", "span{display:inline-block} .r{transform:rotate(6deg)} .m{position:relative;top:30px}", 400.0);
+        assert!(items.iter().any(|i| matches!(i, DisplayItem::PushTransform { .. })), "{items:?}");
+        assert!((text_at(&items, "m").1 - text_at(&items, "r").1 - 30.0).abs() < 0.01);
     }
 
     #[test]

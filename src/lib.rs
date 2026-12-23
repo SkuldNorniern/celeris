@@ -3589,7 +3589,7 @@ document.getElementById('pd').addEventListener('mousedown', function (e) { e.pre
         let page_layout = browser.page.as_ref().unwrap().layout.clone();
         page_layout.relayout();
         assert_eq!(page_layout.hit_test((50.0, 15.0)), Some(under), "pointer-events none does not take the hit");
-        assert_eq!(page_layout.hit_test((5.0, 65.0)), Some(pa), "pointer-events auto under a none parent does");
+        assert_eq!(page_layout.hit_test((5.0, 10.0)), Some(pa), "pointer-events auto under a none parent does");
     }
 
     #[tokio::test]
