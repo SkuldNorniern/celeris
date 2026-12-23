@@ -530,16 +530,16 @@ impl StyleEngine {
     /// Whether the stylesheets have any `@container` rule (a layout that changes a container's
     /// size may then change the cascade).
     pub fn has_container_rules(&self) -> bool {
-        fn scan(rules: &[Rule]) -> bool {
-            rules.iter().any(|rule| match rule {
+        fn queries(rule: &Rule) -> bool {
+            match rule {
                 Rule::AtRule(super::AtRule::Container { .. }) => true,
-                Rule::AtRule(super::AtRule::Media { rules, .. }) | Rule::AtRule(super::AtRule::Supports { rules, .. }) | Rule::AtRule(super::AtRule::Layer { rules, .. }) | Rule::AtRule(super::AtRule::Container { rules, .. }) => {
-                    scan(&rules.iter().map(|r| r.as_ref().clone()).collect::<Vec<_>>())
+                Rule::AtRule(super::AtRule::Media { rules, .. } | super::AtRule::Supports { rules, .. } | super::AtRule::Layer { rules, .. }) => {
+                    rules.iter().any(|rule| queries(rule))
                 }
                 _ => false,
-            })
+            }
         }
-        scan(self.stylesheet.rules())
+        self.stylesheet.rules().iter().any(queries)
     }
 
     fn cascade_with(&self, root: &Node, media: &Media, parallel: bool, sizes: &HashMap<usize, ContainerBox>) -> Cascade {

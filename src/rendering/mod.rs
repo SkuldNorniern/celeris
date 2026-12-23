@@ -415,7 +415,7 @@ impl Renderer {
         frames: &flow::Frames,
     ) -> DisplayList {
         let viewport = (self.layout_engine.viewport_width(), self.layout_engine.viewport_height());
-        layout_page(root, styles, images, frames, self.layout_engine.measure(), viewport, false, &HashMap::new(), &HashMap::new()).0
+        layout_page(root, styles, images, frames, self.layout_engine.measure(), viewport, false, &HashMap::new(), &mut HashMap::new()).0
     }
 
     /// The text measure layout uses, shared so a layout service can lay out with it too.
@@ -461,7 +461,7 @@ fn container_sizes(
         };
         let Some(rect) = boxes.get(node) else { continue };
         let name = name.and_then(|n| n.split_whitespace().next().map(str::to_string)).filter(|n| n != "none");
-        sizes.insert(*node, crate::css::container::ContainerBox { name, queries_height, width: rect[2], height: rect[3] });
+        sizes.insert(*node, crate::css::container::ContainerBox { name, queries_height, width: rect[2], height: if queries_height { rect[3] } else { 0.0 } });
     }
     sizes
 }
@@ -476,18 +476,40 @@ pub fn layout_page(
     (width, height): (u32, u32),
     dark: bool,
     scrolls: &HashMap<usize, f32>,
-    sizes: &HashMap<usize, crate::css::container::ContainerBox>,
+    sizes: &mut HashMap<usize, crate::css::container::ContainerBox>,
 ) -> (DisplayList, crate::css::style::Cascade) {
     let viewport = computed::Viewport { width: width as f32, height: height as f32 };
     let media = crate::css::style::Media { width: viewport.width, height: viewport.height, dark };
     let composed = shadow::compose(root);
     let root: &crate::dom::Node = &composed;
-    let cascading = crate::script::profile::enabled().then(std::time::Instant::now);
-    let cascade = styles.cascade_sized(root, &media, sizes);
-    if let Some(cascading) = cascading {
-        crate::script::profile::record(crate::script::profile::CASCADE, cascading.elapsed());
+    let style = |sizes: &HashMap<usize, crate::css::container::ContainerBox>| {
+        let cascading = crate::script::profile::enabled().then(std::time::Instant::now);
+        let cascade = styles.cascade_sized(root, &media, sizes);
+        if let Some(cascading) = cascading {
+            crate::script::profile::record(crate::script::profile::CASCADE, cascading.elapsed());
+        }
+        cascade
+    };
+    let place = |cascade: &crate::css::style::Cascade| flow::layout(root, cascade, measure, viewport, images, frames, scrolls);
+    let mut cascade = style(sizes);
+    let mut list = place(&cascade);
+    // Container queries: a layout gives each query container its size, which can change which
+    // `@container` rules apply, so the page is laid out again until its styles settle.
+    if styles.has_container_rules() {
+        for _ in 0..MAX_CONTAINER_PASSES {
+            let next = container_sizes(&cascade, &list);
+            if next == *sizes {
+                break;
+            }
+            *sizes = next;
+            let restyled = style(sizes);
+            if restyled == cascade {
+                break;
+            }
+            cascade = restyled;
+            list = place(&cascade);
+        }
     }
-    let list = flow::layout(root, &cascade, measure, viewport, images, frames, scrolls);
     (list, cascade)
 }
 
@@ -951,29 +973,17 @@ impl LayoutService {
         let zoom = self.zoom.get();
         let (width, height) = self.viewport.get();
         let css_viewport = ((width as f32 / zoom).round() as u32, (height as f32 / zoom).round() as u32);
-        // Container queries: a layout gives each query container its size, which can change which
-        // `@container` rules apply, so the page is laid out again until those sizes settle.
-        let layout_with = |sizes: &HashMap<usize, crate::css::container::ContainerBox>| {
+        // The last sizes of the query containers are most likely still right.
+        let mut sizes = self.container_sizes.borrow().clone();
+        let (list, cascade) = {
             let root = self.root.borrow();
             let styles = self.styles.borrow();
             let images = self.images.borrow();
             let frames = self.frames.borrow();
             let measure = self.measure.borrow().clone();
             let scrolls = self.scrolls.borrow();
-            layout_page(&root, &styles, &images, &frames, measure.as_ref(), css_viewport, self.dark.get(), &scrolls, sizes)
+            layout_page(&root, &styles, &images, &frames, measure.as_ref(), css_viewport, self.dark.get(), &scrolls, &mut sizes)
         };
-        let mut sizes = HashMap::new();
-        let (mut list, mut cascade) = layout_with(&sizes);
-        if self.styles.borrow().has_container_rules() {
-            for _ in 0..MAX_CONTAINER_PASSES {
-                let next = container_sizes(&cascade, &list);
-                if next == sizes {
-                    break;
-                }
-                sizes = next;
-                (list, cascade) = layout_with(&sizes);
-            }
-        }
         let mut list = if zoom == 1.0 { list } else { list.scaled(zoom) };
         let ignored = inheriting_none(&self.root.borrow(), &cascade, &["pointer-events"], &[]);
         *self.unselectable.borrow_mut() = inheriting_none(&self.root.borrow(), &cascade, &["user-select", "-webkit-user-select"], &["button"]);

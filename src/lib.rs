@@ -4235,6 +4235,8 @@ window.__log = log;
         };
         assert_eq!(width_of(&browser, "card"), 200.0, "a 500px container matches min-width: 400px");
         assert_eq!(width_of(&browser, "inner"), 77.0, "the named query applies to the side container; the query for another name does not");
+        browser.evaluate_script("document.getElementById('wrap').className = 'narrow';", "probe").unwrap();
+        assert_eq!(width_of(&browser, "card"), 50.0, "a container that shrank matches its new size, not the last one");
     }
 
     #[tokio::test]
