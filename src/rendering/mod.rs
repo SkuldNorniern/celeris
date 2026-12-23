@@ -868,8 +868,8 @@ impl LayoutService {
         }
         let list = if zoom == 1.0 { list } else { list.scaled(zoom) };
         let list = {
-            let root = self.root.borrow();
-            list.without_hits_where(|node| pointer_events_none(&root, &cascade, node))
+            let ignored = pointer_ignored(&self.root.borrow(), &cascade);
+            if ignored.is_empty() { list } else { list.without_hits_where(|node| ignored.contains(&node)) }
         };
         self.dirty.set(false);
         self.style_fresh.set(true);
@@ -1275,23 +1275,27 @@ fn ancestry(root: &crate::dom::Node, id: usize) -> Vec<usize> {
     if walk(root, id, &mut path) { path } else { Vec::new() }
 }
 
-/// Whether `node` ignores the pointer: its nearest element that declares `pointer-events`
-/// (it inherits) says `none`. Pages without any such declaration skip the ancestor walk.
-fn pointer_events_none(root: &crate::dom::Node, cascade: &crate::css::style::Cascade, node: usize) -> bool {
-    if !cascade.values().any(|declarations| declarations.iter().any(|d| d.property == "pointer-events")) {
-        return false;
-    }
-    for id in ancestry(root, node) {
-        let declared = cascade.get(&id).and_then(|declarations| {
-            declarations
-                .iter()
-                .rev()
-                .find(|d| d.property == "pointer-events" && d.important)
-                .or_else(|| declarations.iter().rev().find(|d| d.property == "pointer-events"))
-        });
-        if let Some(declaration) = declared {
-            return declaration.value.css_text() == "none";
+/// The elements that ignore the pointer: the nearest declaration of `pointer-events` on the
+/// element or an ancestor (it inherits) says `none`.
+fn pointer_ignored(root: &crate::dom::Node, cascade: &crate::css::style::Cascade) -> std::collections::HashSet<usize> {
+    let mut ignored = std::collections::HashSet::new();
+    let declared: HashMap<usize, bool> = cascade
+        .iter()
+        .filter_map(|(id, declarations)| {
+            let mut own = declarations.iter().rev().filter(|d| d.property == "pointer-events");
+            let last = own.clone().next()?;
+            Some((*id, own.find(|d| d.important).unwrap_or(last).value.css_text() == "none"))
+        })
+        .collect();
+    if declared.values().any(|none| *none) {
+        let mut stack = vec![(root, false)];
+        while let Some((node, inherited)) = stack.pop() {
+            let none = declared.get(&node.id()).copied().unwrap_or(inherited);
+            if none {
+                ignored.insert(node.id());
+            }
+            stack.extend(node.children().iter().map(|child| (child, none)));
         }
     }
-    false
+    ignored
 }
