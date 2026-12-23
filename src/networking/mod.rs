@@ -49,6 +49,11 @@ impl NetworkManager {
         self.jar().set_from_script(url, text);
     }
 
+    /// Drops the stored copy of `url`, so the next fetch goes to the server.
+    pub async fn forget(&self, url: &str) {
+        self.cache.lock().await.entries.remove(url);
+    }
+
     pub async fn fetch(&self, url: &str) -> Result<http::Response, NetworkError> {
         if let Some(hit) = self.cache.lock().await.get(url) {
             return Ok(hit);

@@ -34,6 +34,11 @@ pub struct Network {
 }
 
 impl Network {
+    /// Drops the stored copy of `url`, so the next load of it goes to the server.
+    pub async fn forget(&self, url: &str) {
+        self.manager.forget(url).await;
+    }
+
     pub fn new() -> Self {
         Self {
             manager: std::sync::Arc::new(networking::NetworkManager::new()),
