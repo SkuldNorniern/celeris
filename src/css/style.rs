@@ -94,6 +94,66 @@ struct Candidate {
     pseudo: Option<(Pseudo, Vec<SelectorComponent>)>,
     /// The `@container` conditions the rule sits under, outermost first; `None` outside any.
     containers: Option<Arc<Vec<ContainerCondition>>>,
+    /// The bits of the names its ancestors must carry (see `Names`).
+    needs: Vec<u16>,
+}
+
+/// Which ids, classes and tags an element's ancestors carry, as a bit for each name's hash: a rule
+/// that needs a name with no bit set cannot match. Two names can share a bit, so a set bit says
+/// nothing.
+#[derive(Clone, Copy)]
+struct Names([u64; 32]);
+
+impl Names {
+    fn bit(kind: u8, name: &str) -> u16 {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ u64::from(kind);
+        for byte in name.bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+        }
+        ((hash >> 32) ^ hash) as u16 & 2047
+    }
+
+    fn of(ancestors: &[&Node]) -> Self {
+        ancestors.iter().fold(Self([0; 32]), |names, node| names.and(node))
+    }
+
+    /// These names and those of `node`.
+    fn and(&self, node: &Node) -> Self {
+        let mut names = *self;
+        let mut set = |bit: u16| names.0[usize::from(bit) / 64] |= 1 << (bit % 64);
+        if let NodeType::Element { tag_name, .. } = node.node_type() {
+            set(Self::bit(0, &tag_name.to_ascii_lowercase()));
+        }
+        if let Some(id) = node.get_attribute("id") {
+            set(Self::bit(1, id));
+        }
+        for class in node.get_attribute("class").unwrap_or("").split_whitespace() {
+            set(Self::bit(2, class));
+        }
+        names
+    }
+
+    fn have(&self, needs: &[u16]) -> bool {
+        needs.iter().all(|bit| self.0[usize::from(*bit) / 64] & (1 << (bit % 64)) != 0)
+    }
+
+    /// The names a selector asks of the ancestors of the element it matches: those of each
+    /// compound with a descendant or child combinator after it.
+    fn needed(components: &[SelectorComponent]) -> Vec<u16> {
+        let mut needs = Vec::new();
+        let mut above = false;
+        for component in components.iter().rev() {
+            match component {
+                SelectorComponent::Descendant | SelectorComponent::Child => above = true,
+                SelectorComponent::Adjacent | SelectorComponent::Sibling => above = false,
+                SelectorComponent::Type(name) if above => needs.push(Self::bit(0, &name.to_ascii_lowercase())),
+                SelectorComponent::Id(name) if above => needs.push(Self::bit(1, name)),
+                SelectorComponent::Class(name) if above => needs.push(Self::bit(2, name)),
+                _ => {}
+            }
+        }
+        needs
+    }
 }
 
 /// Rule numbers from here on are registered properties' initial values, in `RuleIndex::extra`.
@@ -117,11 +177,14 @@ struct RuleIndex {
     by_id: HashMap<String, Vec<Candidate>>,
     by_class: HashMap<String, Vec<Candidate>>,
     by_tag: HashMap<String, Vec<Candidate>>,
+    by_attribute: HashMap<String, Vec<Candidate>>,
     other: Vec<Candidate>,
     /// The `@container` conditions new rules are added under.
     containers: Option<Arc<Vec<ContainerCondition>>>,
     /// Registered properties' initial values, each as a rule.
     extra: Vec<(Selector, Declaration)>,
+    /// Each `@media` condition met, once, and whether it held.
+    media: Vec<(String, bool)>,
 }
 
 /// What an element is matched against: the index, the sheet's style rules by number, and the
@@ -175,13 +238,15 @@ impl RuleIndex {
             .rposition(|c| matches!(c, SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent | SelectorComponent::Sibling))
             .map_or(0, |i| i + 1);
         let right = &components[start..];
-        let candidate = Candidate { rule: place.0, selector: place.1, order, layer, pseudo: pseudo_target(selector), containers: self.containers.clone() };
+        let candidate = Candidate { rule: place.0, selector: place.1, order, layer, pseudo: pseudo_target(selector), containers: self.containers.clone(), needs: Names::needed(components) };
         if let Some(id) = right.iter().find_map(|c| match c { SelectorComponent::Id(id) => Some(id), _ => None }) {
             self.by_id.entry(id.clone()).or_default().push(candidate);
         } else if let Some(class) = right.iter().find_map(|c| match c { SelectorComponent::Class(c) => Some(c), _ => None }) {
             self.by_class.entry(class.clone()).or_default().push(candidate);
         } else if let Some(tag) = right.iter().find_map(|c| match c { SelectorComponent::Type(t) => Some(t), _ => None }) {
             self.by_tag.entry(tag.to_ascii_lowercase()).or_default().push(candidate);
+        } else if let Some(name) = right.iter().find_map(|c| match c { SelectorComponent::Attribute(name, _) => Some(name), _ => None }) {
+            self.by_attribute.entry(name.clone()).or_default().push(candidate);
         } else {
             self.other.push(candidate);
         }
@@ -191,6 +256,13 @@ impl RuleIndex {
         let mut out: Vec<&Candidate> = self.other.iter().collect();
         if let Some(list) = self.by_tag.get(tag) {
             out.extend(list);
+        }
+        if let NodeType::Element { attributes, .. } = node.node_type() {
+            for attribute in attributes {
+                if let Some(list) = self.by_attribute.get(&attribute.name) {
+                    out.extend(list);
+                }
+            }
         }
         if let Some(id) = node.get_attribute("id")
             && let Some(list) = self.by_id.get(id)
@@ -366,6 +438,24 @@ struct Walk<'m> {
     order: usize,
     layers: Layers,
     conditions: Vec<ContainerCondition>,
+}
+
+/// The conditions of a sheet's `@media` groups.
+fn media_conditions<'a>(rules: &mut dyn Iterator<Item = &'a Rule>, out: &mut std::collections::BTreeSet<&'a str>) {
+    for rule in rules {
+        if let Rule::AtRule(super::AtRule::Media { condition, .. }) = rule {
+            out.insert(condition);
+        }
+        if let Rule::AtRule(
+            super::AtRule::Media { rules, .. }
+            | super::AtRule::Supports { rules, .. }
+            | super::AtRule::Layer { rules, .. }
+            | super::AtRule::Container { rules, .. },
+        ) = rule
+        {
+            media_conditions(&mut rules.iter().map(|rule| rule.as_ref()), out);
+        }
+    }
 }
 
 /// Skips the numbers of the style rules in a group that does not apply.
@@ -599,7 +689,7 @@ impl StyleEngine {
     /// The rules that apply for `media`, by what they can match. Kept until the media change.
     fn index(&self, media: &Media) -> std::rc::Rc<RuleIndex> {
         if let Some((known, index)) = self.index.borrow().as_ref()
-            && known == media
+            && (known == media || index.media.iter().all(|(condition, held)| media_matches(condition, media) == *held))
         {
             return std::rc::Rc::clone(index);
         }
@@ -615,12 +705,15 @@ impl StyleEngine {
         }
         walk_rules(&mut self.stylesheet.rules().iter(), &mut walk, None);
         let mut index = walk.index;
+        let mut conditions = std::collections::BTreeSet::new();
+        media_conditions(&mut self.stylesheet.rules().iter(), &mut conditions);
+        index.media = conditions.into_iter().map(|condition| (condition.to_string(), media_matches(condition, media))).collect();
         index.containers = None;
         if super::super::script::profile::enabled() {
             let classes: usize = index.by_class.values().map(Vec::len).sum();
             let tags: usize = index.by_tag.values().map(Vec::len).sum();
             let ids: usize = index.by_id.values().map(Vec::len).sum();
-            log::info!(target: "profile", "cascade index: id={} class={} tag={} other={}", ids, classes, tags, index.other.len());
+            log::info!(target: "profile", "cascade index: id={} class={} tag={} attribute={} other={}", ids, classes, tags, index.by_attribute.values().map(Vec::len).sum::<usize>(), index.other.len());
         }
         let index = std::rc::Rc::new(index);
         *self.index.borrow_mut() = Some((*media, std::rc::Rc::clone(&index)));
@@ -628,7 +721,7 @@ impl StyleEngine {
     }
 
     fn cascade_with(&self, root: &Node, media: &Media, parallel: bool, sizes: &HashMap<usize, ContainerBox>) -> Cascade {
-        let index = self.index(media);
+        let index = crate::script::profile::part(crate::script::profile::INDEX, || self.index(media));
         let mut rules = Vec::new();
         style_rules(&mut self.stylesheet.rules().iter(), &mut rules);
         let matching = Matching { index: &index, rules: &rules, sizes };
@@ -636,7 +729,7 @@ impl StyleEngine {
         if parallel {
             cascade_parallel(root, &matching, &mut out);
         } else {
-            cascade_node(root, &mut Vec::new(), &matching, &mut Shared::default(), &mut out);
+            cascade_node(root, &mut Vec::new(), &Names::of(&[]), &matching, &mut Shared::default(), &mut out);
         }
         out
     }
@@ -817,7 +910,7 @@ fn cascade_parallel(root: &Node, index: &Matching<'_>, out: &mut Cascade) {
             break;
         }
         let (node, ancestors) = units.swap_remove(largest);
-        cascade_element(node, &ancestors, index, &mut shared, out);
+        cascade_element(node, &ancestors, &Names::of(&ancestors), index, &mut shared, out);
         let mut path = ancestors;
         path.push(node);
         units.extend(
@@ -829,7 +922,7 @@ fn cascade_parallel(root: &Node, index: &Matching<'_>, out: &mut Cascade) {
     }
     let styled = crate::parallel::map(&units, |(node, ancestors)| {
         let mut part = HashMap::new();
-        cascade_node(node, &mut ancestors.clone(), index, &mut Shared::default(), &mut part);
+        cascade_node(node, &mut ancestors.clone(), &Names::of(ancestors), index, &mut Shared::default(), &mut part);
         part
     });
     for part in styled {
@@ -847,22 +940,23 @@ fn subtree_sizes(node: &Node, sizes: &mut HashMap<usize, usize>) -> usize {
     size
 }
 
-fn cascade_node<'a>(node: &'a Node, ancestors: &mut Vec<&'a Node>, index: &Matching<'_>, shared: &mut Shared, out: &mut Cascade) {
+fn cascade_node<'a>(node: &'a Node, ancestors: &mut Vec<&'a Node>, names: &Names, index: &Matching<'_>, shared: &mut Shared, out: &mut Cascade) {
     if !matches!(node.node_type(), NodeType::Element { .. }) {
         return;
     }
     crate::stack::grow(|| {
-        cascade_element(node, ancestors, index, shared, out);
+        cascade_element(node, ancestors, names, index, shared, out);
         ancestors.push(node);
+        let names = names.and(node);
         for child in node.children() {
-            cascade_node(child, ancestors, index, shared, out);
+            cascade_node(child, ancestors, &names, index, shared, out);
         }
         ancestors.pop();
     });
 }
 
 /// One element's winning declarations, and its `::before`/`::after` ones.
-fn cascade_element(node: &Node, ancestors: &[&Node], matching: &Matching<'_>, shared: &mut Shared, out: &mut Cascade) {
+fn cascade_element(node: &Node, ancestors: &[&Node], names: &Names, matching: &Matching<'_>, shared: &mut Shared, out: &mut Cascade) {
     let NodeType::Element { tag_name, .. } = node.node_type() else {
         return;
     };
@@ -870,6 +964,9 @@ fn cascade_element(node: &Node, ancestors: &[&Node], matching: &Matching<'_>, sh
     let mut own: Vec<&Candidate> = Vec::new();
     let mut boxes: [Vec<&Candidate>; 3] = Default::default();
     for candidate in matching.index.candidates(node, &tag_name.to_ascii_lowercase()) {
+        if !names.have(&candidate.needs) {
+            continue;
+        }
         if let Some(conditions) = &candidate.containers {
             if !conditions.iter().all(|condition| container_holds(condition, ancestors, matching.sizes)) {
                 continue;
@@ -1097,6 +1194,9 @@ fn interaction_holds(pseudo: &str, id: usize) -> bool {
 fn inner_selectors(text: &str) -> std::rc::Rc<Vec<Selector>> {
     // Cloned out so nested `:not(:is(..))` can use the cache too.
     INNER_SELECTORS.with(|cache| {
+        if let Some(known) = cache.borrow().get(text) {
+            return std::rc::Rc::clone(known);
+        }
         let mut cache = cache.borrow_mut();
         cache
             .entry(text.to_string())
@@ -1121,12 +1221,39 @@ fn inner_selectors(text: &str) -> std::rc::Rc<Vec<Selector>> {
 const HAS_ANCHOR: &str = "-celeris-has-anchor";
 
 thread_local! {
+    /// Each `:has()` argument, parsed once.
+    static HAS_SELECTORS: std::cell::RefCell<HashMap<String, (std::rc::Rc<Vec<Selector>>, bool)>> = Default::default();
     static HAS_ANCHOR_ID: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// `:has(<relative selectors>)`: whether an element relative to `node`
 /// (a descendant, or a later sibling for `+`/`~`) matches one of them.
 fn has(node: &Node, ancestors: &[&Node], argument: &str) -> bool {
+    let known = HAS_SELECTORS.with(|cache| cache.borrow().get(argument).cloned());
+    let (selectors, siblings_too) = known.unwrap_or_else(|| {
+        let made = has_selectors(argument);
+        HAS_SELECTORS.with(|cache| cache.borrow_mut().insert(argument.to_string(), made.clone()));
+        made
+    });
+    let saved = HAS_ANCHOR_ID.with(|anchor| anchor.replace(Some(node.id())));
+    let mut path: Vec<&Node> = ancestors.to_vec();
+    let found = if siblings_too && let Some(parent) = ancestors.last() {
+        let later = parent.children().iter().skip_while(|c| c.id() != node.id()).skip(1);
+        later.into_iter().any(|sibling| any_matches(sibling, &mut path, &selectors))
+    } else {
+        false
+    } || {
+        path.push(node);
+        let found = node.children().iter().any(|child| any_matches(child, &mut path, &selectors));
+        path.pop();
+        found
+    };
+    HAS_ANCHOR_ID.with(|anchor| anchor.set(saved));
+    found
+}
+
+/// The selectors of a `:has()` argument, anchored, and whether one looks at later siblings.
+fn has_selectors(argument: &str) -> (std::rc::Rc<Vec<Selector>>, bool) {
     let mut relative = Vec::new();
     let mut depth = 0usize;
     let mut start = 0;
@@ -1143,23 +1270,7 @@ fn has(node: &Node, ancestors: &[&Node], argument: &str) -> bool {
     }
     relative.push(&argument[start..]);
     let anchored: Vec<String> = relative.iter().map(|r| format!(":{HAS_ANCHOR} {}", r.trim())).collect();
-    let selectors = inner_selectors(&anchored.join(", "));
-    let siblings_too = relative.iter().any(|r| r.trim_start().starts_with(['+', '~']));
-    let saved = HAS_ANCHOR_ID.with(|anchor| anchor.replace(Some(node.id())));
-    let mut path: Vec<&Node> = ancestors.to_vec();
-    let found = if siblings_too && let Some(parent) = ancestors.last() {
-        let later = parent.children().iter().skip_while(|c| c.id() != node.id()).skip(1);
-        later.into_iter().any(|sibling| any_matches(sibling, &mut path, &selectors))
-    } else {
-        false
-    } || {
-        path.push(node);
-        let found = node.children().iter().any(|child| any_matches(child, &mut path, &selectors));
-        path.pop();
-        found
-    };
-    HAS_ANCHOR_ID.with(|anchor| anchor.set(saved));
-    found
+    (inner_selectors(&anchored.join(", ")), relative.iter().any(|r| r.trim_start().starts_with(['+', '~'])))
 }
 
 /// Whether `node` or an element below it matches one of `selectors`.
@@ -1179,30 +1290,36 @@ fn any_matches<'a>(node: &'a Node, path: &mut Vec<&'a Node>, selectors: &[Select
 fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
     // Only the name is case-insensitive; class names in an argument are not.
     let (head, argument) = match name.split_once('(') {
-        Some((head, rest)) => (head.to_ascii_lowercase(), Some(rest.strip_suffix(')').unwrap_or(rest).trim())),
-        None => (name.to_ascii_lowercase(), None),
+        Some((head, rest)) => (head, Some(rest.strip_suffix(')').unwrap_or(rest).trim())),
+        None => (name, None),
     };
-    let head = head.as_str();
-    let siblings = || -> Vec<&Node> {
-        ancestors
-            .last()
-            .map(|parent| parent.children().iter().filter(|c| matches!(c.node_type(), NodeType::Element { .. })).collect())
-            .unwrap_or_default()
+    let lowered;
+    let head = if head.bytes().any(|b| b.is_ascii_uppercase()) {
+        lowered = head.to_ascii_lowercase();
+        lowered.as_str()
+    } else {
+        head
     };
-    let tag = match node.node_type() {
-        NodeType::Element { tag_name, .. } => tag_name.to_ascii_lowercase(),
-        _ => return false,
-    };
+    let NodeType::Element { tag_name: tag, .. } = node.node_type() else { return false };
+    let one_of = |tags: &[&str]| tags.iter().any(|known| tag.eq_ignore_ascii_case(known));
+    // The element's place among its siblings (those of its type), and how many there are.
     let position = |same_type: bool, from_end: bool| -> Option<(usize, usize)> {
-        let all = siblings();
-        let list: Vec<&Node> = all.into_iter().filter(|c| !same_type || c.is_element(&tag)).collect();
-        let index = list.iter().position(|c| c.id() == node.id())?;
-        Some(if from_end { (list.len() - index, list.len()) } else { (index + 1, list.len()) })
+        let (mut count, mut at) = (0, None);
+        for child in ancestors.last()?.children() {
+            if matches!(child.node_type(), NodeType::Element { .. }) && (!same_type || child.is_element(tag)) {
+                if child.id() == node.id() {
+                    at = Some(count);
+                }
+                count += 1;
+            }
+        }
+        let index = at?;
+        Some(if from_end { (count - index, count) } else { (index + 1, count) })
     };
     match head {
         "root" => node.is_element("html") && ancestors.iter().all(|a| a.is_element("#document")),
         "hover" | "active" | "focus" | "focus-visible" | "focus-within" => interaction_holds(head, node.id()),
-        "link" | "any-link" => tag == "a" && node.get_attribute("href").is_some(),
+        "link" | "any-link" => one_of(&["a"]) && node.get_attribute("href").is_some(),
         "first-child" => position(false, false).is_some_and(|(i, _)| i == 1),
         "last-child" => position(false, true).is_some_and(|(i, _)| i == 1),
         "only-child" => position(false, false).is_some_and(|(_, n)| n == 1),
@@ -1220,9 +1337,9 @@ fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
         }),
         "checked" => node.get_attribute("checked").is_some() || node.get_attribute("selected").is_some(),
         "disabled" => node.get_attribute("disabled").is_some(),
-        "enabled" => matches!(tag.as_str(), "input" | "button" | "select" | "textarea") && node.get_attribute("disabled").is_none(),
+        "enabled" => one_of(&["input", "button", "select", "textarea"]) && node.get_attribute("disabled").is_none(),
         "required" => node.get_attribute("required").is_some(),
-        "optional" => matches!(tag.as_str(), "input" | "select" | "textarea") && node.get_attribute("required").is_none(),
+        "optional" => one_of(&["input", "select", "textarea"]) && node.get_attribute("required").is_none(),
         "read-only" => node.get_attribute("readonly").is_some(),
         "placeholder-shown" => node.get_attribute("placeholder").is_some() && node.get_attribute("value").is_none_or(str::is_empty),
         "invalid" => crate::forms::is_candidate(node) && crate::forms::is_invalid(node, ancestors),
@@ -1383,6 +1500,22 @@ mod tests {
 
     use super::*;
     use crate::css::Value;
+
+    #[test]
+    fn the_kept_rule_index_follows_the_media() {
+        let dom = crate::html::parser::Parser::new("<p>hello</p>".into()).parse();
+        let root = dom.root().expect("root").clone();
+        let p = root.children()[0].children()[1].children()[0].id();
+        let engine = StyleEngine::new(crate::css::parser::CssParser::new("@media (max-width: 500px) { b { top: 0 } p { color: red } } p { left: 0 } @media (min-width: 501px) { p { color: blue } }".into()).parse());
+        let color = |width: f32| {
+            let cascade = engine.cascade(&root, &Media { width, height: 600.0, dark: false });
+            cascade[&p].iter().find(|d| d.property == "color").map(|d| d.value.css_text())
+        };
+        assert_eq!(color(400.0).as_deref(), Some("red"));
+        assert_eq!(color(450.0).as_deref(), Some("red"));
+        assert_eq!(color(800.0).as_deref(), Some("blue"));
+        assert_eq!(color(500.0).as_deref(), Some("red"));
+    }
 
     #[test]
     fn child_styles_use_compounds_ancestors_and_cascade() {
