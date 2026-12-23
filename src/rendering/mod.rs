@@ -550,6 +550,8 @@ pub struct LayoutService {
     pub(crate) field_defaults: std::cell::RefCell<HashMap<usize, Option<String>>>,
     /// The page's own sheets, in document order.
     sheets: std::cell::RefCell<Vec<SheetEntry>>,
+    /// A script changed a sheet's rules since `styles` was built.
+    sheets_edited: std::cell::Cell<bool>,
     /// The text of the stylesheet links inserted after load, by element.
     link_texts: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     /// The document's scroll offset, in page pixels, kept within the page.
@@ -586,6 +588,13 @@ pub struct SheetEntry {
     pub owner: usize,
     pub key: String,
     pub rules: Vec<crate::css::rules::Rule>,
+}
+
+/// A CSSOM change to a sheet's top-level rules.
+pub enum SheetEdit<'a> {
+    Insert(usize, &'a str),
+    Delete(usize),
+    Replace(usize, &'a str),
 }
 
 /// Parses CSS text into its rules (none if the parser fails).
@@ -653,6 +662,7 @@ impl LayoutService {
             kept: Default::default(),
             field_defaults: Default::default(),
             sheets: std::cell::RefCell::new(Vec::new()),
+            sheets_edited: Default::default(),
             link_texts: std::cell::RefCell::new(std::collections::HashMap::new()),
             image_changes: std::cell::RefCell::new(Vec::new()),
             scroll: std::cell::Cell::new((0.0, 0.0)),
@@ -692,8 +702,38 @@ impl LayoutService {
         count
     }
 
+    /// Changes the rules of the `<style>` element `owner` without touching its text, as CSSOM does.
+    /// They hold until the text changes. False when the page has no such sheet.
+    pub fn edit_sheet(&self, owner: usize, edit: SheetEdit) -> bool {
+        let position = || self.sheets.borrow().iter().position(|entry| entry.owner == owner);
+        let found = position().or_else(|| {
+            self.refresh_sheets();
+            position()
+        });
+        let Some(at) = found else { return false };
+        {
+            let rules = &mut self.sheets.borrow_mut()[at].rules;
+            match edit {
+                SheetEdit::Insert(index, text) => {
+                    let index = index.min(rules.len());
+                    rules.splice(index..index, parse_css(text).into_iter().take(1));
+                }
+                SheetEdit::Delete(index) if index < rules.len() => drop(rules.remove(index)),
+                SheetEdit::Delete(_) => {}
+                SheetEdit::Replace(index, text) if index < rules.len() => {
+                    rules.splice(index..index + 1, parse_css(text).into_iter().take(1));
+                }
+                SheetEdit::Replace(..) => {}
+            }
+        }
+        self.sheets_edited.set(true);
+        self.mark_dirty();
+        true
+    }
+
     /// Rebuilds the page's rules from its sheets in order, then the adopted rules.
     fn rebuild_styles(&self) {
+        self.sheets_edited.set(false);
         let mut sheet = crate::css::StyleSheet::new();
         for entry in self.sheets.borrow().iter() {
             for rule in &entry.rules {
@@ -734,7 +774,7 @@ impl LayoutService {
             }
         }
         *self.sheets.borrow_mut() = next;
-        if changed {
+        if changed || self.sheets_edited.get() {
             self.rebuild_styles();
         }
     }

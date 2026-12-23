@@ -129,6 +129,9 @@ const CONTAINERS: u32 = 7032;
 /// `document.__celerisCustoms(node?)`: the elements with a custom name below `node`, or,
 /// without one, those inserted or removed since the last call (undefined when none).
 const CUSTOMS: u32 = 7034;
+/// `(style element, kind, index, text)`: changes its sheet's rules; false when it has no sheet.
+const EDIT_SHEET: u32 = 7035;
+const TREE_VERSION: u32 = 7036;
 /// `document.__celerisSetState(hover, active, focus, focusVisible)`: the elements (node ids, 0 for
 /// none) the pointer hovers, the page is pressing and the focus is on, for `:hover`, `:active` and `:focus`.
 const SET_STATE: u32 = 7006;
@@ -542,6 +545,8 @@ impl DocumentHost {
             (CUSTOMS, "__celerisCustoms", 1),
             (SET_STATE, "__celerisSetState", 4),
             (ATTR_VERSION, "__celerisAttrVersion", 0),
+            (EDIT_SHEET, "__celerisEditSheet", 4),
+            (TREE_VERSION, "__celerisTreeVersion", 0),
             (GET_BY_ID, "getElementById", 1),
             (CREATE_ELEMENT, "createElement", 1),
             (CREATE_TEXT, "createTextNode", 1),
@@ -865,6 +870,23 @@ impl DocumentHost {
                 // An empty id attribute does not give an element an ID.
                 let node = if id.is_empty() { None } else { find_id(&self.root.borrow(), &id).map(Node::id) };
                 Ok(self.wrap(node, heap))
+            }
+            TREE_VERSION => Ok(Value::Number(self.tree_version.get() as f64)),
+            EDIT_SHEET => {
+                use crate::rendering::SheetEdit;
+                let owner = self.node_argument(args, 0)?;
+                let number = |index: usize| match args.get(index) {
+                    Some(Value::Int(n)) if *n >= 0 => *n as usize,
+                    Some(Value::Number(n)) => *n as usize,
+                    _ => 0,
+                };
+                let text = args.get(3).map(|text| text.to_string()).unwrap_or_default();
+                let edit = match number(1) {
+                    0 => SheetEdit::Insert(number(2), &text),
+                    1 => SheetEdit::Delete(number(2)),
+                    _ => SheetEdit::Replace(number(2), &text),
+                };
+                Ok(Value::Bool(self.layout.as_ref().is_some_and(|layout| layout.edit_sheet(owner, edit))))
             }
             ATTR_VERSION => Ok(Value::Number(self.attr_version.get() as f64)),
             SET_STATE => {

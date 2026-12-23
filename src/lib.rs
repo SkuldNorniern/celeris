@@ -3680,8 +3680,49 @@ window.addEventListener('mousemove', function (e) { console.log('mouse ' + e.cli
         ).unwrap();
         let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
         assert!(lines.contains(&"rules 1 p blue".to_string()), "{lines:?}");
-        assert!(lines.contains(&"after rgb(255, 0, 0) p { color: red }".to_string()), "{lines:?}");
+        assert!(lines.contains(&"after rgb(255, 0, 0) p { color: blue }".to_string()), "{lines:?}");
         assert!(lines.contains(&"deleted 0 rgb(0, 0, 0)".to_string()), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn rules_inserted_into_a_style_element_apply_in_place() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html("<html><body><p id='p'>x</p></body></html>", "https://example.test/").await.unwrap();
+        browser.evaluate_script(
+            "var color = function () { return getComputedStyle(document.getElementById('p')).color; };\
+             var style = document.createElement('style'); document.head.appendChild(style);\
+             var sheet = document.styleSheets[0]; console.log('same ' + (style.sheet === sheet) + ' ' + (document.styleSheets === document.styleSheets));\
+             sheet.insertRule('@keyframes k { from { opacity: 0 } }', 0);\
+             sheet.insertRule('#p { color: red }', 1); console.log('one ' + color());\
+             sheet.insertRule('#p { color: lime }', 1); console.log('two ' + color());\
+             sheet.cssRules[1].style.color === undefined; sheet.cssRules[2].selectorText = '#q'; console.log('three ' + color());\
+             sheet.deleteRule(1); console.log('four ' + color() + ' ' + sheet.cssRules.length + ' ' + JSON.stringify(style.textContent));",
+            "insert-rule.js",
+        ).unwrap();
+        let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert_eq!(lines, ["same true true", "one rgb(255, 0, 0)", "two rgb(255, 0, 0)", "three rgb(0, 255, 0)", "four rgb(0, 0, 0) 2 \"\""]);
+    }
+
+    #[tokio::test]
+    async fn node_interfaces_construct() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html("<html><body></body></html>", "https://example.test/").await.unwrap();
+        browser.evaluate_script(
+            "var f = new DocumentFragment(); f.replaceChildren(new Text('a'), new Comment('b'));\
+             console.log([f instanceof DocumentFragment, f.childNodes.length, f.firstChild instanceof Text, f.constructor === DocumentFragment, document.createTextNode('q') instanceof Text].join(' '));\
+             console.log(['isIntersecting' in IntersectionObserverEntry.prototype, 'intersectionRatio' in IntersectionObserverEntry.prototype, document.createElement('style').sheet].join(' '));",
+            "construct.js",
+        ).unwrap();
+        let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert_eq!(lines, ["true 2 true true true", "true true "]);
     }
 
     #[tokio::test]
