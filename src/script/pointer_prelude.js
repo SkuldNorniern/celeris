@@ -37,7 +37,7 @@
     if (tag === 'A') return element.hasAttribute('href');
     if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return true;
     var editable = element.getAttribute('contenteditable');
-    return editable === 'true' || editable === '';
+    return editable === 'true' || editable === '' || editable === 'plaintext-only';
   }
 
   // The element a press on `element` focuses: itself or its nearest focusable ancestor.
@@ -229,7 +229,7 @@
       return true;
     }
     var range = window.__celeris_selection_range ? window.__celeris_selection_range() : null;
-    if (!range) return false;
+    if (!range || (!extend && !takesTyping(range.endContainer))) return false;
     var node = range.endContainer;
     var offset = range.endOffset;
     if (node.nodeType === 3) {
@@ -358,20 +358,38 @@
   // Node ids follow document order, so a position compares by (node, offset).
   window.__celeris_geometry = function () {
     var range = window.__celeris_selection_range ? window.__celeris_selection_range() : null;
-    var field = focused && isFieldElement(focused) ? focused : null;
+    var field = focusedField();
     if (field) {
       var c = caretOf(field);
+      if (c.start === c.end && field.hasAttribute('readonly')) return '';
       var fid = idOf(field);
       return [fid, c.start, fid, c.end, c.start === c.end ? 1 : 0].join(',');
     }
-    if (!range) return '';
+    if (!range || (range.collapsed && !takesTyping(range.startContainer))) return '';
     return [idOf(range.startContainer), range.startOffset, idOf(range.endContainer), range.endOffset, range.collapsed ? 1 : 0].join(',');
   };
-  // Publishes the selection for the host: the caret (node id and offset) when collapsed, and the
-  // selected text.
+  // Whether `node` is in the editable host that has the focus: typed text goes in there.
+  function takesTyping(node) {
+    return !!focused && isTextField(focused) && focused.contains(node) && inEditable(node);
+  }
+  function inEditable(node) {
+    for (var element = node; element; element = element.parentNode) {
+      if (element.nodeType !== 1) continue;
+      var editable = element.getAttribute('contenteditable');
+      if (editable !== null && editable !== 'inherit') return editable !== 'false';
+    }
+    return false;
+  }
+  // The focused field, when it holds text (not a checkbox or a button).
+  function focusedField() {
+    if (!focused || !isFieldElement(focused)) return null;
+    return isTextField(focused) || focused.hasAttribute('readonly') ? focused : null;
+  }
+  // Publishes the selection for the host: the caret (node id and offset) when collapsed where text
+  // can be typed, and the selected text.
   function publishSelection() {
     var range = window.__celeris_selection_range ? window.__celeris_selection_range() : null;
-    var field = focused && isFieldElement(focused) ? focused : null;
+    var field = focusedField();
     if (field) {
       var c = caretOf(field);
       window.__celeris_caret_node = idOf(field);
@@ -385,7 +403,7 @@
       window.__celeris_selected_text = '';
       return;
     }
-    window.__celeris_caret_node = range.collapsed ? idOf(range.startContainer) : 0;
+    window.__celeris_caret_node = range.collapsed && takesTyping(range.startContainer) ? idOf(range.startContainer) : 0;
     window.__celeris_caret_offset = range.startOffset;
     window.__celeris_selected_text = selectedBlockText(range);
   }
@@ -425,9 +443,23 @@
     walk(root);
     return out.replace(/\n+$/, '');
   }
+  // `node` is the text nearest the press, 0 when there is none.
   window.__celeris_place_caret = function (node, offset, clicks) {
     var target = node ? document.__celeris_wrap(node) : null;
-    if (!target) return;
+    // A press in a field stays there, also when the nearest text is outside it.
+    var field = focusedField();
+    if (field && field === pressTarget && target !== field) {
+      target = field;
+      offset = valueOf(field).length;
+    }
+    if (!target) {
+      // A press away from any text ends the selection.
+      caretAnchor = null;
+      var old = window.__celeris_selection_range ? window.__celeris_selection_range() : null;
+      if (old && !old.collapsed && !inEditable(old.startContainer)) window.__celeris_set_selection_range(null);
+      publishSelection();
+      return;
+    }
     caretAnchor = { node: target, offset: offset };
     if (isFieldElement(target)) {
       var value = valueOf(target);
@@ -686,7 +718,7 @@
       return ['text', 'search', 'url', 'tel', 'email', 'password', 'number'].indexOf(type) >= 0;
     }
     var editable = element.getAttribute('contenteditable');
-    return editable === 'true' || editable === '';
+    return editable === 'true' || editable === '' || editable === 'plaintext-only';
   }
 
   function valueOf(element) {

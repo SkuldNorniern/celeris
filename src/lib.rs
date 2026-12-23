@@ -1242,7 +1242,10 @@ impl Browser {
         let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
         let prevented = self.script.dispatch_pointer_down(node as u32, x, y, button);
         if !prevented && button == 0 {
-            if let Some((text, offset)) = self.hit_text(x, y) {
+            // Text that cannot be selected keeps the selection as it is.
+            let (text, offset) = self.hit_text(x, y).unwrap_or((0, 0));
+            let kept = self.page.as_ref().is_some_and(|page| page.layout.is_unselectable(text) || page.layout.is_unselectable(node));
+            if !kept {
                 self.script.run_host_call(&format!("__celeris_place_caret({text}, {offset}, {clicks});"));
             }
         }
@@ -1336,7 +1339,7 @@ impl Browser {
             return None;
         }
         let text = self.script.host_text("__celeris_clipboard_text");
-        self.script.run_host_call("__celeris_clipboard_kind = ; __celeris_clipboard_text = ;");
+        self.script.run_host_call("__celeris_clipboard_kind = ''; __celeris_clipboard_text = '';");
         Some(match kind.as_str() {
             "copy" => ClipboardRequest::Copy(text),
             "cut" => ClipboardRequest::Cut(text),
@@ -4809,7 +4812,7 @@ window.__log = log;
         browser.pointer_up_button(x, y, 0);
         let caret = page_log(&mut browser, &rx, "console.log('CARET ' + (window.__celeris_caret_node > 0) + ' ' + window.__celeris_caret_offset + ' [' + window.__celeris_selected_text + ']');");
         assert_eq!(caret.len(), 1);
-        assert!(caret[0].starts_with("CARET true "), "{caret:?}");
+        assert!(caret[0].starts_with("CARET false "), "{caret:?}");
         let (x2, y2) = center_of(&mut browser, "p");
         browser.pointer_down_clicks(x2, y2, 0, 2);
         browser.pointer_up_button(x2, y2, 0);
@@ -4825,7 +4828,45 @@ window.__log = log;
         let caret_bar = browser.reflow().unwrap().items().iter().any(|item| {
             matches!(item, rendering::DisplayItem::Rectangle { width, color, .. } if *width == 1.5 && color.rgba() == (0, 0, 0, 255))
         });
-        assert!(caret_bar, "a collapsed selection paints a caret bar");
+        assert!(!caret_bar, "text that cannot be edited shows no caret");
+        assert!(!browser.text_field_focused(), "the arrows and Space still scroll the page");
+    }
+
+    #[tokio::test]
+    async fn the_caret_shows_only_where_text_can_be_typed() {
+        let html = r##"<html><body style="margin:0"><p id="p" style="margin:0">some words</p><div id="e" contenteditable>edit me</div>
+<p><input id="f" style="width:200px"> beside the field</p><p><input id="c" type="checkbox"></p>
+<p id="n" style="user-select:none">menu item</p><button id="b">press</button><div id="gap" style="height:300px"></div></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/caret").await.unwrap();
+        let mut press = |browser: &mut super::Browser, id: &str, clicks: u32| {
+            let (x, y) = center_of(browser, id);
+            browser.pointer_down_clicks(x, y, 0, clicks);
+            browser.pointer_up_button(x, y, 0);
+            let bar = browser.reflow().unwrap().items().iter().any(|item| {
+                matches!(item, rendering::DisplayItem::Rectangle { width, color, .. } if *width == 1.5 && color.rgba() == (0, 0, 0, 255))
+            });
+            (bar, browser.text_field_focused(), browser.selected_text())
+        };
+        assert_eq!(press(&mut browser, "p", 1), (false, false, String::new()));
+        assert_eq!(press(&mut browser, "e", 1), (true, true, String::new()), "an editable host takes a caret");
+        assert!(press(&mut browser, "f", 1).1, "an empty field takes the caret, not the text beside it");
+        assert!(!press(&mut browser, "c", 1).1, "a checkbox holds no text");
+        let word = press(&mut browser, "p", 2).2;
+        assert!(!word.is_empty());
+        assert_eq!(press(&mut browser, "n", 2).2, word, "text that cannot be selected keeps the selection");
+        assert_eq!(press(&mut browser, "b", 2).2, word, "so does a button");
+        assert_eq!(press(&mut browser, "gap", 1).2, "", "a press on empty space ends the selection");
+    }
+
+    #[tokio::test]
+    async fn a_clipboard_request_is_taken_once() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html("<html><body><input id=\"f\" value=\"abc\"></body></html>", "https://example.test/once").await.unwrap();
+        browser.evaluate_script("var f = document.getElementById('f'); f.focus(); f.setSelectionRange(0, 3);", "probe").unwrap();
+        browser.key_down("c", "KeyC", super::Modifiers { ctrl: true, ..Default::default() });
+        assert_eq!(browser.take_clipboard_request(), Some(super::ClipboardRequest::Copy("abc".to_string())));
+        assert_eq!(browser.take_clipboard_request(), None);
     }
 
     #[tokio::test]

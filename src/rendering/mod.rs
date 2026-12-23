@@ -511,6 +511,8 @@ pub struct LayoutService {
     scrolls: std::cell::RefCell<HashMap<usize, f32>>,
     /// The focused text field's caret (node, character offset), set by the browser.
     field_caret: std::cell::Cell<Option<(usize, usize)>>,
+    /// The nodes whose text cannot be selected (`user-select: none`, buttons).
+    unselectable: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// The horizontal scroll of each text field, kept between layouts.
     field_scrolls: std::cell::RefCell<HashMap<usize, f32>>,
     /// The page's own sheets, in document order.
@@ -609,6 +611,7 @@ impl LayoutService {
             cascade: std::cell::RefCell::new(Default::default()),
             scrolls: std::cell::RefCell::new(HashMap::new()),
             field_caret: std::cell::Cell::new(None),
+            unselectable: Default::default(),
             field_scrolls: std::cell::RefCell::new(HashMap::new()),
             sheets: std::cell::RefCell::new(Vec::new()),
             link_texts: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -756,6 +759,11 @@ impl LayoutService {
             self.relayout();
         }
         self.current.borrow().as_ref().and_then(|list| list.text_offset_at(point))
+    }
+
+    /// Whether the text of `node` cannot be selected in the last layout.
+    pub fn is_unselectable(&self, node: usize) -> bool {
+        self.unselectable.borrow().contains(&node)
     }
 
     /// The display list of the current layout (laid out first if the page changed).
@@ -967,7 +975,8 @@ impl LayoutService {
             }
         }
         let mut list = if zoom == 1.0 { list } else { list.scaled(zoom) };
-        let ignored = pointer_ignored(&self.root.borrow(), &cascade);
+        let ignored = inheriting_none(&self.root.borrow(), &cascade, &["pointer-events"], &[]);
+        *self.unselectable.borrow_mut() = inheriting_none(&self.root.borrow(), &cascade, &["user-select", "-webkit-user-select"], &["button"]);
         if !ignored.is_empty() {
             list.drop_hits(|node| ignored.contains(&node));
         }
@@ -1419,22 +1428,24 @@ fn ancestry(root: &crate::dom::Node, id: usize) -> Vec<usize> {
     if walk(root, id, &mut path) { path } else { Vec::new() }
 }
 
-/// The elements that ignore the pointer: the nearest declaration of `pointer-events` on the
-/// element or an ancestor (it inherits) says `none`.
-fn pointer_ignored(root: &crate::dom::Node, cascade: &crate::css::style::Cascade) -> std::collections::HashSet<usize> {
+/// The nodes for which the nearest declaration of one of `properties`, on the node or an
+/// ancestor (they inherit), says `none`. Elements named in `tags` have `none` by default.
+fn inheriting_none(root: &crate::dom::Node, cascade: &crate::css::style::Cascade, properties: &[&str], tags: &[&str]) -> std::collections::HashSet<usize> {
     let mut ignored = std::collections::HashSet::new();
     let declared: HashMap<usize, bool> = cascade
         .iter()
         .filter_map(|(id, declarations)| {
-            let mut own = declarations.iter().rev().filter(|d| d.property == "pointer-events");
+            let mut own = declarations.iter().rev().filter(|d| properties.contains(&d.property.as_str()));
             let last = own.clone().next()?;
-            Some((*id, own.find(|d| d.important).unwrap_or(last).value.css_text() == "none"))
+            let value = own.find(|d| d.important).unwrap_or(last).value.css_text();
+            // `auto` follows the parent.
+            (value != "auto" || properties == ["pointer-events"]).then_some((*id, value == "none"))
         })
         .collect();
-    if declared.values().any(|none| *none) {
+    if !tags.is_empty() || declared.values().any(|none| *none) {
         let mut stack = vec![(root, false)];
         while let Some((node, inherited)) = stack.pop() {
-            let none = declared.get(&node.id()).copied().unwrap_or(inherited);
+            let none = declared.get(&node.id()).copied().unwrap_or(inherited || tags.iter().any(|tag| node.is_element(tag)));
             if none {
                 ignored.insert(node.id());
             }
