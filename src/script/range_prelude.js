@@ -255,11 +255,15 @@
     this.insertNode(wrapper);
     this.selectNode(wrapper);
   };
+  var BLOCK_TAGS = ['address','article','aside','blockquote','dd','div','dl','dt','fieldset','figcaption','figure','footer','form','h1','h2','h3','h4','h5','h6','header','hr','li','main','nav','ol','p','pre','section','table','tr','ul'];
   Range.prototype.toString = function () {
     if (this.collapsed) return '';
     var out = '';
     var common = this.commonAncestorContainer;
     if (common.nodeType === 3) return common.data.slice(textPart(common, this).from, textPart(common, this).to);
+    var breakLine = function () {
+      if (out.length && out.charAt(out.length - 1) !== '\n') out += '\n';
+    };
     var walk = function (node) {
       var kids = node.childNodes;
       for (var i = 0; i < kids.length; i++) {
@@ -269,7 +273,12 @@
           var part = textPart(child, this);
           out += child.data.slice(part.from, part.to);
         } else if (child.nodeType === 1) {
+          var tag = String(child.tagName || '').toLowerCase();
+          if (tag === 'br') { out += '\n'; continue; }
+          var block = BLOCK_TAGS.indexOf(tag) !== -1;
+          if (block) breakLine();
           walk(child);
+          if (block) breakLine();
         }
       }
     }.bind(this);
