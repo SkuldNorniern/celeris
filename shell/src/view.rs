@@ -62,7 +62,7 @@ pub fn page_area(size: (f32, f32), dev_open: bool) -> Area {
 
 /// The shell's look: the chrome colours over Aurea's light theme.
 pub fn theme(family: &str) -> Theme {
-    let mut theme = Theme::light().with_accent(color::ACCENT, Color::rgb(255, 255, 255));
+    let mut theme = Theme::light().accent(color::ACCENT, Color::rgb(255, 255, 255));
     theme.font_family = family.to_string();
     theme.text_size = 14.0;
     theme.radius = 4.0;
@@ -240,7 +240,7 @@ fn paint_item(
             }
             let (r, g, b, alpha) = c.rgba();
             let font = Font::new(&font.family, style.size)
-                .with_weight(aurea::render::FontWeight::from_number(style.weight));
+                .weight(aurea::render::FontWeight::from_number(style.weight));
             draw::text(ctx, content, *x, *y, &font, Color::rgba(r, g, b, alpha))
         }
         DisplayItem::Image {

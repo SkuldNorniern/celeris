@@ -24,7 +24,7 @@ pub fn run(start: Option<&str>) -> aurea::AureaResult<()> {
     let shared = Arc::new(Mutex::new(Shared::default()));
     let theme = view::theme(lock(&shared).lang.font_family());
     let ui = Rc::new(RefCell::new(UiState::<view::Id>::new()));
-    ui.borrow_mut().set_reduced_motion(aurea::reduced_motion());
+    ui.borrow_mut().set_reduced_motion(aurea::platform::reduced_motion());
     // The UI tells the window its pointer and caret area after each frame.
     let window_ref: Rc<RefCell<Weak<Window>>> = Rc::new(RefCell::new(Weak::new()));
 
@@ -60,7 +60,7 @@ pub fn run(start: Option<&str>) -> aurea::AureaResult<()> {
         let used = state.handle(&event);
         let (redraw, navigation) = {
             let mut s = lock(&input);
-            let redraw = s.event(&event, state.text_focused())
+            let redraw = s.event(&event, state.is_text_focused())
                 || used
                 || matches!(event, WindowEvent::Resized { .. });
             if std::mem::take(&mut s.wants_address) {
@@ -79,7 +79,7 @@ pub fn run(start: Option<&str>) -> aurea::AureaResult<()> {
     let first = lock(&shared).navigate(start.unwrap_or(HOME_URL), true);
     loader::spawn(Arc::clone(&shared), id, first);
 
-    let mut layout = Stack::new(Axis::Vertical)?;
+    let mut layout = Stack::new(Axis::Column)?;
     layout.add(canvas)?;
     window.set_content(layout)?;
     let window = Rc::new(window);
