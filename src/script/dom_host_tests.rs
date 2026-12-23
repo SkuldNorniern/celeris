@@ -1435,8 +1435,16 @@ fn a_script_appended_after_load_runs_and_fires_load() {
     assert!(seen.contains(&"dyn load".to_string()), "{seen:?}");
 }
 
+/// Pages with a memory limit share the process: one test's heavy page would be
+/// stopped in place of another's, so these tests take turns.
+fn memory_tests_alone() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|held| held.into_inner())
+}
+
 #[test]
 fn a_page_that_allocates_forever_is_stopped_and_the_browser_lives() {
+    let _alone = memory_tests_alone();
     let (mut engine, _root, rx) = page("<html><body></body></html>");
     let base = super::memory::private_bytes().expect("the process reports its memory");
     engine.set_memory_limit(base + (192 << 20));
@@ -1456,6 +1464,7 @@ fn a_page_that_allocates_forever_is_stopped_and_the_browser_lives() {
 
 #[test]
 fn only_the_heaviest_page_is_stopped_and_the_other_keeps_running() {
+    let _alone = memory_tests_alone();
     let (mut heavy, _root, _heavy_rx) = page("<html><body></body></html>");
     let (mut light, _root2, light_rx) = page("<html><body></body></html>");
     let base = super::memory::private_bytes().expect("the process reports its memory");
@@ -1474,6 +1483,7 @@ fn only_the_heaviest_page_is_stopped_and_the_other_keeps_running() {
 
 #[test]
 fn far_over_the_limit_a_page_is_stopped_even_when_that_is_not_enough() {
+    let _alone = memory_tests_alone();
     let (mut engine, _root, rx) = page("<html><body></body></html>");
     // The tests beside this one free memory too, so the limit is one no process is near.
     engine.set_memory_limit(1 << 20);
@@ -1484,6 +1494,7 @@ fn far_over_the_limit_a_page_is_stopped_even_when_that_is_not_enough() {
 
 #[test]
 fn a_page_that_grows_the_dom_forever_is_stopped() {
+    let _alone = memory_tests_alone();
     let (mut engine, _root, rx) = page("<html><body></body></html>");
     let base = super::memory::private_bytes().expect("the process reports its memory");
     engine.set_memory_limit(base + (96 << 20));
