@@ -224,6 +224,10 @@ pub enum DisplayItem {
         height: f32,
         radii: [f32; 4],
     },
+    /// Like `Clip`, inside a closed shape of straight sides. Ends with `Unclip` too.
+    ClipPath {
+        points: Arc<[(f32, f32)]>,
+    },
     /// Vector artwork (an inline `<svg>`), with `currentColor` as `color`.
     /// An image's shape painted in `color`: `mask-image` on a box with a background.
     Mask {
@@ -1064,6 +1068,7 @@ impl DisplayList {
                     radii.iter_mut().for_each(s);
                     s(border);
                 }
+                DisplayItem::ClipPath { points } => *points = points.iter().map(|(x, y)| (x * factor, y * factor)).collect(),
                 DisplayItem::ClipRound { x, y, width, height, radii } => {
                     [x, y, width, height].into_iter().for_each(s);
                     radii.iter_mut().for_each(s);

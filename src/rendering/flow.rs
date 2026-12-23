@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::background;
-use super::computed::{self, Align, Display, GridPlacement, Items, Justify, Len, LineAlign, LineDots, ListStyle, Position, Style, Track, Viewport};
+use super::computed::{self, Align, ClipShape, Display, GridPlacement, Items, Justify, Len, LineAlign, LineDots, ListStyle, Position, Style, Track, Viewport};
 use super::{Color, ControlKind, DisplayItem, DisplayList, TextMeasure, TextStyle};
 use crate::css::style::{Cascade, Pseudo, is_pseudo_key, pseudo_key};
 use crate::dom::{Node, NodeType};
@@ -26,6 +26,9 @@ const INFINITE: f32 = 1.0e7;
 /// Space between a list marker and the item's text.
 const MARKER_GAP: f32 = 8.0;
 const PLACEHOLDER: Color = Color::new(117, 117, 117, 255);
+/// The colour of the browser's own controls.
+const ACCENT: Color = Color::new(0, 117, 255, 255);
+const WHITE: Color = Color::new(255, 255, 255, 255);
 
 /// An image file that has loaded.
 #[derive(Clone, Debug)]
@@ -456,6 +459,8 @@ struct Frag {
     /// `overflow` other than visible: content shows only in this rectangle
     /// (the padding box), relative to this box.
     clip: Option<[f32; 4]>,
+    /// The `clip-path` everything of this box shows in, relative to it.
+    shape: Option<DisplayItem>,
     /// The corner radii of `clip`.
     clip_radii: [f32; 4],
     /// The `href` of an `<a>` this box is, so the whole box is a link.
@@ -552,6 +557,7 @@ fn shift(item: &mut DisplayItem, dx: f32, dy: f32) {
             *x += dx;
             *y += dy;
         }
+        DisplayItem::ClipPath { points } => *points = points.iter().map(|(x, y)| (x + dx, y + dy)).collect(),
         DisplayItem::Unclip | DisplayItem::PushTransform { .. } | DisplayItem::PopTransform => {}
     }
 }
@@ -568,6 +574,11 @@ fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     if let Some(m) = frag.transform {
         let matrix = crate::rendering::transform::mul(crate::rendering::transform::translation(x, y), crate::rendering::transform::mul(m, crate::rendering::transform::translation(-x, -y)));
         list.add_item(DisplayItem::PushTransform { matrix });
+    }
+    if let Some(shape) = &frag.shape {
+        let mut shape = shape.clone();
+        shift(&mut shape, x, y);
+        list.add_item(shape);
     }
     for item in &frag.decoration {
         let mut item = item.clone();
@@ -633,8 +644,100 @@ fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     for child in late {
         flatten(child, x, y, list);
     }
+    if frag.shape.is_some() {
+        list.add_item(DisplayItem::Unclip);
+    }
     if transformed {
         list.add_item(DisplayItem::PopTransform);
+    }
+}
+
+/// The part of a box below `at` as a box of its own, when its content is a plain stack of boxes
+/// that can be parted there.
+fn part(frag: &mut Frag, at: f32) -> Option<Frag> {
+    let stacked = frag.children.windows(2).all(|pair| pair[1].y >= pair[0].y + pair[0].h - 0.5);
+    if frag.element.is_none() || !stacked || !frag.decoration.is_empty() || !frag.overlays.is_empty() || frag.clip.is_some() || frag.transform.is_some() {
+        return None;
+    }
+    let first = frag.children.iter().position(|child| child.y + child.h > at + 0.5)?;
+    let inside = at - frag.children[first].y;
+    let inner = part(&mut frag.children[first], inside);
+    let keep = first + usize::from(inner.is_some());
+    if keep == 0 {
+        return None;
+    }
+    let mut rest: Vec<Frag> = frag.children.split_off(keep);
+    let top = if inner.is_some() { at } else { rest.first()?.y };
+    if let Some(mut inner) = inner {
+        inner.x = frag.children[first].x;
+        inner.y = top;
+        rest.insert(0, inner);
+    }
+    for child in &mut rest {
+        child.y -= top;
+    }
+    let below = Frag { element: frag.element, node: frag.node, href: frag.href.clone(), x: frag.x, w: frag.w, h: (frag.h - top).max(0.0), children: rest, ..Frag::default() };
+    frag.h = frag.children.last().map_or(0.0, |child| child.y + child.h);
+    Some(below)
+}
+
+/// Fills `count` columns of `height` with `boxes` in order; `None` when they need more.
+fn fill_columns(boxes: &[Frag], count: usize, height: f32, pitch: f32) -> Option<Vec<Frag>> {
+    let mut queue: std::collections::VecDeque<Frag> = boxes.iter().cloned().collect();
+    let mut out = Vec::new();
+    for column in 0..count {
+        // Where the column's content starts in the single tall flow.
+        let Some(base) = queue.front().map(|b| b.y) else { break };
+        let mut filled = false;
+        while let Some(mut next) = queue.pop_front() {
+            let y = next.y - base;
+            if y + next.h > height + 0.5 {
+                let below = part(&mut next, height - y);
+                let split = below.is_some();
+                if let Some(mut below) = below {
+                    below.y = next.y + next.h;
+                    queue.push_front(below);
+                }
+                if !split && filled {
+                    queue.push_front(next);
+                    break;
+                }
+            }
+            next.x += column as f32 * pitch;
+            next.y = y;
+            filled = true;
+            let full = next.y + next.h >= height;
+            out.push(next);
+            if full {
+                break;
+            }
+        }
+    }
+    queue.is_empty().then_some(out)
+}
+
+/// The clip a `clip-path` shape makes for a box of `w` by `h`.
+fn clip_item(shape: &ClipShape, w: f32, h: f32) -> DisplayItem {
+    match shape {
+        ClipShape::Inset(sides, radii) => {
+            let [t, r, b, l] = [sides[0].or_zero(h), sides[1].or_zero(w), sides[2].or_zero(h), sides[3].or_zero(w)];
+            let (width, height) = ((w - l - r).max(0.0), (h - t - b).max(0.0));
+            DisplayItem::ClipRound { x: l, y: t, width, height, radii: background::radii(radii, width, height) }
+        }
+        ClipShape::Ellipse(radii, centre) => {
+            let (cx, cy) = (centre[0].or_zero(w), centre[1].or_zero(h));
+            let [rx, ry] = match radii {
+                [None, _] => [cx.min(w - cx).min(cy).min(h - cy).max(0.0); 2],
+                [Some(rx), Some(ry)] if rx == ry => [rx.or_zero((w * w + h * h).sqrt() / std::f32::consts::SQRT_2); 2],
+                [Some(rx), ry] => [rx.or_zero(w), ry.unwrap_or(*rx).or_zero(h)],
+            };
+            let points = (0..64).map(|i| {
+                let angle = i as f32 / 64.0 * std::f32::consts::TAU;
+                (cx + rx * angle.cos(), cy + ry * angle.sin())
+            });
+            DisplayItem::ClipPath { points: points.collect() }
+        }
+        ClipShape::Polygon(points) => DisplayItem::ClipPath { points: points.iter().map(|[x, y]| (x.or_zero(w), y.or_zero(h))).collect() },
     }
 }
 
@@ -883,7 +986,7 @@ impl<'a> Context<'a> {
         let mut width = sizing.width.or_else(|| definite(style.width, cb).map(to_border_box));
         let min_w = definite(style.min_width, cb).map(to_border_box).unwrap_or(0.0);
         let max_w = definite(style.max_width, cb).map(to_border_box);
-        let shrink = sizing.measure || in_line || style.float || matches!(style.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::TableCell) || style.is_out_of_flow();
+        let shrink = sizing.measure || in_line || style.float || tag == "legend" || matches!(style.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::TableCell) || style.is_out_of_flow();
 
         // Replaced elements have their own content size.
         if let Some((rw, rh, mut paint)) = self.replaced(node, &tag, style, cb, width.map(|w| w - frame_w)) {
@@ -1000,7 +1103,10 @@ impl<'a> Context<'a> {
                 if style.list_inside {
                     *self.lead.borrow_mut() = self.marker(node, style, number);
                 }
-                let laid = self.layout_flow(node, style, content_w, sizing.measure, &mut frag, content_x, content_y);
+                let laid = match columns(style, content_w).filter(|_| !sizing.measure) {
+                    Some((count, column_w, gap)) => self.layout_columns(node, style, count, column_w, gap, explicit_h, &mut frag, (content_x, content_y)),
+                    None => self.layout_flow(node, style, content_w, sizing.measure, &mut frag, content_x, content_y),
+                };
                 if bottom {
                     margin[2] = join_margins(margin[2], self.trailing.get());
                 }
@@ -1017,6 +1123,17 @@ impl<'a> Context<'a> {
                 extent = extent.max(f.x + f.w - content_x);
             }
             self.origin.set(saved_origin);
+        }
+        // A fieldset's legend sits in the middle of its top border.
+        let legend = if tag == "fieldset" { node.children().iter().find(|c| c.is_element("legend")).map(Node::id) } else { None };
+        let legend = legend.and_then(|id| frag.children.iter().position(|c| c.element == Some(id)));
+        if let Some(at) = legend {
+            let up = border[0].min(frag.children[at].h);
+            for child in &mut frag.children {
+                child.y -= up;
+            }
+            frag.children[at].y = 0.0;
+            content_h -= up;
         }
         if w.is_none() {
             w = Some((extent + frame_w).max(min_w).min(max_w.unwrap_or(f32::MAX)).max(min_w));
@@ -1045,9 +1162,26 @@ impl<'a> Context<'a> {
         if self.canvas.get() == Some(node.id()) {
             let plain = Style { layers: None, background: None, ..style.clone() };
             self.decorate(&mut frag, &plain);
+        } else if let Some(at) = legend {
+            let (left, right) = (frag.children[at].x, frag.children[at].x + frag.children[at].w);
+            let down = (frag.children[at].h - border[0]).max(0.0) / 2.0;
+            let mut outline = Frag { w: frag.w, h: frag.h - down, ..Frag::default() };
+            self.decorate(&mut outline, style);
+            for mut item in outline.decoration {
+                shift(&mut item, 0.0, down);
+                match item {
+                    // The top border stops either side of the legend.
+                    DisplayItem::Rectangle { x, y, width, height, color } if y == down && height == border[0] => {
+                        frag.decoration.push(rect(x, y, (left - x).max(0.0), height, color));
+                        frag.decoration.push(rect(right, y, (x + width - right).max(0.0), height, color));
+                    }
+                    item => frag.decoration.push(item),
+                }
+            }
         } else {
             self.decorate(&mut frag, style);
         }
+        frag.shape = style.clip_shape.as_ref().map(|shape| clip_item(shape, frag.w, frag.h));
         if style.overflow_hidden && !sizing.measure {
             frag.clip = Some([border[3], border[0], (frag.w - border[1] - border[3]).max(0.0), (frag.h - border[0] - border[2]).max(0.0)]);
             frag.clip_radii = background::inner_radii(background::radii(&style.radii, frag.w, frag.h), border.iter().copied().fold(0.0, f32::max));
@@ -1073,6 +1207,35 @@ impl<'a> Context<'a> {
         }
         let baseline = baseline.map(|b| margin[0] + content_y + b);
         Laid { frag, margin, auto_margin, baseline }
+    }
+
+    /// A block's content in columns of equal height, as low as its content allows.
+    #[allow(clippy::too_many_arguments)]
+    fn layout_columns(&self, node: &Node, style: &Style, count: usize, width: f32, gap: f32, height: Option<f32>, frag: &mut Frag, (x, y): (f32, f32)) -> (f32, f32, Option<f32>) {
+        let mut tall = Frag::default();
+        let (total, _, baseline) = self.layout_flow(node, style, width, false, &mut tall, 0.0, 0.0);
+        let pitch = width + gap;
+        let (mut low, mut high) = (total / count as f32, total);
+        let mut best = None;
+        if let Some(filled) = fill_columns(&tall.children, count, low, pitch) {
+            best = Some(filled);
+        }
+        for _ in 0..12 {
+            if best.is_some() && high - low < 1.0 {
+                break;
+            }
+            let middle = (low + high) / 2.0;
+            match fill_columns(&tall.children, count, middle, pitch) {
+                Some(filled) => (best, high) = (Some(filled), middle),
+                None => low = middle,
+            }
+        }
+        let boxes = best.unwrap_or(tall.children);
+        let used = boxes.iter().map(|b| b.y + b.h).fold(0.0f32, f32::max);
+        for (from, to) in [(boxes, &mut frag.children), (tall.overlays, &mut frag.overlays)] {
+            to.extend(from.into_iter().map(|b| Frag { x: b.x + x, y: b.y + y, ..b }));
+        }
+        (height.unwrap_or(used), count as f32 * pitch - gap, baseline)
     }
 
     /// A block's top margin once it is joined with its first child's.
@@ -1628,13 +1791,24 @@ impl<'a> Context<'a> {
                 match kind.as_str() {
                     "checkbox" | "radio" => {
                         let mut paint = Vec::new();
+                        let (w, h) = (css_w.unwrap_or(11.0), css_h.unwrap_or(11.0));
                         if node.get_attribute("checked").is_some() && !style.appearance_none {
-                            // The mark is round for a radio and softly cornered for a checkbox.
-                            let blue = Color::new(0, 117, 255, 255);
-                            let (inset, size, radius) = if kind == "radio" { (3.0, 7.0, 3.5) } else { (2.0, 9.0, 1.5) };
-                            paint.push(DisplayItem::RoundedBox { x: inset, y: inset, width: size, height: size, radii: [radius; 4], fill: Some(blue), border: 0.0, border_color: blue });
+                            let (full_w, full_h) = (w + 2.0, h + 2.0);
+                            let mut fill = |inset: f32, radius: f32, color: Color| {
+                                paint.push(DisplayItem::RoundedBox { x: inset - 1.0, y: inset - 1.0, width: full_w - 2.0 * inset, height: full_h - 2.0 * inset, radii: [radius; 4], fill: Some(color), border: 0.0, border_color: color });
+                            };
+                            if kind == "radio" {
+                                let round = full_w.min(full_h) / 2.0;
+                                fill(0.0, round, ACCENT);
+                                fill(1.0, round - 1.0, WHITE);
+                                fill(round * 0.45, round * 0.55, ACCENT);
+                            } else {
+                                fill(0.0, 2.5, ACCENT);
+                                let tick = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 13 13"><path d="M3 6.7 5.5 9.2 10.2 3.9" fill="none" stroke="#fff" stroke-width="1.8"/></svg>"##;
+                                paint.push(DisplayItem::Vector { markup: tick.into(), x: -1.0, y: -1.0, width: full_w, height: full_h, color: WHITE });
+                            }
                         }
-                        Some((css_w.unwrap_or(13.0), css_h.unwrap_or(13.0), paint))
+                        Some((w, h, paint))
                     }
                     "file" => {
                         // The browser's own button, then the name of the chosen file (none yet).
@@ -1681,20 +1855,20 @@ impl<'a> Context<'a> {
                         let max = attr("max").unwrap_or(100.0);
                         let value = attr("value").unwrap_or((min + max) / 2.0).clamp(min.min(max), min.max(max));
                         let fraction = if max > min { (value - min) / (max - min) } else { 0.0 };
-                        let thumb = 14.0;
-                        let track_y = h / 2.0 - 2.0;
+                        let thumb = h.min(16.0);
+                        let track_y = h / 2.0 - 3.0;
                         let thumb_x = fraction * (w - thumb).max(0.0);
-                        let blue = Color::new(0, 117, 255, 255);
+                        let bar = |x: f32, y: f32, width: f32, height: f32, color: Color| DisplayItem::RoundedBox { x, y, width, height, radii: [height / 2.0; 4], fill: Some(color), border: 0.0, border_color: color };
                         Some((w, h, vec![
-                            rect(0.0, track_y, w, 4.0, Color::new(200, 200, 200, 255)),
-                            rect(0.0, track_y, thumb_x + thumb / 2.0, 4.0, blue),
-                            rect(thumb_x, (h - thumb) / 2.0, thumb, thumb, blue),
+                            bar(0.0, track_y, w, 6.0, Color::new(208, 208, 208, 255)),
+                            bar(0.0, track_y, thumb_x + thumb / 2.0, 6.0, ACCENT),
+                            bar(thumb_x, (h - thumb) / 2.0, thumb, thumb, ACCENT),
                         ]))
                     }
                     "color" => Some((css_w.unwrap_or(40.0), css_h.unwrap_or(21.0), vec![])),
                     _ => {
                         let size = attr("size").unwrap_or(20.0);
-                        let w = css_w.unwrap_or(size * style.font_size * 0.55 + 4.0);
+                        let w = css_w.unwrap_or(size * style.font_size * 0.64);
                         let h = css_h.unwrap_or(line);
                         let (text, color) = match node.get_attribute("value").filter(|v| !v.is_empty()) {
                             Some(v) if kind == "password" => ("•".repeat(v.chars().count()), style.color),
@@ -1722,7 +1896,7 @@ impl<'a> Context<'a> {
             "textarea" => {
                 let cols = attr("cols").unwrap_or(20.0);
                 let rows = attr("rows").unwrap_or(2.0);
-                let w = css_w.unwrap_or(cols * style.font_size * 0.55 + 4.0);
+                let w = css_w.unwrap_or(cols * style.font_size * 0.55 + 15.0);
                 let h = css_h.unwrap_or(rows * line);
                 let mut text = String::new();
                 node.collect_text(&mut text);
@@ -1759,23 +1933,27 @@ impl<'a> Context<'a> {
                 collect_options(node, &mut options);
                 let chosen = options.iter().find(|(_, selected)| *selected).or(options.first()).map(|(t, _)| t.clone()).unwrap_or_default();
                 let widest = options.iter().map(|(t, _)| self.text_width(t, &text_style)).fold(0.0f32, f32::max);
-                let arrow = "▾";
-                let arrow_w = self.text_width(arrow, &text_style) + 6.0;
+                // Room for the arrow, which `appearance: none` drops.
+                let arrow_w = if style.appearance_none { 0.0 } else { 16.0 };
                 let w = css_w.unwrap_or(widest + arrow_w);
                 let h = css_h.unwrap_or(line);
                 let y = (h - style.font_size) / 2.0;
-                let paint = vec![
-                    DisplayItem::Text { content: self.clip_text(&chosen, (w - arrow_w).max(0.0), &text_style), x: 0.0, y, color: style.color, style: Arc::new(text_style.clone()) },
-                    DisplayItem::Text { content: arrow.into(), x: w - arrow_w + 4.0, y, color: style.color, style: Arc::new(text_style) },
-                ];
+                let mut paint = vec![DisplayItem::Text { content: self.clip_text(&chosen, (w - arrow_w).max(0.0), &text_style), x: 0.0, y, color: style.color, style: Arc::new(text_style) }];
+                if arrow_w > 0.0 {
+                    let arrow = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M1.5 3.2 5 6.8 8.5 3.2" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>"#;
+                    paint.push(DisplayItem::Vector { markup: arrow.into(), x: w - 9.0, y: (h - 10.0) / 2.0, width: 10.0, height: 10.0, color: style.color });
+                }
                 Some((w, h, paint))
             }
             "progress" | "meter" => {
                 let is_meter = tag == "meter";
                 let (w, h) = (css_w.unwrap_or(if is_meter { 80.0 } else { 160.0 }), css_h.unwrap_or(16.0));
                 let track = Color::new(224, 224, 224, 255);
-                let fill = if is_meter { Color::new(19, 160, 60, 255) } else { Color::new(0, 117, 255, 255) };
-                let mut paint = vec![rect(0.0, 0.0, w, h, track)];
+                let fill = if is_meter { Color::new(19, 160, 60, 255) } else { ACCENT };
+                // A thin rounded bar in the middle of its box, filled from the left.
+                let thick = (h * 0.5).max(6.0).min(h);
+                let bar = |width: f32, color: Color| DisplayItem::RoundedBox { x: 0.0, y: (h - thick) / 2.0, width, height: thick, radii: [(thick / 2.0).min(width / 2.0); 4], fill: Some(color), border: 0.0, border_color: color };
+                let mut paint = vec![bar(w, track)];
                 let fraction = if is_meter {
                     let (min, max) = (attr("min").unwrap_or(0.0), attr("max").unwrap_or(1.0));
                     (max > min).then(|| ((attr("value").unwrap_or(min) - min) / (max - min)).clamp(0.0, 1.0))
@@ -1784,7 +1962,7 @@ impl<'a> Context<'a> {
                     attr("value").map(|v| (v / attr("max").filter(|m| *m > 0.0).unwrap_or(1.0)).clamp(0.0, 1.0))
                 };
                 if let Some(fraction) = fraction {
-                    paint.push(rect(0.0, 0.0, fraction * w, h, fill));
+                    paint.push(bar(fraction * w, fill));
                 }
                 Some((w, h, paint))
             }
@@ -2972,23 +3150,34 @@ impl<'a> Context<'a> {
     /// Rows of a table, cells sized by their content.
     #[allow(clippy::too_many_arguments)]
     fn layout_table(&self, node: &Node, style: &Style, width: f32, measure: bool, frag: &mut Frag, x: f32, y: f32) -> (f32, f32, Option<f32>) {
-        let spacing = style.cell_spacing.unwrap_or(2.0);
-        let mut rows: Vec<(&Node, Rc<Style>, Rc<Style>)> = Vec::new();
+        let spacing = if style.collapse { 0.0 } else { style.cell_spacing.unwrap_or(2.0) };
+        let mut rows: Vec<(&Node, Rc<Style>)> = Vec::new();
         let mut captions: Vec<(&Node, Rc<Style>)> = Vec::new();
+        // Widths the page gives columns (`<col>`, or the first row's cells in a fixed table).
+        let mut given: Vec<Option<f32>> = Vec::new();
         for child in node.children() {
             if !matches!(child.node_type(), NodeType::Element { .. }) {
                 continue;
             }
             let s = self.style(child, style);
+            if matches!(tag(child).as_str(), "col" | "colgroup") {
+                let columns: Vec<&Node> = child.children().iter().filter(|c| c.is_element("col")).collect();
+                for column in if columns.is_empty() { vec![child] } else { columns } {
+                    let span = column.get_attribute("span").and_then(|v| v.parse().ok()).unwrap_or(1usize).clamp(1, 1000);
+                    let width = definite(self.style(column, &s).width, width);
+                    given.extend(std::iter::repeat_n(width, span));
+                }
+                continue;
+            }
             match s.display {
-                Display::TableRow => rows.push((child, Rc::clone(&s), Rc::new(style.clone()))),
+                Display::TableRow => rows.push((child, Rc::clone(&s))),
                 Display::TableGroup => {
-                    for row in child.children() {
-                        if matches!(row.node_type(), NodeType::Element { .. }) {
-                            let rs = self.style(row, &s);
-                            if rs.display == Display::TableRow {
-                                rows.push((row, rs, Rc::clone(&s)));
-                            }
+                    for row in child.children().iter().filter(|row| matches!(row.node_type(), NodeType::Element { .. })) {
+                        let rs = self.style(row, &s);
+                        if rs.display == Display::TableRow {
+                            // A group's background shows behind its rows.
+                            let behind = s.background.filter(|_| rs.background.is_none());
+                            rows.push((row, if behind.is_some() { Rc::new(Style { background: behind, ..(*rs).clone() }) } else { rs }));
                         }
                     }
                 }
@@ -2996,106 +3185,209 @@ impl<'a> Context<'a> {
                 _ => captions.push((child, s)),
             }
         }
-        // Column widths from the cells' content.
-        let mut max_w: Vec<f32> = Vec::new();
-        let mut min_w: Vec<f32> = Vec::new();
-        for (row, rs, _) in &rows {
-            let mut column = 0;
-            for (cell, cs, span) in self.cells_of(row, rs) {
-                if span == 1 {
-                    if max_w.len() <= column {
-                        max_w.resize(column + 1, 0.0);
-                        min_w.resize(column + 1, 0.0);
-                    }
-                    let fixed = definite(cs.width, width).map(|w| w + resolve_edges(&cs.padding, width)[1] + resolve_edges(&cs.padding, width)[3]);
-                    max_w[column] = max_w[column].max(fixed.unwrap_or_else(|| self.max_content(cell, &cs)));
-                    min_w[column] = min_w[column].max(fixed.unwrap_or_else(|| self.min_content(cell, &cs)));
+        let cells = self.table_cells(&rows, style);
+        // Column widths from the cells' content: the cells of one column first, then the wider ones.
+        let columns = cells.iter().map(|c| c.column + c.across).max().unwrap_or(0);
+        given.resize(columns, None);
+        let mut max_w = vec![0.0f32; columns];
+        let mut min_w = vec![0.0f32; columns];
+        let fixed_width = |cell: &TableCell| {
+            let s = &cell.style;
+            let padding = resolve_edges(&s.padding, width);
+            definite(s.width, width).map(|w| if s.border_box { w } else { w + padding[1] + padding[3] + s.border[1] + s.border[3] })
+        };
+        let fixed_table = style.table_fixed && !style.width.is_auto() && !measure;
+        if fixed_table {
+            for cell in cells.iter().filter(|c| c.row == 0) {
+                if let (Some(w), None) = (fixed_width(cell), given[cell.column]) {
+                    let share = w / cell.across as f32;
+                    given[cell.column..cell.column + cell.across].fill(Some(share));
                 }
-                column += span;
-            }
-            if max_w.len() < column {
-                max_w.resize(column, 0.0);
-                min_w.resize(column, 0.0);
             }
         }
-        let columns = max_w.len();
+        let mut order: Vec<&TableCell> = if fixed_table { Vec::new() } else { cells.iter().collect() };
+        order.sort_by_key(|c| c.across);
+        for cell in order {
+            let set = fixed_width(cell);
+            let least = self.min_content(cell.node, &cell.style);
+            let min = set.map_or(least, |w| w.max(least));
+            let max = set.map_or_else(|| self.max_content(cell.node, &cell.style), |w| w.max(least));
+            let span = cell.column..cell.column + cell.across;
+            let between = spacing * (cell.across as f32 - 1.0);
+            for (wanted, columns) in [(max - between, &mut max_w[span.clone()]), (min - between, &mut min_w[span])] {
+                let have: f32 = columns.iter().sum();
+                if wanted > have {
+                    let count = columns.len() as f32;
+                    for w in columns.iter_mut() {
+                        *w += (wanted - have) * if have > 0.0 { *w / have } else { 1.0 / count };
+                    }
+                }
+            }
+        }
+        for (column, w) in given.iter().enumerate() {
+            if let Some(w) = w {
+                max_w[column] = w.max(min_w[column]);
+                min_w[column] = max_w[column];
+            }
+        }
         let spacing_total = spacing * (columns as f32 + 1.0);
-        let wanted: f32 = max_w.iter().sum::<f32>() + spacing_total;
-        let table_w = if measure || style.width.is_auto() { wanted.min(width) } else { width };
-        let room = (table_w - spacing_total).max(0.0);
         let sum_max: f32 = max_w.iter().sum();
         let sum_min: f32 = min_w.iter().sum();
-        let widths: Vec<f32> = if sum_max <= room {
-            if style.width.is_auto() || sum_max <= 0.0 {
-                max_w.clone()
+        let table_w = if measure || style.width.is_auto() { (sum_max + spacing_total).min(width) } else { width };
+        let room = (table_w - spacing_total).max(0.0);
+        let widths: Vec<f32> = if fixed_table {
+            let open = given.iter().filter(|w| w.is_none()).count();
+            let share = (room - given.iter().flatten().sum::<f32>()).max(0.0) / open.max(1) as f32;
+            given.iter().map(|w| w.unwrap_or(share)).collect()
+        } else if sum_max <= room {
+            if style.width.is_auto() || columns == 0 {
+                max_w
             } else {
-                max_w.iter().map(|w| w + (room - sum_max) * w / sum_max).collect()
+                // Columns without a width of their own take the spare room.
+                let free = |c: usize| given[c].is_none();
+                let open: f32 = (0..columns).filter(|c| free(*c)).map(|c| max_w[c]).sum();
+                let (total, open_only) = if open > 0.0 { (open, true) } else { (sum_max, false) };
+                (0..columns)
+                    .map(|c| {
+                        let share = if total <= 0.0 { 1.0 / columns as f32 } else if open_only && !free(c) { 0.0 } else { max_w[c] / total };
+                        max_w[c] + (room - sum_max) * share
+                    })
+                    .collect()
             }
         } else if sum_min >= room || sum_max <= sum_min {
-            min_w.clone()
+            min_w
         } else {
             min_w.iter().zip(&max_w).map(|(lo, hi)| lo + (room - sum_min) * (hi - lo) / (sum_max - sum_min)).collect()
         };
+        let table_w = table_w.max(widths.iter().sum::<f32>() + spacing_total);
         let mut cursor = 0.0f32;
         for (caption, cs) in &captions {
-            let mut l = self.layout_box(caption, cs, width, table_w, if measure { Sizing::measure() } else { Sizing::fill() }, false);
+            let mut l = self.layout_box(caption, cs, table_w, table_w, if measure { Sizing::measure() } else { Sizing::width(table_w) }, false);
             l.frag.x = x;
             l.frag.y = y + cursor + l.margin[0];
             cursor += l.frag.h + l.margin[0] + l.margin[2];
             frag.children.push(l.frag);
         }
         cursor += spacing;
-        let mut baseline = None;
-        for (row, rs, _) in &rows {
-            let mut cells = Vec::new();
-            let mut column = 0;
-            let mut cx = spacing;
-            for (cell, cs, span) in self.cells_of(row, rs) {
-                let end = (column + span).min(columns);
-                let w = widths[column.min(columns)..end].iter().sum::<f32>() + spacing * (end.saturating_sub(column + 1)) as f32;
-                let mut l = self.layout_box(cell, &cs, w, w, if measure { Sizing { width: Some(w), height: None, measure: true } } else { Sizing::width(w) }, false);
-                l.frag.x = cx;
-                cells.push((l, cs));
-                cx += w + spacing;
-                column = end;
-            }
-            let row_h = cells.iter().map(|(l, _)| l.frag.h).fold(0.0f32, f32::max).max(definite(rs.height, 0.0).unwrap_or(0.0));
-            let mut row_frag = Frag { x, y: y + cursor, w: table_w, h: row_h, ..Frag::default() };
-            for (mut l, cs) in cells {
-                let content_h = l.frag.h;
-                if row_h > content_h && !measure {
-                    if cs.vertical_middle {
-                        shift_contents(&mut l.frag, (row_h - content_h) / 2.0);
-                    }
-                    l.frag.h = row_h;
-                    l.frag.decoration.clear();
-                    self.decorate(&mut l.frag, &cs);
+        let mut lefts = Vec::with_capacity(columns);
+        let mut left = spacing;
+        for w in &widths {
+            lefts.push(left);
+            left += w + spacing;
+        }
+        // Each cell at its width, then the rows as high as their cells need.
+        let mut laid: Vec<Laid> = Vec::with_capacity(cells.len());
+        let mut heights: Vec<f32> = rows.iter().map(|(_, rs)| definite(rs.height, INFINITE).unwrap_or(0.0)).collect();
+        for cell in &cells {
+            let w = widths[cell.column..cell.column + cell.across].iter().sum::<f32>() + spacing * (cell.across as f32 - 1.0);
+            let sizing = Sizing { width: Some(w), height: None, measure };
+            laid.push(self.layout_box(cell.node, &cell.style, w, w, sizing, false));
+        }
+        for tall in [false, true] {
+            for (cell, l) in cells.iter().zip(&laid).filter(|(c, _)| (c.down > 1) == tall) {
+                let span = &mut heights[cell.row..cell.row + cell.down];
+                let have = span.iter().sum::<f32>() + spacing * (cell.down as f32 - 1.0);
+                if let Some(last) = span.last_mut() {
+                    *last += (l.frag.h - have).max(0.0);
                 }
-                if baseline.is_none() {
-                    baseline = l.baseline.map(|b| b + cursor);
-                }
-                row_frag.children.push(l.frag);
             }
+        }
+        let mut tops = Vec::with_capacity(rows.len());
+        for ((row, rs), h) in rows.iter().zip(&heights) {
+            tops.push(cursor);
+            let mut row_frag = Frag { element: Some(row.id()), node: (rs.visible && !rs.no_pointer).then(|| row.id()), x, y: y + cursor, w: table_w, h: *h, ..Frag::default() };
             self.decorate(&mut row_frag, rs);
             frag.children.push(row_frag);
-            cursor += row_h + spacing;
+            cursor += h + spacing;
+        }
+        let mut baseline = None;
+        for (cell, mut l) in cells.iter().zip(laid) {
+            let h = heights[cell.row..cell.row + cell.down].iter().sum::<f32>() + spacing * (cell.down as f32 - 1.0);
+            if h > l.frag.h && !measure {
+                if cell.style.vertical_middle {
+                    let down = (h - l.frag.h) / 2.0;
+                    shift_contents(&mut l.frag, down);
+                }
+                l.frag.h = h;
+                l.frag.decoration.clear();
+                self.decorate(&mut l.frag, &cell.style);
+            }
+            if baseline.is_none() {
+                baseline = l.baseline.map(|b| b + tops[cell.row]);
+            }
+            l.frag.x = x + lefts[cell.column];
+            l.frag.y = y + tops[cell.row];
+            frag.children.push(l.frag);
         }
         (cursor, table_w, baseline)
     }
 
-    /// The visible cells of a row with their column spans.
-    fn cells_of<'n>(&self, row: &'n Node, row_style: &Style) -> Vec<(&'n Node, Rc<Style>, usize)> {
-        row.children()
-            .iter()
-            .filter(|c| matches!(c.node_type(), NodeType::Element { .. }))
-            .filter_map(|c| {
-                let s = self.style(c, row_style);
-                (s.display != Display::None).then(|| {
-                    let span = c.get_attribute("colspan").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).max(1);
-                    (c, s, span)
-                })
-            })
-            .collect()
+    /// The shown cells of a table's rows at their places in its grid. In a collapsing table each
+    /// cell keeps only the borders its neighbours above and before it do not already draw.
+    fn table_cells<'n>(&self, rows: &[(&'n Node, Rc<Style>)], table: &Style) -> Vec<TableCell<'n>> {
+        let mut cells: Vec<TableCell> = Vec::new();
+        // The rows each column is still taken for, by cells that reach down.
+        let mut taken: Vec<usize> = Vec::new();
+        for (row, (node, row_style)) in rows.iter().enumerate() {
+            let mut column = 0;
+            for child in node.children().iter().filter(|c| matches!(c.node_type(), NodeType::Element { .. })) {
+                let style = self.style(child, row_style);
+                if style.display == Display::None {
+                    continue;
+                }
+                let span = |name: &str| child.get_attribute(name).and_then(|v| v.trim().parse::<usize>().ok());
+                let across = span("colspan").unwrap_or(1).clamp(1, 1000);
+                let left = rows.len() - row;
+                let down = span("rowspan").map_or(1, |n| if n == 0 { left } else { n.min(left) });
+                while taken.get(column).is_some_and(|rows| *rows > 0) {
+                    column += 1;
+                }
+                if taken.len() < column + across {
+                    taken.resize(column + across, 0);
+                }
+                taken[column..column + across].fill(down);
+                cells.push(TableCell { node: child, style, row, column, across, down });
+                column += across;
+            }
+            taken.iter_mut().for_each(|rows| *rows = rows.saturating_sub(1));
+        }
+        if table.collapse {
+            let columns = cells.iter().map(|c| c.column + c.across).max().unwrap_or(0);
+            let mut owner: HashMap<(usize, usize), usize> = HashMap::new();
+            for (i, cell) in cells.iter().enumerate() {
+                for row in cell.row..cell.row + cell.down {
+                    for column in cell.column..cell.column + cell.across {
+                        owner.insert((row, column), i);
+                    }
+                }
+            }
+            let own: Vec<([f32; 4], [Color; 4])> = cells.iter().map(|c| (c.style.border, c.style.border_color)).collect();
+            for (i, cell) in cells.iter_mut().enumerate() {
+                let (mut border, mut color) = own[i];
+                // (side, the neighbour across it, that neighbour's side)
+                let above = cell.row.checked_sub(1).and_then(|row| owner.get(&(row, cell.column)));
+                let before = cell.column.checked_sub(1).and_then(|column| owner.get(&(cell.row, column)));
+                for (side, neighbour, other) in [(0, above, 2), (3, before, 1)] {
+                    if let Some(&n) = neighbour && own[n].0[other] > border[side] {
+                        border[side] = own[n].0[other];
+                        color[side] = own[n].1[other];
+                    }
+                }
+                let last_column = cell.column + cell.across == columns;
+                let last_row = cell.row + cell.down == rows.len();
+                let edges = [cell.row == 0, last_column, last_row, cell.column == 0];
+                for side in 0..4 {
+                    let drawn_by_next = (side == 1 && !last_column) || (side == 2 && !last_row);
+                    if drawn_by_next || (edges[side] && table.border[side] >= border[side]) {
+                        border[side] = 0.0;
+                    }
+                }
+                if border != cell.style.border || color != cell.style.border_color {
+                    cell.style = Rc::new(Style { border, border_color: color, ..(*cell.style).clone() });
+                }
+            }
+        }
+        cells
     }
 
     /// A row outside a table: cells side by side.
@@ -3122,6 +3414,17 @@ impl<'a> Context<'a> {
     }
 }
 
+/// A table cell at its place in the grid.
+struct TableCell<'n> {
+    node: &'n Node,
+    style: Rc<Style>,
+    row: usize,
+    column: usize,
+    /// How many columns and rows it covers.
+    across: usize,
+    down: usize,
+}
+
 /// Two touching vertical margins as one: the larger, less any negative one.
 fn join_margins(a: f32, b: f32) -> f32 {
     a.max(b).max(0.0) + a.min(b).min(0.0)
@@ -3132,11 +3435,24 @@ fn joins_top(style: &Style) -> bool {
     matches!(style.display, Display::Block | Display::ListItem) && style.border[0] == 0.0 && style.padding[0].or_zero(0.0) == 0.0 && !style.padding[0].has_percent()
 }
 
+/// The number of columns, their width and the gap between them, for a multi-column block.
+fn columns(style: &Style, width: f32) -> Option<(usize, f32, f32)> {
+    let gap = if style.column_gap > 0.0 { style.column_gap } else { style.font_size };
+    let fitting = definite(style.column_width, width).map(|w| (((width + gap) / (w.max(1.0) + gap)) as usize).max(1));
+    let count = match (style.columns, fitting) {
+        (Some(count), Some(fitting)) => count.min(fitting),
+        (count, fitting) => count.or(fitting)?,
+    };
+    (width < INFINITE).then(|| (count, ((width - gap * (count as f32 - 1.0)) / count as f32).max(1.0), gap))
+}
+
 /// Whether a box starts its own block formatting context.
 fn establishes_context(style: &Style, tag: &str) -> bool {
     style.float
         || style.is_out_of_flow()
         || style.overflow_hidden
+        || style.columns.is_some()
+        || !style.column_width.is_auto()
         || matches!(style.display, Display::InlineBlock | Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid | Display::TableCell | Display::Table)
         || tag == "html"
         || tag == "#document"
@@ -3979,6 +4295,42 @@ mod tests {
     fn a_cleared_block_starts_at_the_floats_bottom_whatever_its_margin() {
         let items = render("<i></i><p>below</p>", "body { margin: 0 } i { float: left; width: 20px; height: 40px } p { clear: both; margin: 10px 0; background: #123456 }", 300.0);
         assert!(items.iter().any(|i| matches!(i, DisplayItem::Rectangle { y, .. } if *y == 40.0)));
+    }
+
+    #[test]
+    fn cells_span_rows_and_columns() {
+        let css = "body { margin: 0 } table { border-collapse: collapse } td { padding: 0; width: 50px; height: 20px; border: 1px solid #000 }";
+        let items = render("<table><tr><td rowspan=2>a<td colspan=2>b<tr><td>c<td>d</table>", css, 400.0);
+        let (a, b, c, d) = (text_at(&items, "a"), text_at(&items, "b"), text_at(&items, "c"), text_at(&items, "d"));
+        assert!(c.0 == b.0 && d.0 > c.0 + 49.0, "c starts under b: {b:?} {c:?} {d:?}");
+        assert!(a.1 > b.1 && a.1 < c.1, "a sits between the rows it spans");
+        // One line between neighbours: the left border of b's column is drawn once.
+        let bars = items.iter().filter(|i| matches!(i, DisplayItem::Rectangle { width, x, .. } if *width == 1.0 && *x > 40.0 && *x < 60.0)).count();
+        assert_eq!(bars, 2, "b's and c's left borders");
+    }
+
+    #[test]
+    fn columns_share_the_lines_evenly() {
+        let items = render("<div><p>a</p><p>b</p><p>c</p><p>d</p></div>", "body, p { margin: 0 } div { columns: 2; column-gap: 20px }", 220.0);
+        assert_eq!(text_at(&items, "b").0, 0.0);
+        assert_eq!((text_at(&items, "c").0, text_at(&items, "c").1), (120.0, text_at(&items, "a").1));
+    }
+
+    #[test]
+    fn a_clip_path_wraps_the_whole_box() {
+        let items = render("<div>x</div>", "body { margin: 0 } div { width: 100px; height: 50px; background: #123456; clip-path: polygon(50% 0, 100% 100%, 0 100%) }", 300.0);
+        let clip = items.iter().position(|i| matches!(i, DisplayItem::ClipPath { points } if points[..] == [(50.0, 0.0), (100.0, 50.0), (0.0, 50.0)])).expect("the clip");
+        assert!(matches!(items[clip + 1], DisplayItem::Rectangle { .. }), "the background is inside it");
+        assert!(matches!(items.last(), Some(DisplayItem::Unclip)));
+    }
+
+    #[test]
+    fn a_legend_sits_in_the_top_border() {
+        let items = render("<fieldset><legend>Title</legend>body</fieldset>", "body { margin: 0; font: 16px/20px serif }", 300.0);
+        let tops: Vec<(f32, f32)> = items.iter().filter_map(|i| match i { DisplayItem::Rectangle { y, height, width, .. } if *height == 2.0 && *width > 2.0 => Some((*y, *width)), _ => None }).collect();
+        assert_eq!(tops.len(), 3, "two parts of the top border and the bottom one: {tops:?}");
+        assert_eq!(tops[0].0, 9.0);
+        assert!(text_at(&items, "body").1 > text_at(&items, "Title").1 + 19.0);
     }
 
     #[test]

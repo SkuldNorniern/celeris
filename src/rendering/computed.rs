@@ -240,6 +240,16 @@ impl ListStyle {
     }
 }
 
+/// A `clip-path` shape, against the border box.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClipShape {
+    /// Distances from each side, and corner radii.
+    Inset([Len; 4], [Len; 4]),
+    /// Radii along x and y (the closest side when unset) and the centre.
+    Ellipse([Option<Len>; 2], [Len; 2]),
+    Polygon(Vec<[Len; 2]>),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineDots {
     Solid,
@@ -309,6 +319,12 @@ pub struct Style {
     pub overflow_hidden: bool,
     /// `overflow: auto` or `scroll` (on either axis): the box scrolls its content with the wheel.
     pub overflow_scroll: bool,
+    pub clip_shape: Option<Rc<ClipShape>>,
+    /// `column-count` and `column-width` of a multi-column block.
+    pub columns: Option<usize>,
+    pub column_width: Len,
+    /// `table-layout: fixed`.
+    pub table_fixed: bool,
     /// `text-overflow: ellipsis`.
     pub ellipsis: bool,
     /// `line-clamp`: the most lines shown.
@@ -381,6 +397,8 @@ pub struct Style {
     /// Table `cellspacing` and cells' `cellpadding`, from attributes.
     pub cell_spacing: Option<f32>,
     pub cell_padding: Option<f32>,
+    /// `border-collapse: collapse` (inherited).
+    pub collapse: bool,
 }
 
 /// What lengths are measured against while computing.
@@ -459,6 +477,11 @@ impl Style {
             tracking: 0.0,
             line_color: None,
             line_dots: LineDots::Solid,
+            clip_shape: None,
+            columns: None,
+            column_width: Len::Auto,
+            table_fixed: false,
+            collapse: false,
             ellipsis: false,
             line_clamp: None,
             uppercase: None,
@@ -510,6 +533,7 @@ impl Style {
             list_text: self.list_text.clone(),
             list_inside: self.list_inside,
             text_indent: self.text_indent,
+            collapse: self.collapse,
             tracking: self.tracking,
             line_color: self.line_color,
             line_dots: self.line_dots,
@@ -641,6 +665,37 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
         style.background_image = None;
     }
     style
+}
+
+fn clip_shape(value: &Value, font: f32, viewport: Viewport) -> Option<ClipShape> {
+    let Value::Function(name, args) = parts(value).into_iter().find(|v| matches!(v, Value::Function(..)))? else { return None };
+    let args: Vec<&Value> = args.iter().flat_map(parts).collect();
+    let lengths = |values: &[&Value]| -> Vec<Len> { values.iter().filter_map(|v| length(v, font, viewport)).filter(|l| !l.is_auto()).collect() };
+    let split = |word: &str| args.iter().position(|v| keyword(v).as_deref() == Some(word)).unwrap_or(args.len());
+    let sides = |given: &[Len]| -> [Len; 4] {
+        let at = |i: usize| given.get(i).copied();
+        let top = at(0).unwrap_or(Len::ZERO);
+        let right = at(1).unwrap_or(top);
+        [top, right, at(2).unwrap_or(top), at(3).unwrap_or(right)]
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "polygon" => {
+            let points: Vec<[Len; 2]> = lengths(&args).chunks_exact(2).map(|p| [p[0], p[1]]).collect();
+            (points.len() >= 3).then_some(ClipShape::Polygon(points))
+        }
+        "inset" => {
+            let round = split("round");
+            Some(ClipShape::Inset(sides(&lengths(&args[..round])), sides(&lengths(args.get(round + 1..).unwrap_or(&[])))))
+        }
+        "circle" | "ellipse" => {
+            let at = split("at");
+            let radii = lengths(&args[..at]);
+            let first = radii.first().copied();
+            let centre = position(args.get(at + 1..).unwrap_or(&[]), font, viewport).unwrap_or([Len::Fixed { px: 0.0, pct: 50.0 }; 2]);
+            Some(ClipShape::Ellipse([first, radii.get(1).copied().or(first)], centre))
+        }
+        _ => None,
+    }
 }
 
 /// The style of a list item's marker: the item's own with the `::marker` declarations over it.
@@ -1723,6 +1778,7 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
         | "progress" | "meter" | "embed" | "object" | "audio" => Display::InlineBlock,
         "head" | "script" | "style" | "meta" | "link" | "title" | "template" | "noscript" | "base"
         | "datalist" | "param" | "source" | "track" | "option" | "optgroup" | "area" | "map" => Display::None,
+        "col" | "colgroup" => Display::None,
         "dialog" if node.get_attribute("open").is_none() => Display::None,
         _ => Display::Inline,
     };
@@ -1755,6 +1811,14 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
                 style.list_style = ListStyle::Circle;
             }
         }
+        "caption" => style.align = Align::Center,
+        "fieldset" => {
+            style.margin = [Len::ZERO, Len::px(2.0), Len::ZERO, Len::px(2.0)];
+            style.padding = [em(0.35), em(0.75), em(0.625), em(0.75)];
+            style.border = [2.0; 4];
+            style.border_color = [Color::new(192, 192, 192, 255); 4];
+        }
+        "legend" => style.padding = [Len::ZERO, Len::px(2.0), Len::ZERO, Len::px(2.0)],
         "dd" => style.margin[3] = Len::px(40.0),
         "details" => style.details_open = node.get_attribute("open").is_some(),
         "summary" => {
@@ -1840,17 +1904,27 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
         let is_button = tag == "button" || matches!(kind.as_str(), "submit" | "button" | "reset" | "image") || tag == "select";
         if is_button {
             style.padding = [Len::px(1.0), Len::px(6.0), Len::px(1.0), Len::px(6.0)];
-            style.background = Some(Color::new(239, 239, 239, 255));
+            style.background = Some(if tag == "select" { Color::new(255, 255, 255, 255) } else { Color::new(239, 239, 239, 255) });
             style.align = Align::Center;
         } else if matches!(kind.as_str(), "checkbox" | "radio") {
             style.border = [1.0; 4];
             style.margin = [Len::px(3.0), Len::px(3.0), Len::px(3.0), Len::px(4.0)];
             style.background = Some(Color::new(255, 255, 255, 255));
-            style.radii = [Len::px(if kind == "radio" { 7.0 } else { 2.0 }); 4];
+            style.radii = [Len::px(if kind == "radio" { 6.5 } else { 2.0 }); 4];
         } else {
             style.padding = [Len::px(1.0), Len::px(2.0), Len::px(1.0), Len::px(2.0)];
             style.background = Some(Color::new(255, 255, 255, 255));
             style.color = Color::new(0, 0, 0, 255);
+        }
+        match kind.as_str() {
+            _ if tag == "textarea" => style.families = vec!["monospace".into()],
+            "range" if tag == "input" => {
+                style.border = [0.0; 4];
+                style.background = None;
+                style.padding = [Len::ZERO; 4];
+                style.margin = [Len::px(2.0); 4];
+            }
+            _ => {}
         }
     }
 }
@@ -1864,7 +1938,7 @@ fn presentational_hints(tag: &str, node: &Node, style: &mut Style, parent: &Styl
         }
         value.trim_end_matches("px").parse().ok().map(Len::px)
     };
-    if matches!(tag, "table" | "td" | "th" | "col" | "hr" | "div" | "iframe" | "object" | "embed" | "video" | "canvas" | "img" | "svg") {
+    if matches!(tag, "table" | "td" | "th" | "col" | "colgroup" | "hr" | "div" | "iframe" | "object" | "embed" | "video" | "canvas" | "img" | "svg") {
         if let Some(w) = attr("width").and_then(dimension) {
             style.width = w;
         }
@@ -2518,6 +2592,19 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
             }
         }
         "letter-spacing" => style.tracking = len(value).map_or(0.0, |l| l.or_zero(font)),
+        "clip-path" | "-webkit-clip-path" => style.clip_shape = clip_shape(value, font, viewport).map(Rc::new),
+        "columns" | "column-count" | "column-width" => {
+            for part in parts(value) {
+                if let Some(count) = number(part).filter(|n| *n >= 1.0) {
+                    style.columns = Some(count as usize);
+                } else if let Some(width) = len(part) {
+                    style.column_width = width;
+                }
+            }
+        }
+        "table-layout" => style.table_fixed = k.as_deref() == Some("fixed"),
+        "border-collapse" => style.collapse = k.as_deref() == Some("collapse"),
+        "border-spacing" => style.cell_spacing = parts(value).first().and_then(|v| len(v)).map(|l| l.or_zero(0.0)),
         "text-overflow" => style.ellipsis = k.as_deref() == Some("ellipsis"),
         "-webkit-line-clamp" | "line-clamp" => style.line_clamp = number(value).filter(|n| *n >= 1.0).map(|n| n as usize),
         "text-transform" => {

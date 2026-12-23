@@ -4289,12 +4289,12 @@ window.__log = log;
         }).collect();
         assert!(texts.iter().any(|t| t == "No file chosen"), "{texts:?}");
         let blue: Vec<(f32, f32)> = items.items().iter().filter_map(|i| match i {
-            rendering::DisplayItem::Rectangle { width, height, color, .. } if color.rgba() == (0, 117, 255, 255) => Some((*width, *height)),
+            rendering::DisplayItem::RoundedBox { width, height, fill: Some(fill), .. } if fill.rgba() == (0, 117, 255, 255) => Some((*width, *height)),
             _ => None,
         }).collect();
-        assert!(blue.iter().any(|(w, h)| (*w - 50.0).abs() < 0.5 && (*h - 10.0).abs() < 0.5), "half-filled progress: {blue:?}");
-        assert!(blue.iter().any(|(w, h)| (*w - 14.0).abs() < 0.5 && (*h - 14.0).abs() < 0.5), "range thumb: {blue:?}");
-        let thumbs = blue.iter().filter(|(w, h)| (*w - 14.0).abs() < 0.5 && (*h - 14.0).abs() < 0.5).count();
+        assert!(blue.iter().any(|(w, h)| (*w - 50.0).abs() < 0.5 && (*h - 6.0).abs() < 0.5), "half-filled progress: {blue:?}");
+        assert!(blue.iter().any(|(w, h)| (*w - 16.0).abs() < 0.5 && (*h - 16.0).abs() < 0.5), "range thumb: {blue:?}");
+        let thumbs = blue.iter().filter(|(w, h)| (*w - 16.0).abs() < 0.5 && (*h - 16.0).abs() < 0.5).count();
         assert_eq!(thumbs, 1, "only the default range has a thumb");
     }
 
@@ -4531,7 +4531,7 @@ window.__log = log;
             rendering::DisplayItem::RoundedBox { width, radii, fill: Some(fill), .. } if fill.rgba() == (0, 117, 255, 255) => Some(radii[0] - *width / 2.0),
             _ => None,
         }).collect();
-        assert_eq!(round_marks.len(), 2, "{round_marks:?}");
+        assert_eq!(round_marks.len(), 3, "the radio's ring and dot, the checkbox's fill: {round_marks:?}");
         assert!(round_marks.iter().any(|d| d.abs() < 0.01), "the radio mark is a full circle: {round_marks:?}");
         let frames = items.items().iter().filter(|i| matches!(i, rendering::DisplayItem::RoundedBox { radii, width, .. } if (radii[0] - width / 2.0).abs() < 0.01)).count();
         assert!(frames >= 1, "the radio frame is a circle");
