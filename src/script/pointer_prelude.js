@@ -376,10 +376,11 @@
     caretAnchor = { node: target, offset: offset };
     if (isFieldElement(target)) {
       var value = valueOf(target);
-      var bounds = clicks >= 2 ? wordBounds(value, offset) : { start: offset, end: offset };
+      // Two clicks select a word; three select the whole field.
+      var bounds = clicks >= 3 ? { start: 0, end: value.length } : clicks >= 2 ? wordBounds(value, offset) : { start: offset, end: offset };
       setCaret(target, bounds.start, bounds.end, 'none');
     } else if (target.nodeType === 3) {
-      var bounds2 = clicks >= 2 ? wordBounds(target.data, offset) : { start: offset, end: offset };
+      var bounds2 = clicks >= 3 ? { start: 0, end: target.data.length } : clicks >= 2 ? wordBounds(target.data, offset) : { start: offset, end: offset };
       var range = new Range();
       range.setStart(target, bounds2.start);
       range.setEnd(target, bounds2.end);
