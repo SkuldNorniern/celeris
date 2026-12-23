@@ -1458,7 +1458,7 @@ impl Browser {
         let response = self.networking.manager.fetch(url).await?;
         debug!(target: "browser", "Status {} for {}", response.status.code, url);
 
-        let raw_content = networking::body_text(&response.body);
+        let raw_content = networking::document_text(&response, url);
 
         self.load_html(&raw_content, url).await
     }
@@ -2890,6 +2890,21 @@ mod tests {
             }
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), done).await.expect("the load ends");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_meta_goes_to_its_address() {
+        for (content, to) in [("0; URL='/next?a=1'", "https://fixture.invalid/next?a=1"), ("0;url=b.html", "https://fixture.invalid/b.html"), ("0", "https://fixture.invalid/")] {
+            let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+            browser.load_html(&format!("<html><head><meta http-equiv=\"Refresh\" content=\"{content}\"></head><body>x</body></html>"), "https://fixture.invalid/").await.unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            browser.pump();
+            let went = browser.take_page_requests().into_iter().find_map(|request| match request {
+                super::PageRequest::Navigate { url, .. } => Some(url),
+                _ => None,
+            });
+            assert_eq!(went.as_deref(), Some(to), "{content}");
+        }
     }
 
     #[tokio::test]

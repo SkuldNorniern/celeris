@@ -343,6 +343,20 @@
     });
   });
   Object.defineProperty(location, 'origin', { get: function () { return current.origin; }, enumerable: true, configurable: true });
+  // `<meta http-equiv="refresh" content="5; url=/next">`: once the page is complete, its time runs.
+  var laterRefresh = window.setTimeout;
+  window.__celeris_refresh = function () {
+    var metas = document.querySelectorAll('meta[http-equiv]');
+    for (var i = 0; i < metas.length; i++) {
+      if (metas[i].getAttribute('http-equiv').trim().toLowerCase() !== 'refresh') continue;
+      var parts = /^\s*(\d+|(?=\.))[\d.]*\s*(?:[;,\s]\s*(?:url\s*=\s*)?(?:"([^"]*)"?|'([^']*)'?|([\s\S]*)))?$/i.exec(metas[i].getAttribute('content') || '');
+      if (!parts) continue;
+      var url = (parts[2] || parts[3] || parts[4] || '').trim();
+      if (/^javascript:/i.test(url)) return;
+      laterRefresh(function () { navigate(url === '' ? current.href : url, true); }, Math.min(Number(parts[1] || 0) * 1000, 2147483647));
+      return;
+    }
+  };
   location.assign = function (url) { navigate(url, false); };
   location.replace = function (url) { navigate(url, true); };
   location.reload = function () { __celeris_navigate(current.href, true); };

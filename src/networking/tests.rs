@@ -221,4 +221,9 @@ fn a_body_loses_its_byte_order_mark() {
     assert_eq!(super::body_text(b"\xEF\xBB\xBF<p>"), "<p>");
     assert_eq!(super::body_text(b"\xFF\xFE<\0p\0"), "<p");
     assert_eq!(super::body_text(b"<p>"), "<p>");
+    let shown = |url: &str| super::document_text(&super::data_response(url).unwrap(), url);
+    assert_eq!(shown("data:text/html,<p>"), "<p>");
+    assert!(shown("data:image/svg+xml,<svg/>").contains("<img "));
+    assert!(shown("data:text/html,GIF89a").contains("<img "), "a picture is told by its first bytes");
+    assert!(shown("data:text/plain,<p>").contains("&lt;p></pre>"));
 }

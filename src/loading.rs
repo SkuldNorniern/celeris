@@ -96,7 +96,7 @@ impl Browser {
     /// `load_step` does the rest.
     pub async fn begin_url(&mut self, url: &str) -> Result<Loading, Box<dyn Error>> {
         let response = self.networking.manager.fetch(url).await?;
-        self.begin_html(&networking::body_text(&response.body), url).await
+        self.begin_html(&networking::document_text(&response, url), url).await
     }
 
     /// As `begin_url`, for a document at hand.

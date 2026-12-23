@@ -24,6 +24,31 @@ pub fn body_text(body: &[u8]) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// The document a response shows: its own text when it is a page, else a page with the picture or the plain text.
+pub fn document_text(response: &http::Response, url: &str) -> String {
+    let escape = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+    let declared = response.headers.get("content-type").map(|value| value.split(';').next().unwrap_or("").trim().to_ascii_lowercase()).unwrap_or_default();
+    let picture = match response.body.as_slice() {
+        [0x89, b'P', b'N', b'G', ..] | [b'G', b'I', b'F', b'8', ..] | [0xFF, 0xD8, 0xFF, ..] => true,
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => true,
+        _ => declared.starts_with("image/"),
+    };
+    if picture {
+        let name = url.split(['?', '#']).next().and_then(|path| path.rsplit('/').next()).unwrap_or(url);
+        return format!(
+            "<!DOCTYPE html><html style=\"height:100%\"><head><title>{}</title></head><body style=\"margin:0;height:100%;display:flex;background:#0e0e0e\"><img style=\"margin:auto;max-width:100%;max-height:100%\" src=\"{}\"></body></html>",
+            escape(name),
+            escape(url)
+        );
+    }
+    let text = body_text(&response.body);
+    let plain = matches!(declared.as_str(), "text/plain" | "text/css" | "text/javascript" | "application/javascript" | "application/json" | "text/markdown");
+    if plain {
+        return format!("<!DOCTYPE html><html><head></head><body><pre style=\"white-space:pre-wrap;overflow-wrap:break-word\">{}</pre></body></html>", escape(&text));
+    }
+    text.into_owned()
+}
+
 /// The answer to a request for a `data:` address, which holds its own body.
 fn data_response(url: &str) -> Option<http::Response> {
     let body = crate::data_url(url)?;
