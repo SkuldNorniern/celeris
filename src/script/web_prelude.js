@@ -1628,6 +1628,25 @@
     if (height !== undefined) image.setAttribute('height', String(height));
     return image;
   });
+  (function () {
+    var proto = window.HTMLImageElement && window.HTMLImageElement.prototype;
+    if (!proto) return;
+    function getter(name, read) { Object.defineProperty(proto, name, { get: read, configurable: true, enumerable: true }); }
+    getter('naturalWidth', function () { var size = this.__celerisImageSize(); return size ? size.width : 0; });
+    getter('naturalHeight', function () { var size = this.__celerisImageSize(); return size ? size.height : 0; });
+    getter('complete', function () {
+      return !(this.getAttribute('src') || this.getAttribute('srcset')) || !!this.__celerisFailed || !!this.__celerisImageSize();
+    });
+    getter('currentSrc', function () { return this.src || ''; });
+    define(proto, 'decode', function () {
+      var image = this;
+      return new Promise(function (resolve, reject) {
+        if (image.complete) return resolve();
+        image.addEventListener('load', function () { resolve(); }, { once: true });
+        image.addEventListener('error', function () { reject(new DOMException('The source image cannot be decoded.', 'EncodingError')); }, { once: true });
+      });
+    });
+  })();
   define(window, 'CSS', {
     supports: function (property, value) {
       return arguments.length > 1 ? __celeris_css_supports(String(property), String(value)) : __celeris_css_supports(String(property));

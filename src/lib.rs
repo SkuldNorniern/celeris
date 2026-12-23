@@ -4,6 +4,7 @@ mod dom;
 mod forms;
 mod locale;
 mod html;
+mod images;
 pub mod image;
 pub mod indexed_db;
 pub mod logger;
@@ -267,6 +268,7 @@ struct Page {
     child_frames: std::collections::HashMap<usize, Browser>,
     /// What relative URLs in the page resolve against.
     base_url: String,
+    images: images::Images,
 }
 
 #[derive(Clone)]
@@ -383,6 +385,9 @@ impl Browser {
         let mut list = page.layout.relayout();
         self.paint_selection(&mut list);
         self.schedule_motion_events();
+        if let Some(page) = self.page.as_mut() {
+            page.images.scan_due = true;
+        }
         Some(list)
     }
 
@@ -685,6 +690,10 @@ impl Browser {
             crate::script::profile::record(crate::script::profile::PUMP, pumping.elapsed());
         }
         self.take_script_form_requests();
+        if self.page.as_ref().is_some_and(|page| page.images.scan_due || !page.layout.image_changes.borrow().is_empty()) {
+            self.scan_images(false);
+        }
+        ran |= self.apply_images(false);
         let mut repainted = Vec::new();
         if let Some(page) = self.page.as_mut() {
             // Messages between this page and its frames, delivered synchronously.
@@ -758,8 +767,6 @@ impl Browser {
         Some(out)
     }
 
-    /// Fetches the page's images that have not loaded yet, in parallel.
-    /// Returns whether any arrived; call [`Browser::reflow`] then.
     /// A handle for fetching resources through this browser's network stack (its cookies and
     /// cache). It is `Clone` and `Send`, so a host can fetch on another task without borrowing
     /// the browser.
@@ -772,58 +779,44 @@ impl Browser {
         self.fetcher().fetch_bytes(url).await
     }
 
+    /// Fetches the page's images that have not loaded yet and waits for them. Returns whether
+    /// any arrived; call [`Browser::reflow`] then. A live page needs no call: [`Browser::pump`]
+    /// loads its images in the background.
     pub async fn load_images(&mut self) -> bool {
-        const MAX_IMAGES: usize = 300;
-        const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-        let Some(page) = self.page.as_ref() else {
-            return false;
-        };
-        let mut sources = Vec::new();
-        collect_image_sources(&page.root.borrow(), &mut sources);
-        let mut seen = std::collections::HashSet::new();
-        sources.retain(|s| !page.layout.images.borrow().contains_key(s) && seen.insert(s.clone()));
-        sources.truncate(MAX_IMAGES);
-        // Mask images come from the stylesheets, after the document's own images.
-        sources.extend(page.layout.styles.borrow().mask_urls().into_iter().filter(|s| !page.layout.images.borrow().contains_key(s) && seen.insert(s.clone())).take(MAX_IMAGES));
-        // Backgrounds: only the pictures of boxes that are laid out.
-        sources.extend(page.layout.missing_backgrounds().into_iter().filter(|s| seen.insert(s.clone())).take(MAX_IMAGES));
-        if sources.is_empty() {
-            return false;
-        }
-        let base = networking::Uri::parse(&page.base_url).ok();
-        let mut prefetch = prefetch::Prefetch::new(self.networking.clone());
-        let mut found: Vec<(String, std::sync::Arc<[u8]>)> = Vec::new();
-        let mut pending = Vec::new();
-        for source in sources {
-            if source.starts_with("data:") {
-                if let Some(bytes) = data_url(&source) {
-                    found.push((source, bytes.into()));
-                }
-            } else if let Some(url) = base.as_ref().and_then(|b| b.resolve_reference(&source).ok()) {
-                prefetch.start(&url);
-                pending.push((source, url));
-            }
-        }
-        for (source, url) in pending {
-            match prefetch.take(&url).await {
-                Ok(response) if response.status.code < 400 && response.body.len() <= MAX_IMAGE_BYTES => {
-                    found.push((source, response.body.into()));
-                }
-                Ok(response) => log::debug!(target: "browser", "Image {} not used: status {}", url, response.status.code),
-                Err(e) => log::debug!(target: "browser", "Image {} failed: {}", url, e),
-            }
-        }
-        let Some(page) = self.page.as_mut() else {
-            return false;
-        };
         let mut any = false;
-        for (source, data) in found {
-            if let Some((width, height)) = image::probe(&data) {
-                page.layout.images.borrow_mut().insert(source, rendering::flow::LoadedImage { width: width as f32, height: height as f32, data });
-                any = true;
+        // Pictures of boxes that only appear once others have loaded take another round.
+        for _ in 0..3 {
+            self.reflow();
+            self.scan_images(true);
+            while let Some(page) = self.page.as_mut() {
+                if !page.images.wait().await {
+                    break;
+                }
             }
+            if !self.apply_images(true) {
+                break;
+            }
+            any = true;
         }
         any
+    }
+
+    /// Starts fetching the images the page shows that were not asked for yet.
+    fn scan_images(&mut self, all: bool) {
+        let manager = std::sync::Arc::clone(&self.networking.manager);
+        if let Some(page) = self.page.as_mut() {
+            page.images.scan(&page.layout, &page.base_url, &manager, all);
+        }
+    }
+
+    /// Shows the images that arrived and tells their elements. Returns whether the page changed.
+    fn apply_images(&mut self, now: bool) -> bool {
+        let Some(page) = self.page.as_mut() else { return false };
+        let (changed, events) = page.images.apply(&page.layout, now);
+        for (node, loaded) in &events {
+            self.script.fire_event(*node, if *loaded { "load" } else { "error" });
+        }
+        changed || !events.is_empty()
     }
 
     /// Measures text the way the embedder will draw it; without this,
@@ -1349,8 +1342,9 @@ impl Browser {
 
     /// Scrolls the document to (x, y) in page pixels, kept within the page.
     pub fn scroll_to(&mut self, x: f32, y: f32) {
-        if let Some(page) = self.page.as_ref() {
+        if let Some(page) = self.page.as_mut() {
             page.layout.set_scroll(x, y);
+            page.images.scan_due = true;
         }
     }
 
@@ -1515,6 +1509,7 @@ impl Browser {
         self.page = Some(Page {
             root: std::rc::Rc::clone(&shared_dom_root),
             base_url: url.to_string(),
+            images: Default::default(),
             requests: Vec::new(),
             layout,
             child_frames: std::collections::HashMap::new(),
@@ -1990,19 +1985,6 @@ pub fn css_color(text: &str) -> Option<(u8, u8, u8, u8)> {
     let text = text.trim();
     let color = if text.starts_with('#') { css::Color::from_hex(text) } else { css::Color::from_named(text) }?;
     Some((color.r, color.g, color.b, color.a))
-}
-
-/// Image sources in the document, in tree order.
-fn collect_image_sources(node: &dom::Node, out: &mut Vec<String>) {
-    let is_image_input = node.is_element("input") && node.get_attribute("type").is_some_and(|t| t.eq_ignore_ascii_case("image"));
-    if (node.is_element("img") || is_image_input)
-        && let Some(source) = rendering::flow::image_source(node)
-    {
-        out.push(source);
-    }
-    for child in node.children() {
-        collect_image_sources(child, out);
-    }
 }
 
 /// The bytes of a `data:` URL.
@@ -2728,6 +2710,29 @@ mod tests {
             logs,
             ["ctor a", "attr data-x null 1", "connected a", "true", "ctor ", "attr data-x null 2", "connected b"]
         );
+    }
+
+    #[cfg(feature = "liora")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn images_a_script_sets_load_while_the_page_runs() {
+        let gif = "data:image/gif;base64,R0lGODlhCgAFAIAAAP///wAAACH5BAEAAAAALAAAAAAKAAUAAAIEhI+pWAA7";
+        let html = format!("<img id='j'><img id='bad' src='data:image/gif;base64,AAAA'><script>document.getElementById('bad').addEventListener('error', function () {{ console.log('error'); }}); var i = new Image(); i.onload = function () {{ console.log('load ' + i.naturalWidth + ' ' + i.complete); document.getElementById('j').src = i.src; }}; i.src = '{gif}';</script>");
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(&html, "https://example.test/images").await.unwrap();
+        let mut shown = false;
+        for _ in 0..100 {
+            if browser.pump()
+                && let Some(list) = browser.reflow()
+            {
+                shown |= list.items().iter().any(|i| matches!(i, crate::rendering::DisplayItem::Image { width, data: Some(_), .. } if *width == 10.0));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let logs: Vec<String> = rx.try_iter().map(|(_, text)| text).collect();
+        assert!(logs.contains(&"load 10 true".to_string()) && logs.contains(&"error".to_string()), "{logs:?}");
+        assert!(shown, "the image the script set is drawn");
     }
 
     #[tokio::test]

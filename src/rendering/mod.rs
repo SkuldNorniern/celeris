@@ -454,6 +454,8 @@ pub struct LayoutService {
     pub root: std::rc::Rc<std::cell::RefCell<crate::dom::Node>>,
     pub styles: std::cell::RefCell<crate::css::style::StyleEngine>,
     pub images: std::cell::RefCell<flow::ImageSizes>,
+    /// `<img>` elements whose source a script set, with that source.
+    pub image_changes: std::cell::RefCell<Vec<(usize, String)>>,
     pub frames: std::cell::RefCell<flow::Frames>,
     measure: std::cell::RefCell<Arc<dyn TextMeasure>>,
     viewport: std::cell::Cell<(u32, u32)>,
@@ -560,6 +562,7 @@ impl LayoutService {
             field_scrolls: std::cell::RefCell::new(HashMap::new()),
             sheets: std::cell::RefCell::new(Vec::new()),
             link_texts: std::cell::RefCell::new(std::collections::HashMap::new()),
+            image_changes: std::cell::RefCell::new(Vec::new()),
             scroll: std::cell::Cell::new((0.0, 0.0)),
             zoom: std::cell::Cell::new(1.0),
             dark: std::cell::Cell::new(false),
@@ -690,19 +693,28 @@ impl LayoutService {
     }
 
     /// The display list of the current layout (laid out first if the page changed).
-    /// The background images the current layout paints that have not loaded.
-    pub fn missing_backgrounds(&self) -> Vec<String> {
-        if self.dirty.get() || self.current.borrow().is_none() {
-            self.relayout();
-        }
+    /// The background and mask images the last layout paints that have not loaded.
+    pub fn missing_pictures(&self) -> Vec<String> {
         let current = self.current.borrow();
         let items = current.iter().flat_map(|list| list.items());
         items
             .filter_map(|item| match item {
-                DisplayItem::Background { fill: BackgroundFill::Image { url, data: None, .. }, .. } => Some(url.clone()),
+                DisplayItem::Background { fill: BackgroundFill::Image { url, data: None, .. }, .. } | DisplayItem::Mask { url, data: None, .. } => Some(url.clone()),
                 _ => None,
             })
             .collect()
+    }
+
+    /// What media queries see: the viewport in page pixels and the colour scheme.
+    pub fn media(&self) -> crate::css::style::Media {
+        let (width, height) = self.viewport.get();
+        let zoom = self.zoom.get();
+        crate::css::style::Media { width: width as f32 / zoom, height: height as f32 / zoom, dark: self.dark.get() }
+    }
+
+    /// The natural size of an image source once it has loaded.
+    pub fn image_size(&self, source: &str) -> Option<(f32, f32)> {
+        self.images.borrow().get(source).map(|image| (image.width, image.height))
     }
 
     pub fn current_list(&self) -> DisplayList {

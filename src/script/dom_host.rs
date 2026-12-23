@@ -40,6 +40,8 @@ const INSERT_HTML: u32 = 20;
 const HAS_CHILD_NODES: u32 = 21;
 const NOTHING: u32 = 22;
 const RECT: u32 = 23;
+/// `element.__celerisImageSize()`: the `{ width, height }` of the image an `<img>` shows, once loaded.
+const IMAGE_SIZE: u32 = 7029;
 const REPLACE_CHILD: u32 = 24;
 const CREATE_ELEMENT: u32 = 30;
 const CREATE_TEXT: u32 = 31;
@@ -428,6 +430,7 @@ impl DocumentHost {
             (NOTHING, "blur", 0),
             (NOTHING, "scrollIntoView", 0),
             (RECT, "getBoundingClientRect", 0),
+            (IMAGE_SIZE, "__celerisImageSize", 0),
             (DECLARED, "__celerisDeclared", 1),
             (INVALID, "__celerisIsInvalid", 0),
             (VALIDATION_MESSAGE, "__celerisValidationMessage", 0),
@@ -1061,6 +1064,19 @@ impl DocumentHost {
             }
             INVALID => Ok(Value::Bool(self.layout.as_ref().is_some_and(|layout| layout.is_invalid(id)))),
             VALIDATION_MESSAGE => Ok(Value::String(JsStr::from(self.layout.as_ref().map(|layout| layout.validation_message(id)).unwrap_or_default()))),
+            IMAGE_SIZE => {
+                let Some(layout) = self.layout.as_ref() else { return Ok(Value::Null) };
+                let size = self.with_forest(|forest| forest.get_ref(id).and_then(crate::rendering::flow::image_source)).and_then(|source| layout.image_size(&source));
+                let picked = || {
+                    let picks = crate::rendering::flow::picked_sources(&self.root.borrow(), &layout.media());
+                    picks.get(&id).and_then(|source| layout.image_size(source))
+                };
+                let Some((width, height)) = size.or_else(picked) else { return Ok(Value::Null) };
+                let object = heap.alloc_object();
+                heap.set_prop(object, "width", Value::Number(f64::from(width)));
+                heap.set_prop(object, "height", Value::Number(f64::from(height)));
+                Ok(Value::Object(object))
+            }
             RECT => {
                 let [x, y, width, height] = self.layout.as_ref().and_then(|layout| layout.element_box(id)).unwrap_or([0.0; 4]);
                 let rect = heap.alloc_object();
@@ -1450,6 +1466,12 @@ impl DocumentHost {
                 }
             }
         });
+        if matches!(name, "src" | "srcset")
+            && let Some(layout) = &self.layout
+            && let Some(source) = self.with_forest(|forest| forest.get_ref(id).filter(|n| n.is_element("img")).and_then(crate::rendering::flow::image_source))
+        {
+            layout.image_changes.borrow_mut().push((id, source));
+        }
     }
 
     fn attribute_call(&self, id: usize, binding: u32, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {

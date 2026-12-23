@@ -1081,6 +1081,13 @@ fn keyword(value: &Value) -> Option<String> {
     }
 }
 
+/// A CSS length written as text, in pixels, percentages against the viewport's width.
+pub(crate) fn length_text(text: &str, width: f32, height: f32) -> Option<f32> {
+    let rules = super::parse_css(&format!("a{{width:{text}}}"));
+    let Some(crate::css::rules::Rule::StyleRule { declarations, .. }) = rules.first() else { return None };
+    length(&declarations.first()?.value, ROOT_FONT, Viewport { width, height })?.resolve(width)
+}
+
 /// A length in pixels or percent, `em` against `font`.
 fn length(value: &Value, font: f32, viewport: Viewport) -> Option<Len> {
     Some(match value {

@@ -503,41 +503,6 @@ impl StyleEngine {
         Self { stylesheet }
     }
 
-    /// URLs of `mask-image` declarations, and of the `background-image` in
-    /// the same rule (the icon a mask shapes), which are fetched like images.
-    pub fn mask_urls(&self) -> Vec<String> {
-        fn collect(value: &crate::css::Value, out: &mut Vec<String>) {
-            match value {
-                crate::css::Value::Function(name, args) if name.eq_ignore_ascii_case("url") => {
-                    if let Some(crate::css::Value::String(url)) = args.first() {
-                        out.push(url.clone());
-                    }
-                }
-                crate::css::Value::Multiple(values) => values.iter().for_each(|v| collect(v, out)),
-                _ => {}
-            }
-        }
-        fn scan(rules: &[Rule], out: &mut Vec<String>, collect: &dyn Fn(&crate::css::Value, &mut Vec<String>)) {
-            for rule in rules {
-                match rule {
-                    super::Rule::StyleRule { declarations, .. } if declarations.iter().any(|d| d.property.ends_with("mask-image")) => {
-                        for declaration in declarations.iter().filter(|d| d.property.ends_with("mask-image") || d.property == "background-image") {
-                            collect(&declaration.value, out);
-                        }
-                    }
-                    super::Rule::AtRule(super::AtRule::Media { rules, .. } | super::AtRule::Supports { rules, .. } | super::AtRule::Layer { rules, .. }) => {
-                        let inner: Vec<Rule> = rules.iter().map(|r| (**r).clone()).collect();
-                        scan(&inner, out, collect);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let mut out = Vec::new();
-        scan(self.stylesheet.rules(), &mut out, &collect);
-        out
-    }
-
     /// Each element's own winning declarations (inheritance is the layout's
     /// job), with `@media` rules applied for `media`.
     pub fn cascade(&self, root: &Node, media: &Media) -> Cascade {
@@ -1356,14 +1321,5 @@ mod pseudo_tests {
 mod mask_url_tests {
     use super::StyleEngine;
     use crate::css::parser::CssParser;
-
-    #[test]
-    fn mask_urls_include_rules_inside_media_blocks() {
-        let sheet = CssParser::new("@media (min-width: 1px) { .icon { background-image: url(a.svg); mask-image: url(a.svg) } } .plain { mask-image: url(b.svg) }".into()).parse();
-        let mut urls = StyleEngine::new(sheet).mask_urls();
-        urls.sort();
-        urls.dedup();
-        assert_eq!(urls, ["a.svg", "b.svg"]);
-    }
 }
 

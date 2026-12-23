@@ -62,14 +62,53 @@ pub fn with_field_view<R>(view: &mut FieldView, work: impl FnOnce() -> R) -> R {
 /// Laid-out child documents of `<iframe>` elements, by the iframe's node ID.
 pub type Frames = HashMap<usize, Arc<DisplayList>>;
 
-/// What an `<img>` (or `<input type=image>`) loads: `src`, else the first
-/// `srcset` candidate.
+/// What an `<img>` (or `<input type=image>`) names in its `src`, or the first file of its
+/// `srcset`. [`picked_sources`] knows better when there is a choice.
 pub fn image_source(node: &Node) -> Option<String> {
     if let Some(src) = node.get_attribute("src").map(str::trim).filter(|s| !s.is_empty()) {
         return Some(src.to_string());
     }
     let srcset = node.get_attribute("srcset")?;
-    srcset.split(',').next()?.split_whitespace().next().map(str::to_string)
+    srcset.split_whitespace().next().map(|s| s.trim_end_matches(',').to_string()).filter(|s| !s.is_empty())
+}
+
+/// The file each `<img>` with a choice of them uses: from the `<source>`s of its `<picture>`,
+/// or its own `srcset`.
+pub fn picked_sources(root: &Node, media: &crate::css::style::Media) -> HashMap<usize, String> {
+    fn own(node: &Node, media: &crate::css::style::Media) -> Option<String> {
+        let src = node.get_attribute("src").map(str::trim).filter(|s| !s.is_empty());
+        crate::images::pick(node.get_attribute("srcset")?, node.get_attribute("sizes"), src, media).map(str::to_string)
+    }
+    fn walk(node: &Node, media: &crate::css::style::Media, out: &mut HashMap<usize, String>) {
+        if node.is_element("img") {
+            if let Some(source) = own(node, media) {
+                out.insert(node.id(), source);
+            }
+            return;
+        }
+        for child in node.children() {
+            walk(child, media, out);
+        }
+        if node.is_element("picture") {
+            let mut picked = None;
+            for child in node.children() {
+                if child.is_element("source") && picked.is_none() {
+                    let fits = child.get_attribute("media").is_none_or(|m| crate::css::style::media_matches(m, media));
+                    if fits && crate::images::supported(child.get_attribute("type")) {
+                        picked = child.get_attribute("srcset").and_then(|s| crate::images::pick(s, child.get_attribute("sizes"), None, media));
+                    }
+                } else if child.is_element("img") {
+                    if let Some(source) = picked {
+                        out.insert(child.id(), source.to_string());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    walk(root, media, &mut out);
+    out
 }
 
 /// Lays out the document rooted at `root` (normally `<html>`) for a
@@ -195,6 +234,7 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         measure,
         viewport,
         images,
+        picks: picked_sources(root, &crate::css::style::Media { width: viewport.width, height: viewport.height, dark: false }),
         frames,
         scrolls,
         styles: RefCell::new(HashMap::new()),
@@ -278,6 +318,8 @@ struct Context<'a> {
     measure: &'a dyn TextMeasure,
     viewport: Viewport,
     images: &'a ImageSizes,
+    /// The file of each `<img>` that has a choice of them.
+    picks: HashMap<usize, String>,
     frames: &'a Frames,
     /// The scroll offset of each scroll container, by element.
     scrolls: &'a HashMap<usize, f32>,
@@ -1079,7 +1121,8 @@ impl<'a> Context<'a> {
         // An icon with no background colour: its background image, shaped by the mask.
         if let (None, Some(_), Some(url)) = (style.background, style.mask_image.as_ref(), style.background_image.as_ref()) {
             let data = self.images.get(url).map(|image| Arc::clone(&image.data));
-            out.push(DisplayItem::Image { url: url.clone(), x: 0.0, y: 0.0, width: w, height: h, alt: String::new(), data });
+            let fill = super::BackgroundFill::Image { url: url.clone(), data, opacity: style.opacity };
+            out.push(DisplayItem::Background { x: 0.0, y: 0.0, width: w, height: h, radii, tile: [0.0, 0.0, w, h], repeat: [false; 2], fill });
         } else if let (Some(layers), None) = (style.layers.as_deref(), &style.mask_image) {
             let image = |url: &str| self.images.get(url).map(|i| (i.width, i.height, Arc::clone(&i.data)));
             background::paint(layers, [0.0, 0.0, w, h], radii, [l, t, w - l - r, h - t - b], style.opacity, &image, out);
@@ -1381,7 +1424,7 @@ impl<'a> Context<'a> {
         let line = style.line_px();
         match tag {
             "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" => {
-                let src = image_source(node).or_else(|| node.get_attribute("data").map(str::to_string)).unwrap_or_default();
+                let src = self.picks.get(&node.id()).cloned().or_else(|| image_source(node)).or_else(|| node.get_attribute("data").map(str::to_string)).unwrap_or_default();
                 let loaded = self.images.get(&src);
                 let intrinsic = loaded.map(|i| (i.width, i.height)).or_else(|| match tag {
                     "img" => None,
@@ -3155,6 +3198,13 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_uses_its_first_fitting_source() {
+        let html = "<picture><source srcset='a.avif' type='image/avif'><source srcset='wide.webp' media='(min-width: 900px)'><source srcset='b.webp 1x, c.webp 2x' type='image/webp'><img src='old.png' width='10' height='10'></picture>";
+        let items = render(html, "", 400.0);
+        assert!(items.iter().any(|i| matches!(i, DisplayItem::Image { url, .. } if url == "b.webp")), "{items:?}");
+    }
+
+    #[test]
     fn touching_margins_of_parents_and_children_join() {
         let (list, ids) = laid_out(
             "<html><body style='margin:8px'><div id='a' style='margin-top:10px'><h1 id='h' style='margin:20px 0;height:30px'></h1></div><p id='p' style='margin:12px 0;height:10px'></p><div id='n' style='margin-top:-4px;height:5px'></div></body></html>",
@@ -3500,7 +3550,7 @@ mod tests {
     fn masked_icon_without_background_colour_paints_its_background_image() {
         let items = render("<html><body><span class='i'></span></body></html>",
             "body{margin:0} .i{display:inline-block;width:20px;height:20px;background-image:url(https://example.test/icon.svg);mask-image:url(https://example.test/icon.svg)}", 400.0);
-        assert!(items.iter().any(|i| matches!(i, DisplayItem::Image { url, width, height, .. } if url.ends_with("icon.svg") && *width == 20.0 && *height == 20.0)), "{items:?}");
+        assert!(items.iter().any(|i| matches!(i, DisplayItem::Background { fill: crate::rendering::BackgroundFill::Image { url, .. }, width, height, .. } if url.ends_with("icon.svg") && *width == 20.0 && *height == 20.0)), "{items:?}");
         assert!(!items.iter().any(|i| matches!(i, DisplayItem::Mask { .. })), "{items:?}");
     }
 
