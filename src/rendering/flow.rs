@@ -356,6 +356,7 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
             .find(|c| c.is_element("body"))
             .and_then(|body| context.style(body, &style).background)
     });
+    list.canvas = canvas;
     let mut frag = laid.frag;
     frag.x += laid.margin[3];
     frag.y += laid.margin[0];

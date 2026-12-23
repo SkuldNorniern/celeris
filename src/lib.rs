@@ -1391,6 +1391,14 @@ impl Browser {
         self.title.as_deref()
     }
 
+    /// The colour that fits around the page: its `<meta name="theme-color">` for the
+    /// current colour scheme, else the background it paints. `None` when it sets neither.
+    pub fn page_colour(&self) -> Option<(u8, u8, u8)> {
+        let page = self.page.as_ref()?;
+        theme_colour(&page.root.borrow(), &page.layout.media())
+            .or_else(|| page.layout.painted_canvas().and_then(opaque))
+    }
+
     /// Forwards `console.*` calls from page scripts as `(level, message)`.
     /// Whether the page's scripts were stopped for memory since this was last asked. The embedder can then
     /// offer a reload; the other pages are unaffected.
@@ -2129,6 +2137,27 @@ impl PageScript {
     fn deferred(&self) -> bool {
         matches!(self, Self::External { deferred: true, .. } | Self::Module { .. })
     }
+}
+
+fn opaque(colour: rendering::Color) -> Option<(u8, u8, u8)> {
+    let (r, g, b, a) = colour.rgba();
+    (a == 255).then_some((r, g, b))
+}
+
+/// The first `theme-color` whose `media` matches and whose colour is valid and opaque.
+fn theme_colour(node: &dom::Node, media: &css::style::Media) -> Option<(u8, u8, u8)> {
+    if node.is_element("body") {
+        return None;
+    }
+    if node.is_element("meta")
+        && node.get_attribute("name").is_some_and(|name| name.trim().eq_ignore_ascii_case("theme-color"))
+        && node.get_attribute("media").is_none_or(|condition| css::style::media_matches(condition, media))
+        && let Some(colour) = node.get_attribute("content").and_then(rendering::computed::parse_colour)
+        && let Some(rgb) = opaque(colour)
+    {
+        return Some(rgb);
+    }
+    node.children().iter().find_map(|child| theme_colour(child, media))
 }
 
 /// The page's `<iframe>` elements with a `src`: (node ID, src, width, height),
@@ -4121,6 +4150,24 @@ window.__log = log;
         assert_eq!(menu.link.as_deref(), Some("https://example.test/menu"));
         let seen = page_log(&mut browser, &rx, "console.log(window.__log.slice(-2).join(' '));");
         assert_eq!(seen, ["menu2/2 menu2/2"], "contextmenu carries button 2 and buttons 2");
+    }
+
+    #[tokio::test]
+    async fn page_colour_is_the_theme_colour_or_the_background() {
+        for (html, light, dark) in [
+            ("<head><meta name='theme-color' content='#102030'></head><body style='background:red'></body>", Some((16, 32, 48)), Some((16, 32, 48))),
+            ("<head><meta name='theme-color' media='(prefers-color-scheme: dark)' content='black'><meta name='Theme-Color' content='rgb(1,2,3)'></head><body></body>", Some((1, 2, 3)), Some((0, 0, 0))),
+            ("<head><meta name='theme-color' content='nonsense'></head><body style='background:red'></body>", Some((255, 0, 0)), Some((255, 0, 0))),
+            ("<head></head><body></body>", None, None),
+        ] {
+            let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+            browser.load_html(html, "https://example.test/").await.unwrap();
+            browser.reflow();
+            assert_eq!(browser.page_colour(), light, "{html}");
+            browser.set_prefers_dark(true);
+            browser.reflow();
+            assert_eq!(browser.page_colour(), dark, "{html}");
+        }
     }
 
     #[tokio::test]

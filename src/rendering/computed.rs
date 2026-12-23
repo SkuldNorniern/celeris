@@ -1468,6 +1468,16 @@ fn number(value: &Value) -> Option<f32> {
     }
 }
 
+/// A colour written on its own, as in an attribute; `currentColor` is black.
+pub fn parse_colour(text: &str) -> Option<Color> {
+    let sheet = crate::css::parser::CssParser::new(format!("a{{color:{text}}}")).parse();
+    let value = sheet.style_rules().into_iter().find_map(|rule| match rule {
+        crate::css::rules::Rule::StyleRule { declarations, .. } => declarations.first().map(|d| d.value.clone()),
+        _ => None,
+    })?;
+    color(&value, Color::new(0, 0, 0, 255))
+}
+
 /// A color, with `currentColor` as `current`.
 pub fn color(value: &Value, current: Color) -> Option<Color> {
     match value {

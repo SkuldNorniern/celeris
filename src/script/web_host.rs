@@ -322,13 +322,7 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             // Canvas styles serialize as `#rrggbb`, or `rgba(...)` when
             // translucent; `null` for anything that is not a color.
             let source = text(0).unwrap_or_default();
-            let sheet = crate::css::parser::CssParser::new(format!("a{{color:{source}}}")).parse();
-            let parsed = sheet.style_rules().into_iter().find_map(|rule| match rule {
-                crate::css::rules::Rule::StyleRule { declarations, .. } => declarations.first().map(|d| d.value.clone()),
-                _ => None,
-            });
-            let black = crate::rendering::Color::new(0, 0, 0, 255);
-            Ok(match parsed.and_then(|value| crate::rendering::computed::color(&value, black)).map(|c| c.rgba()) {
+            Ok(match crate::rendering::computed::parse_colour(&source).map(|c| c.rgba()) {
                 Some((r, g, b, 255)) => Value::String(JsStr::from(format!("#{r:02x}{g:02x}{b:02x}"))),
                 Some((r, g, b, a)) => {
                     let alpha = (f32::from(a) / 255.0 * 1000.0).round() / 1000.0;

@@ -140,6 +140,8 @@ pub struct DisplayList {
     /// The top and bottom of the box around the one being added, and of the overflow container it scrolls in.
     within: (f32, f32),
     port: Option<(f32, f32)>,
+    /// The colour painted behind the whole page, if it sets one.
+    canvas: Option<Color>,
 }
 
 /// A run of text of one DOM text node (or one text field's value): the page position of its
@@ -797,6 +799,11 @@ impl LayoutService {
         self.current.borrow().as_ref().and_then(|list| list.node_at(point))
     }
 
+    /// The background of the page last painted.
+    pub fn painted_canvas(&self) -> Option<Color> {
+        self.current.borrow().as_ref().and_then(|list| list.canvas)
+    }
+
     pub fn hit_test(&self, point: (f32, f32)) -> Option<usize> {
         if self.dirty.get() || self.current.borrow().is_none() {
             self.relayout();
@@ -1154,6 +1161,7 @@ impl DisplayList {
             extent: 0.0,
             within: (0.0, 0.0),
             port: None,
+            canvas: None,
         }
     }
 
@@ -1235,7 +1243,7 @@ impl DisplayList {
                 boundaries: run.boundaries.iter().map(|b| b * factor).collect(),
             })
             .collect();
-        Self { items, hits, hit_clip, boxes, inline, containers, text_runs, run_transforms, transforms: Vec::new(), pins: self.scaled_pins(factor), pinning: false, in_fixed: false, edges: self.edges.iter().map(|(node, edges)| (*node, edges.map(|v| v * factor))).collect(), extent: self.extent * factor, within: (0.0, 0.0), port: None }
+        Self { items, hits, hit_clip, boxes, inline, containers, text_runs, run_transforms, canvas: self.canvas, transforms: Vec::new(), pins: self.scaled_pins(factor), pinning: false, in_fixed: false, edges: self.edges.iter().map(|(node, edges)| (*node, edges.map(|v| v * factor))).collect(), extent: self.extent * factor, within: (0.0, 0.0), port: None }
     }
 
     /// Records an overflow container's border box and how far its content reaches.
