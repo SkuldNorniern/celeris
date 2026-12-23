@@ -140,6 +140,33 @@
     return frameWindows[node];
   }
 
+  // Scripts add a blank iframe to get built-ins no page script changed. Blank frames have no realm
+  // of their own here, so their window hands out this page's.
+  var builtins = ['JSON', 'Object', 'Array', 'Function', 'String', 'Number', 'Boolean', 'Symbol', 'BigInt', 'Math', 'Date', 'RegExp',
+    'Promise', 'Proxy', 'Reflect', 'Map', 'Set', 'WeakMap', 'WeakSet', 'Error', 'TypeError', 'RangeError', 'SyntaxError',
+    'ArrayBuffer', 'DataView', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array',
+    'Uint32Array', 'Float32Array', 'Float64Array', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURIComponent',
+    'decodeURIComponent', 'encodeURI', 'decodeURI', 'escape', 'unescape', 'console', 'performance', 'navigator', 'crypto',
+    'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame',
+    'queueMicrotask', 'fetch', 'XMLHttpRequest', 'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder', 'atob', 'btoa',
+    'getComputedStyle', 'matchMedia', 'Node', 'Element', 'HTMLElement', 'Event', 'EventTarget', 'WebAssembly'];
+  function shareBuiltins(remote) {
+    if (remote.__shared) return;
+    Object.defineProperty(remote, '__shared', { value: true });
+    builtins.forEach(function (name) {
+      var changed = false, own;
+      Object.defineProperty(remote, name, {
+        configurable: true,
+        get: function () { return changed ? own : window[name]; },
+        set: function (value) { changed = true; own = value; }
+      });
+    });
+  }
+  function isBlank(frame) {
+    var src = frame.getAttribute('src');
+    return !frame.hasAttribute('srcdoc') && (!src || /^\s*(about:|javascript:)/i.test(src));
+  }
+
   // Set up from the host's flag: a frame's parent is the page that embeds it.
   var parentWindow = window;
   if (typeof __celeris_in_frame === 'boolean' && __celeris_in_frame) {
@@ -155,7 +182,10 @@
     configurable: true,
     get: function () {
       var node = this.__celeris_node();
-      return node === undefined || node < 0 ? null : frameWindow(node);
+      if (node === undefined || node < 0) return null;
+      var remote = frameWindow(node);
+      if (isBlank(this)) shareBuiltins(remote);
+      return remote;
     }
   });
 
