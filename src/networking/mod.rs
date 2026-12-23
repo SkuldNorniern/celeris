@@ -24,6 +24,15 @@ pub fn body_text(body: &[u8]) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// The answer to a request for a `data:` address, which holds its own body.
+fn data_response(url: &str) -> Option<http::Response> {
+    let body = crate::data_url(url)?;
+    let mime = url.strip_prefix("data:")?.split([';', ',']).next().filter(|mime| !mime.is_empty()).unwrap_or("text/plain");
+    let mut headers = http::Headers::new();
+    headers.insert("content-type".to_string(), mime.to_string());
+    Some(http::Response { version: http::Version::Http11, status: http::Status { code: 200, text: "OK".into() }, headers, body })
+}
+
 pub use error::NetworkError;
 pub use uri::Uri;
 use cookies::CookieJar;
@@ -69,6 +78,9 @@ impl NetworkManager {
     }
 
     pub async fn fetch(&self, url: &str) -> Result<http::Response, NetworkError> {
+        if let Some(response) = data_response(url) {
+            return Ok(response);
+        }
         if let Some(hit) = self.cache.lock().await.get(url) {
             return Ok(hit);
         }

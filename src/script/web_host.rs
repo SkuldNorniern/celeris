@@ -68,7 +68,8 @@ const LINK_SHEET: u32 = FIRST + 45;
 /// `__celeris_dynamic_module(node, url, text, resolved)`: one module of an inserted module graph,
 /// dependencies first. `node` is the element on the graph's last module, `0` before it.
 const DYNAMIC_MODULE: u32 = FIRST + 46;
-/// `__celeris_module_requests(text)`: the specifiers a module imports, one per line.
+/// `__celeris_module_requests(text, url, maps, base)`: what the module at `url` imports, a line of
+/// specifier, tab and address each. `maps` are the page's import maps, a NUL between them.
 const MODULE_REQUESTS: u32 = FIRST + 47;
 /// Bytes as hex text, and hex text as bytes, natively (no per-byte page loops).
 const OPEN_TAB: u32 = FIRST + 48;
@@ -260,7 +261,7 @@ pub(super) fn install(realm: &mut Realm) {
         (DYNAMIC_READY, "__celeris_dynamic_ready", 3),
         (LINK_SHEET, "__celeris_link_sheet", 2),
         (DYNAMIC_MODULE, "__celeris_dynamic_module", 4),
-        (MODULE_REQUESTS, "__celeris_module_requests", 1),
+        (MODULE_REQUESTS, "__celeris_module_requests", 4),
         (HEX_ENCODE, "__celeris_hex_encode", 1),
         (HEX_DECODE, "__celeris_hex_decode", 1),
         (LATIN1_DECODE, "__celeris_latin1_decode", 1),
@@ -555,7 +556,20 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             Ok(Value::Undefined)
         }
         MODULE_REQUESTS => match liora::realm::Realm::module_requests(&text(0).unwrap_or_default()) {
-            Ok(requests) => Ok(Value::String(JsStr::from(requests.join("\n")))),
+            Ok(requests) => {
+                let failed = |what: String| Value::String(JsStr::from(format!("TypeError: {what}")));
+                let url = text(1).unwrap_or_default();
+                let mut map = crate::import_map::ImportMap::default();
+                if let Ok(base) = crate::networking::Uri::parse(&text(3).unwrap_or_default()) {
+                    text(2).unwrap_or_default().split('\0').filter(|json| !json.is_empty()).for_each(|json| map.add(json, &base));
+                }
+                let mut lines = Vec::with_capacity(requests.len());
+                for specifier in requests {
+                    let target = map.resolve(&specifier, &url).ok_or_else(|| failed(format!("cannot resolve module specifier '{specifier}'")))?;
+                    lines.push(format!("{specifier}\t{target}"));
+                }
+                Ok(Value::String(JsStr::from(lines.join("\n"))))
+            }
             Err(error) => Err(Value::String(JsStr::from(format!("SyntaxError: {}", error.to_string())))),
         },
         LINK_SHEET => {

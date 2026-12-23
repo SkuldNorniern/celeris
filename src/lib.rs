@@ -5,6 +5,7 @@ mod forms;
 mod locale;
 mod html;
 mod images;
+mod import_map;
 pub mod image;
 pub mod indexed_db;
 pub mod logger;
@@ -83,6 +84,8 @@ pub struct Browser {
     title: Option<String>,
     console: Option<std::sync::mpsc::Sender<(String, String)>>,
     page: Option<Page>,
+    /// The import map of the page being loaded.
+    import_map: import_map::ImportMap,
     viewport: (u32, u32),
     zoom: f32,
     /// Messages from this frame to the page that embeds it.
@@ -129,7 +132,7 @@ impl Fetcher {
 
 /// The module at `entry` and every module it imports, the entry first, each with its resolved
 /// specifiers. Fetched through the engine's own network stack.
-async fn gather_module_graph(manager: std::sync::Arc<networking::NetworkManager>, entry: String) -> Result<Vec<script::ModuleSource>, String> {
+async fn gather_module_graph(manager: std::sync::Arc<networking::NetworkManager>, entry: String, map: import_map::ImportMap) -> Result<Vec<script::ModuleSource>, String> {
     const MAX_MODULES: usize = 500;
     let mut modules = Vec::new();
     let mut queue = vec![entry.clone()];
@@ -144,15 +147,15 @@ async fn gather_module_graph(manager: std::sync::Arc<networking::NetworkManager>
         }
         let source = networking::body_text(&response.body).into_owned();
         let requests = liora::realm::Realm::module_requests(&source).map_err(|e| format!("{url}: {e}"))?;
-        let base = networking::Uri::parse(&url).ok();
         let mut resolved = std::collections::HashMap::new();
         for specifier in requests {
-            if let Some(target) = base.as_ref().and_then(|base| base.resolve_reference(&specifier).ok()) {
-                if seen.insert(target.clone()) {
-                    queue.push(target.clone());
-                }
-                resolved.insert(specifier, target);
+            let Some(target) = map.resolve(&specifier, &url) else {
+                return Err(format!("{url}: cannot resolve module specifier '{specifier}'"));
+            };
+            if seen.insert(target.clone()) {
+                queue.push(target.clone());
             }
+            resolved.insert(specifier, target);
         }
         modules.push(script::ModuleSource { url, source, resolved });
     }
@@ -314,6 +317,7 @@ impl Browser {
             title: None,
             console: None,
             page: None,
+            import_map: Default::default(),
             viewport: (1280, 800),
             zoom: 1.0,
             for_parent: Vec::new(),
@@ -771,7 +775,11 @@ impl Browser {
         } else {
             referrer.to_string()
         };
-        let entry = networking::Uri::parse(&base).ok().and_then(|base| base.resolve_reference(specifier).ok());
+        let map = match &self.page {
+            Some(page) => networking::Uri::parse(&page.base_url).map(|base| import_map::ImportMap::of(&page.root.borrow(), &base)).unwrap_or_default(),
+            None => self.import_map.clone(),
+        };
+        let entry = map.resolve(specifier, &base);
         let tx = self.import_tx.clone();
         let Some(entry) = entry else {
             let _ = tx.send((id, Err(format!("cannot resolve {specifier}"))));
@@ -782,7 +790,7 @@ impl Browser {
             Ok(handle) => {
                 handle.spawn(async move {
                     let url = entry.clone();
-                    let result = gather_module_graph(manager, entry).await;
+                    let result = gather_module_graph(manager, entry, map).await;
                     match &result {
                         Ok(modules) => log::info!(target: "network", "import {url}: {} module(s)", modules.len()),
                         Err(error) => log::info!(target: "network", "import {url} failed: {error}"),
@@ -1523,6 +1531,7 @@ impl Browser {
             }
 
             let scripts = page_scripts(&shared_dom_root.borrow());
+            self.import_map = base_uri.as_ref().map(|base| import_map::ImportMap::of(&shared_dom_root.borrow(), base)).unwrap_or_default();
             self.run_page_scripts(scripts, base_uri.as_ref(), &mut prefetch).await;
             if let Err(e) = self.script.dom_content_loaded() {
                 log::warn!(target: "javascript", "Error firing DOMContentLoaded: {}", e);
@@ -1855,6 +1864,7 @@ impl Browser {
         prefetch: &mut prefetch::Prefetch,
     ) {
         const MAX_INSERTED_SCRIPTS: usize = 64;
+        self.import_map = base_uri.map(|base| import_map::ImportMap::of(&root.borrow(), base)).unwrap_or_default();
         let mut done = std::collections::HashSet::new();
         for _ in 0..MAX_INSERTED_SCRIPTS {
             let created = self.script.created_scripts();
@@ -1919,6 +1929,7 @@ impl Browser {
         if self.script.has_module(&entry) {
             return;
         }
+        let map = self.import_map.clone();
         let mut modules: Vec<script::ModuleSource> = Vec::new();
         let mut queue: std::collections::VecDeque<(String, Option<String>)> = std::collections::VecDeque::from([(entry.clone(), entry_source)]);
         let mut seen = std::collections::HashSet::from([entry.clone()]);
@@ -1945,10 +1956,9 @@ impl Browser {
                 }
                 None => return,
             };
-            let module_base = crate::networking::Uri::parse(&url).unwrap_or_else(|_| base_uri.clone());
             let mut resolved = std::collections::HashMap::new();
             for specifier in requests {
-                let Some(target) = resolve_module_specifier(&specifier, &module_base) else {
+                let Some(target) = map.resolve(&specifier, &url) else {
                     self.report_script_error(&format!("{url}: cannot resolve module specifier '{specifier}'"));
                     return;
                 };
@@ -2109,17 +2119,6 @@ const MAX_EXTERNAL_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Most modules one module script's graph may load.
 const MAX_MODULES: usize = 2000;
-
-/// A module specifier's URL: a full URL, or one relative to the importing
-/// module (`./`, `../`, `/`). Bare names (`"react"`) need an import map,
-/// which this does not read yet.
-fn resolve_module_specifier(specifier: &str, base: &crate::networking::Uri) -> Option<String> {
-    let relative = specifier.starts_with("./") || specifier.starts_with("../") || specifier.starts_with('/');
-    let absolute = specifier.split_once(':').is_some_and(|(scheme, _)| {
-        !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    });
-    if relative || absolute { base.resolve_reference(specifier).ok() } else { None }
-}
 
 /// A classic script found in the page.
 #[derive(Debug, PartialEq)]
@@ -3256,6 +3255,31 @@ window.addEventListener('mousemove', function (e) { console.log('mouse ' + e.cli
         </body></html>"#, "https://fixture.invalid/").await.unwrap();
         let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
         assert_eq!(logs, ["classic-start undefined", "module", "dcl true", "load"], "{logs:?}");
+    }
+
+    #[tokio::test]
+    async fn import_maps_name_modules() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(r#"<html><body>
+            <script type="importmap">{"imports": {"six": "data:text/javascript,export const n = 6"}}</script>
+            <script type="module">import { n } from 'six'; console.log('parsed', n);</script>
+            <script>
+                var script = document.createElement('script');
+                script.type = 'module';
+                script.textContent = "import { n } from 'six'; console.log('inserted', n);";
+                document.body.appendChild(script);
+            </script>
+        </body></html>"#, "https://fixture.invalid/").await.unwrap();
+        for _ in 0..50 {
+            browser.pump();
+        }
+        let mut logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        logs.sort();
+        assert_eq!(logs, ["inserted 6", "parsed 6"], "{logs:?}");
     }
 
     #[tokio::test]

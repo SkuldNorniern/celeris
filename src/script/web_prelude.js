@@ -1868,18 +1868,18 @@
   function moduleCollect(url, text, seen, out) {
     if (seen[url]) return Promise.resolve();
     seen[url] = true;
-    var resolved = [];
+    var maps = Array.prototype.map.call(document.querySelectorAll('script[type="importmap"]'), function (map) { return map.textContent; });
+    var resolved = __celeris_module_requests(text, url, maps.join('\0'), document.baseURI);
     var chain = Promise.resolve();
-    __celeris_module_requests(text).split('\n').filter(Boolean).forEach(function (spec) {
-      var target = new URL(spec, url).href;
-      resolved.push(spec + '\t' + target);
+    resolved.split('\n').filter(Boolean).forEach(function (line) {
+      var target = line.slice(line.lastIndexOf('\t') + 1);
       chain = chain.then(function () {
         if (seen[target]) return null;
         return moduleFetch(target).then(function (body) { return moduleCollect(target, body, seen, out); });
       });
     });
     return chain.then(function () {
-      out.push({ url: url, text: text, resolved: resolved.join('\n') });
+      out.push({ url: url, text: text, resolved: resolved });
     });
   }
   function insertedModule(element) {
