@@ -412,6 +412,16 @@ pub struct Viewport {
 
 const ROOT_FONT: f32 = 16.0;
 
+thread_local! {
+    /// The root element's font size in the layout this thread runs: what `rem` counts.
+    static REM: std::cell::Cell<f32> = const { std::cell::Cell::new(ROOT_FONT) };
+}
+
+/// Sets what `rem` counts: the root element's font size, or its initial value for `None`.
+pub(super) fn set_rem(size: Option<f32>) {
+    REM.with(|rem| rem.set(size.unwrap_or(ROOT_FONT)));
+}
+
 impl Style {
     /// The style of the root's parent: initial values.
     pub fn initial() -> Self {
@@ -1320,7 +1330,7 @@ fn length(value: &Value, font: f32, viewport: Viewport) -> Option<Len> {
         Value::Length(n, unit) => match unit {
             Unit::Px => Len::px(*n),
             Unit::Em => Len::px(n * font),
-            Unit::Rem => Len::px(n * ROOT_FONT),
+            Unit::Rem => Len::px(n * REM.with(std::cell::Cell::get)),
             Unit::Percent => Len::Fixed { px: 0.0, pct: *n },
             Unit::Vw => Len::px(n * viewport.width / 100.0),
             Unit::Vh => Len::px(n * viewport.height / 100.0),

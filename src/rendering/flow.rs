@@ -336,7 +336,9 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         (root, initial)
     };
     let style = context.style(node, &parent);
+    computed::set_rem(None);
     if style.display == Display::None {
+    computed::set_rem(Some(style.font_size));
         return list;
     }
     // The root's pictures, or else the body's, are painted on the canvas instead of their box.
