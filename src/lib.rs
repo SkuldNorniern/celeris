@@ -1455,12 +1455,10 @@ impl Browser {
     pub async fn load_url(&mut self, url: &str) -> Result<(crate::rendering::DisplayList, String), Box<dyn Error>> {
         info!(target: "browser", "Starting request for URL: {}", url);
 
-        let response = self.networking.manager.fetch(url).await?;
-        debug!(target: "browser", "Status {} for {}", response.status.code, url);
-
-        let raw_content = networking::document_text(&response, url);
-
-        self.load_html(&raw_content, url).await
+        let fetched = self.networking.manager.fetch_document(url).await?;
+        debug!(target: "browser", "Status {} for {}", fetched.response.status.code, fetched.url);
+        let raw_content = networking::document_text(&fetched.response, &fetched.url);
+        self.load_html(&raw_content, &fetched.url).await
     }
 
     /// Loads supplied HTML through the normal script, style and layout pipeline.

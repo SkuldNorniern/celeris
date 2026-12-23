@@ -43,6 +43,11 @@ pub(crate) enum Stage {
 const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(20);
 
 impl Loading {
+    /// The page's address, after redirects.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
     pub(crate) fn new(root: Rc<RefCell<dom::Node>>, layout: Rc<rendering::LayoutService>, url: String, base_url: String, base_uri: Option<Uri>, prefetch: Prefetch, scripting: bool) -> Self {
         let (now, later): (Vec<_>, Vec<_>) = if scripting { page_scripts(&root.borrow()).into_iter().partition(|s| !s.deferred()) } else { Default::default() };
         let scripts = now.into_iter().chain(later).collect();
@@ -95,8 +100,8 @@ impl Browser {
     /// Starts loading `url`: when this returns the page is laid out and takes input, and
     /// `load_step` does the rest.
     pub async fn begin_url(&mut self, url: &str) -> Result<Loading, Box<dyn Error>> {
-        let response = self.networking.manager.fetch(url).await?;
-        self.begin_html(&networking::document_text(&response, url), url).await
+        let fetched = self.networking.manager.fetch_document(url).await?;
+        self.begin_html(&networking::document_text(&fetched.response, &fetched.url), &fetched.url).await
     }
 
     /// As `begin_url`, for a document at hand.

@@ -103,24 +103,44 @@ impl NetworkManager {
     }
 
     pub async fn fetch(&self, url: &str) -> Result<http::Response, NetworkError> {
+        Ok(self.fetch_with(url, Vec::new()).await?.response)
+    }
+
+    /// Fetches the document at `url`, with the address it came from in the end: the page's own.
+    pub async fn fetch_document(&self, url: &str) -> Result<Fetched, NetworkError> {
+        let accept = "text/html,application/xhtml+xml,application/xml;q=0.9,image/*;q=0.8,*/*;q=0.7";
+        let mut fetched = self.fetch_with(url, vec![("Accept".into(), accept.into()), ("Upgrade-Insecure-Requests".into(), "1".into())]).await?;
+        // A redirect that names no fragment keeps the one asked for.
+        if let Some((_, fragment)) = url.split_once('#')
+            && !fetched.url.contains('#')
+        {
+            fetched.url = format!("{}#{fragment}", fetched.url);
+        }
+        Ok(fetched)
+    }
+
+    async fn fetch_with(&self, url: &str, headers: Vec<(String, String)>) -> Result<Fetched, NetworkError> {
+        let direct = |response| Fetched { response, url: url.to_string(), redirected: false };
         if let Some(response) = data_response(url) {
-            return Ok(response);
+            return Ok(direct(response));
         }
         if let Some(hit) = self.cache.lock().await.get(url) {
-            return Ok(hit);
+            return Ok(direct(hit));
         }
+        let mut request = OutgoingRequest::get(url);
+        request.headers.extend(headers);
 
         // Retry logic: retry up to 3 times on failure
         const MAX_RETRIES: usize = 3;
         let mut last_error = None;
         
         for attempt in 0..MAX_RETRIES {
-            match self.fetch_hops(&OutgoingRequest::get(url)).await {
-                Ok((response, _, redirected)) => {
+            match self.fetch_hops(&request).await {
+                Ok((response, at, redirected)) => {
                     if !redirected {
                         self.cache.lock().await.insert(url, &response);
                     }
-                    return Ok(response);
+                    return Ok(if redirected { Fetched { response, url: at, redirected } } else { direct(response) });
                 }
                 Err(e) => {
                     last_error = Some(e);
