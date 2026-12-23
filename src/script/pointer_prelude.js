@@ -82,6 +82,12 @@
     if (element === focused) return;
     var previous = focused;
     focused = element;
+    // Leaving a field commits its composition, as the IME does.
+    if (composing !== null && composing.target === previous) {
+      var ended = composing;
+      composing = null;
+      ended.target.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, cancelable: false, data: '' }));
+    }
     if (previous) {
       fire(previous, 'blur', false);
       fire(previous, 'focusout', true);
@@ -898,6 +904,11 @@
     if (type === 'keydown') {
       if (key === 'Tab') {
         moveFocus((mods & 8) !== 0);
+      } else if (key === 'Enter' && composing !== null) {
+        // Enter while composing commits the composition; it does not submit the form.
+        var ended = composing;
+        composing = null;
+        ended.target.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, cancelable: false, data: '' }));
       } else if (key === 'Enter') {
         if (tag === 'A' && target.hasAttribute('href')) __celeris_key_activate = idOf(target);
         else if (isButton) __celeris_key_activate = idOf(target);

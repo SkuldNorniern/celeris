@@ -591,7 +591,7 @@
       case 'min-height': return viewportHeight >= px(value);
       case 'max-height': return viewportHeight <= px(value);
       case 'orientation': return value === (viewportWidth >= viewportHeight ? 'landscape' : 'portrait');
-      case 'prefers-color-scheme': return value === 'light';
+      case 'prefers-color-scheme': return value === (window.__celeris_prefers_dark ? 'dark' : 'light');
       case 'prefers-reduced-motion': return value === 'no-preference';
       case 'prefers-contrast': return value === 'no-preference';
       case 'hover': return value === 'hover' || value === '';
@@ -652,6 +652,14 @@
     return list;
   };
   // The host sets the viewport (on resize); lists whose result changed get 'change'.
+  function reevaluateMediaLists() {
+    mediaLists.forEach(function (list) {
+      var now = queryMatches(list.media);
+      if (now === list.__matches) return;
+      list.__matches = now;
+      list.dispatchEvent({ type: 'change', media: list.media, matches: now, target: list });
+    });
+  }
   window.__celeris_set_viewport = function (width, height) {
     viewportWidth = width;
     viewportHeight = height;
@@ -659,12 +667,12 @@
     window.innerHeight = height;
     window.outerWidth = width;
     window.outerHeight = height;
-    mediaLists.forEach(function (list) {
-      var now = queryMatches(list.media);
-      if (now === list.__matches) return;
-      list.__matches = now;
-      list.dispatchEvent({ type: 'change', media: list.media, matches: now, target: list });
-    });
+    reevaluateMediaLists();
+  };
+  // The host tells the page whether it prefers a dark colour scheme; lists follow.
+  window.__celeris_set_prefers_dark = function (dark) {
+    window.__celeris_prefers_dark = !!dark;
+    reevaluateMediaLists();
   };
 
   function camel(name) {

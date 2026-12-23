@@ -373,6 +373,7 @@ impl Browser {
         if let Some(page) = self.page.as_ref() {
             page.layout.set_dark(dark);
         }
+        self.script.run_host_call(&format!("if (window.__celeris_set_prefers_dark) window.__celeris_set_prefers_dark({dark});"));
     }
 
     /// Stops page bytecode at interpreter checkpoints when the host sets the
@@ -1473,6 +1474,7 @@ impl Browser {
         if self.config.enable_javascript {
             self.script.begin_page();
             self.script.set_page(url, self.css_viewport());
+            self.script.run_host_call(&format!("window.__celeris_prefers_dark = {};", self.dark));
             self.script.bind_document(Rc::clone(&shared_dom_root));
 
             let scripts = page_scripts(&shared_dom_root.borrow());
