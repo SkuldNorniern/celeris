@@ -142,7 +142,7 @@ async fn gather_module_graph(manager: std::sync::Arc<networking::NetworkManager>
         if response.status.code >= 400 {
             return Err(format!("{url}: status {}", response.status.code));
         }
-        let source = String::from_utf8_lossy(&response.body).into_owned();
+        let source = networking::body_text(&response.body).into_owned();
         let requests = liora::realm::Realm::module_requests(&source).map_err(|e| format!("{url}: {e}"))?;
         let base = networking::Uri::parse(&url).ok();
         let mut resolved = std::collections::HashMap::new();
@@ -1421,7 +1421,7 @@ impl Browser {
         let response = self.networking.manager.fetch(url).await?;
         debug!(target: "browser", "Status {} for {}", response.status.code, url);
 
-        let raw_content = String::from_utf8_lossy(&response.body);
+        let raw_content = networking::body_text(&response.body);
 
         self.load_html(&raw_content, url).await
     }
@@ -1970,7 +1970,7 @@ impl Browser {
         if response.body.len() > MAX_EXTERNAL_SCRIPT_BYTES {
             return Err(format!("module too large ({} bytes)", response.body.len()));
         }
-        Ok(patch_script(url, String::from_utf8_lossy(&response.body)).into_owned())
+        Ok(patch_script(url, networking::body_text(&response.body)).into_owned())
     }
 
     async fn run_external_script(
@@ -2014,7 +2014,7 @@ impl Browser {
             );
             return false;
         }
-        let script = patch_script(&resolved, String::from_utf8_lossy(&response.body));
+        let script = patch_script(&resolved, networking::body_text(&response.body));
         log::info!(target: "browser", "Executing external script from {} ({} bytes)", resolved, script.len());
         if let Err(e) = self.script.run_script(&script, &resolved) {
             log::warn!(target: "javascript", "External script error: {}", e);
@@ -2350,7 +2350,7 @@ impl Browser {
                         log::warn!(target: "browser", "Not using stylesheet {}: {}", resolved, reason);
                         continue;
                     }
-                    let css = css::rebase_urls(&String::from_utf8_lossy(&response.body), &resolved.to_string());
+                    let css = css::rebase_urls(&networking::body_text(&response.body), &resolved.to_string());
                     log::debug!(target: "browser", "Parsing external CSS from {} ({} chars)", resolved, css.len());
                     let mut parser = css::parser::CssParser::new(css.clone());
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse())) {

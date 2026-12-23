@@ -246,7 +246,7 @@ pub fn fetch_text(url: &str, network: Option<&NetworkManager>) -> Result<String,
     if !(200..300).contains(&status) {
         return Err(format!("NetworkError: the script at {url} could not be loaded"));
     }
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    Ok(crate::networking::body_text(&body).into_owned())
 }
 
 /// The status and body of a GET for `url` (a `data:` URL's body included).

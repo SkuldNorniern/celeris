@@ -215,3 +215,10 @@ fn references_keep_their_own_scheme_and_slashes() {
         assert_eq!(page.resolve_reference(reference).ok().as_deref(), Some(expected), "{reference}");
     }
 }
+
+#[test]
+fn a_body_loses_its_byte_order_mark() {
+    assert_eq!(super::body_text(b"\xEF\xBB\xBF<p>"), "<p>");
+    assert_eq!(super::body_text(b"\xFF\xFE<\0p\0"), "<p");
+    assert_eq!(super::body_text(b"<p>"), "<p>");
+}

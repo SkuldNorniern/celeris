@@ -10,6 +10,20 @@ pub mod websocket_client;
 
 pub use user_agent::{client_hints, languages, navigator_platform, user_agent};
 
+/// The text of a downloaded document, script or sheet, without its byte-order mark.
+pub fn body_text(body: &[u8]) -> std::borrow::Cow<'_, str> {
+    let wide = |pair: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = body[2..].chunks_exact(2).map(|b| pair([b[0], b[1]])).collect();
+        String::from_utf16_lossy(&units).into()
+    };
+    match body {
+        [0xEF, 0xBB, 0xBF, text @ ..] => String::from_utf8_lossy(text),
+        [0xFF, 0xFE, ..] => wide(u16::from_le_bytes),
+        [0xFE, 0xFF, ..] => wide(u16::from_be_bytes),
+        _ => String::from_utf8_lossy(body),
+    }
+}
+
 pub use error::NetworkError;
 pub use uri::Uri;
 use cookies::CookieJar;
