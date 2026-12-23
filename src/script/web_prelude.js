@@ -2292,6 +2292,30 @@
     host.prototype.constructor = EventTargetCtor;
     window.EventTarget = EventTargetCtor;
   })();
+  // `new Text('x')`, `new Comment('x')` and `new DocumentFragment()`.
+  [
+    ['Text', function (data) { return document.createTextNode(data === undefined ? '' : data); }],
+    ['Comment', function (data) { return document.createComment(data === undefined ? '' : data); }],
+    ['DocumentFragment', function () { return document.createDocumentFragment(); }]
+  ].forEach(function (entry) {
+    var host = window[entry[0]], make = entry[1];
+    if (!host || !host.prototype) return;
+    var ctor = function (data) {
+      if (!new.target) throw new TypeError("Failed to construct '" + entry[0] + "': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      return make(data);
+    };
+    ctor.prototype = host.prototype;
+    Object.setPrototypeOf(ctor, Object.getPrototypeOf(host));
+    Object.defineProperty(ctor, 'name', { value: entry[0] });
+    Object.defineProperty(ctor, 'length', { value: 0 });
+    Object.defineProperty(host.prototype, 'constructor', { value: ctor, writable: true, configurable: true });
+    window[entry[0]] = ctor;
+  });
+  if (window.Element.prototype.replaceChildren) {
+    [window.DocumentFragment, window.Document].forEach(function (owner) {
+      if (!owner.prototype.replaceChildren) Object.defineProperty(owner.prototype, 'replaceChildren', { value: window.Element.prototype.replaceChildren, writable: true, enumerable: true, configurable: true });
+    });
+  }
   [
     ['DocumentType', 'Node'], ['Attr', 'Node'], ['NamedNodeMap', null], ['DOMTokenList', null], ['NodeList', null],
     ['HTMLCollection', null], ['CSSRule', null], ['StyleSheet', null], ['CSSRuleList', null],

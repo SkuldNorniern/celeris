@@ -250,7 +250,10 @@
   IntersectionObserver.prototype.unobserve = function (target) { forget(this, watchers, target); };
   IntersectionObserver.prototype.disconnect = function () { forget(this, watchers, null); };
   IntersectionObserver.prototype.takeRecords = function () { return []; };
-  function IntersectionObserverEntry() {}
+  function IntersectionObserverEntry(values) { Object.defineProperty(this, '__values', { value: values }); }
+  ['target', 'isIntersecting', 'intersectionRatio', 'boundingClientRect', 'intersectionRect', 'rootBounds', 'time'].forEach(function (name) {
+    Object.defineProperty(IntersectionObserverEntry.prototype, name, { get: function () { return this.__values[name]; }, enumerable: true, configurable: true });
+  });
   // The part of `a` in `b`, or null when they do not touch.
   function overlap(a, b) {
     var left = Math.max(a.left, b.left), top = Math.max(a.top, b.top);
@@ -278,15 +281,15 @@
       var step = !seen ? 0 : 1 + observer.thresholds.filter(function (t) { return t <= ratio; }).length;
       if (step === watch.step) return;
       watch.step = step;
-      var entry = new IntersectionObserverEntry();
-      entry.target = watch.target;
-      entry.isIntersecting = !!seen && ratio >= observer.thresholds[0];
-      entry.intersectionRatio = ratio;
-      entry.boundingClientRect = rect;
-      entry.intersectionRect = seen || DOMRectOf(0, 0, 0, 0);
-      entry.rootBounds = bounds;
-      entry.time = performance.now();
-      entries.push(entry);
+      entries.push(new IntersectionObserverEntry({
+        target: watch.target,
+        isIntersecting: !!seen && ratio >= observer.thresholds[0],
+        intersectionRatio: ratio,
+        boundingClientRect: rect,
+        intersectionRect: seen || DOMRectOf(0, 0, 0, 0),
+        rootBounds: bounds,
+        time: performance.now()
+      }));
     });
     run(observer, entries);
   }
