@@ -183,7 +183,7 @@
     __celeris_click_target = idOf(clickTarget);
     var link = linkOf(clickTarget);
     if (link) {
-      var href = new URL(link.getAttribute('href'), location.href).href;
+      var href = new URL(link.getAttribute('href'), document.baseURI).href;
       if (opensNewTab(link.getAttribute('target'))) __celeris_click_open = href;
       else __celeris_click_navigate = href;
     }
@@ -487,7 +487,7 @@
     var event = mouseEvent('contextmenu', target, x, y, 2, 1, true, 2);
     __celeris_context_prevented = event.defaultPrevented;
     var link = linkOf(target);
-    if (link) __celeris_context_link = new URL(link.getAttribute('href'), location.href).href;
+    if (link) __celeris_context_link = new URL(link.getAttribute('href'), document.baseURI).href;
   };
 
   // The nearest element that is `a` or contains it and also contains `b`, or null.
@@ -652,7 +652,7 @@
     if (event.defaultPrevented) return;
     var link = linkOf(this);
     if (!link) return;
-    var href = new URL(link.getAttribute('href'), location.href).href;
+    var href = new URL(link.getAttribute('href'), document.baseURI).href;
     if (opensNewTab(link.getAttribute('target'))) __celeris_open_tab(href, false);
     else __celeris_navigate(href, false);
   };

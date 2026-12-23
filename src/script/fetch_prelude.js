@@ -325,7 +325,7 @@
   function Request(input, init) {
     init = init || {};
     var source = typeof input === 'object' && input !== null && input.url !== undefined ? input : null;
-    this.url = source ? source.url : new URL(String(input), location.href).href;
+    this.url = source ? source.url : new URL(String(input), document.baseURI).href;
     var method = init.method !== undefined ? init.method : source ? source.method : 'GET';
     method = normalizeMethod(method);
     if (FORBIDDEN_METHODS.indexOf(method.toUpperCase()) >= 0) throw new TypeError("'" + method + "' HTTP method is unsupported.");
@@ -592,7 +592,7 @@
     var upper = String(method).toUpperCase();
     if (FORBIDDEN_METHODS.indexOf(upper) >= 0) throw new DOMException("'" + method + "' HTTP method is unsupported.", 'SecurityError');
     this.__method = normalizeMethod(upper);
-    this.__url = new URL(String(url), location.href).href;
+    this.__url = new URL(String(url), document.baseURI).href;
     this.__async = async === undefined ? true : !!async;
     this.__headers = new Headers();
     this.__sent = false;
@@ -711,8 +711,8 @@
 // and scripts check for it; nothing is written to disk.
 (function () {
   function keyOf(request) {
-    if (typeof request === 'string') return new URL(request, location.href).href;
-    return request && request.url ? new URL(request.url, location.href).href : String(request);
+    if (typeof request === 'string') return new URL(request, document.baseURI).href;
+    return request && request.url ? new URL(request.url, document.baseURI).href : String(request);
   }
 
   function Cache() {

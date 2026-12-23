@@ -1475,8 +1475,8 @@ fn only_the_heaviest_page_is_stopped_and_the_other_keeps_running() {
 #[test]
 fn far_over_the_limit_a_page_is_stopped_even_when_that_is_not_enough() {
     let (mut engine, _root, rx) = page("<html><body></body></html>");
-    let base = super::memory::private_bytes().expect("the process reports its memory");
-    engine.set_memory_limit(base / 3);
+    // The tests beside this one free memory too, so the limit is one no process is near.
+    engine.set_memory_limit(1 << 20);
     assert!(engine.run_script("console.log('ran')", "critical.js").is_err());
     assert!(engine.take_memory_stop());
     assert!(!logs(&rx).iter().any(|line| line.contains("ran")));

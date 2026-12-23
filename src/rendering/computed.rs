@@ -426,7 +426,7 @@ impl Style {
             translate: [Len::ZERO; 2],
             width: Len::Auto,
             height: Len::Auto,
-            min_width: Len::ZERO,
+            min_width: Len::Auto,
             max_width: Len::Auto,
             min_height: Len::ZERO,
             max_height: Len::Auto,
@@ -2231,7 +2231,7 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                 match property {
                     "width" | "inline-size" => style.width = l,
                     "height" | "block-size" => style.height = l,
-                    "min-width" => style.min_width = if l.is_auto() { Len::ZERO } else { l },
+                    "min-width" => style.min_width = l,
                     "max-width" => style.max_width = l,
                     "min-height" => style.min_height = if l.is_auto() { Len::ZERO } else { l },
                     _ => style.max_height = l,

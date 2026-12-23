@@ -271,8 +271,10 @@ struct Page {
     /// The browsers running those documents, by iframe node: they keep their
     /// timers and scripts going, and their changes repaint the frame.
     child_frames: std::collections::HashMap<usize, Browser>,
-    /// What relative URLs in the page resolve against.
+    /// What relative URLs in the page resolve against: its address, or its `<base href>`.
     base_url: String,
+    /// The page's address.
+    url: String,
     images: images::Images,
     /// The layout and the scroll offset the page's scripts were last told of.
     told: (u64, (f32, f32)),
@@ -1014,7 +1016,7 @@ impl Browser {
             log::warn!(target: "browser", "form method {method} is not supported yet");
             return false;
         }
-        let action = form_node.get_attribute("action").filter(|a| !a.trim().is_empty()).unwrap_or(&page.base_url);
+        let action = form_node.get_attribute("action").filter(|a| !a.trim().is_empty()).unwrap_or(&page.url);
         let Ok(mut url) = url::Url::parse_with_base(action.trim(), url::Url::parse(&page.base_url).ok().as_ref()) else {
             return false;
         };
@@ -1454,7 +1456,8 @@ impl Browser {
         let shared_dom_root = Rc::new(RefCell::new(root_node.clone()));
 
         // Everything the parsed document names starts downloading now.
-        let base_uri = crate::networking::Uri::parse(url).ok();
+        let base_url = document_base(&shared_dom_root.borrow(), url);
+        let base_uri = crate::networking::Uri::parse(&base_url).ok();
         let mut prefetch = prefetch::Prefetch::new(self.networking.clone());
         if let Some(base) = &base_uri {
             let root = shared_dom_root.borrow();
@@ -1507,7 +1510,7 @@ impl Browser {
         }
 
         // A URL with a fragment opens at the element of that id, as a browser does.
-        let fragment = url::Url::parse(base_url).ok().and_then(|u| u.fragment().map(str::to_string));
+        let fragment = url::Url::parse(url).ok().and_then(|u| u.fragment().map(str::to_string));
         if let Some(fragment) = fragment.filter(|f| !f.is_empty()) {
             let target = element_with_id(&shared_dom_root.borrow(), &fragment).map(|n| n.id());
             if let Some([_, top, _, _]) = target.and_then(|id| layout.element_box(id)) {
@@ -1544,7 +1547,8 @@ impl Browser {
         self.motion_transitions.clear();
         self.page = Some(Page {
             root: std::rc::Rc::clone(&shared_dom_root),
-            base_url: url.to_string(),
+            base_url,
+            url: url.to_string(),
             images: Default::default(),
             told: (0, (0.0, 0.0)),
             requests: Vec::new(),
@@ -3036,6 +3040,20 @@ mod tests {
         browser.pump();
         let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
         assert_eq!(logs, ["ctor TypeError", "observe TypeError", "observe-returns undefined", "entry 1 true number 1904 true"], "{logs:?}");
+    }
+
+    #[tokio::test]
+    async fn a_base_element_sets_what_relative_urls_resolve_against() {
+        let html = r##"<html><head><base href="/dir/"></head><body><a id="link" href="x"><b>bold</b> <i>it</i></a><p>text</p></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(html, "https://example.test:81/page").await.unwrap();
+        browser.evaluate_script("var link = document.getElementById('link'); console.log(link.href, document.baseURI, location.href); console.log(link.offsetWidth, link.offsetWidth > link.children[0].offsetWidth + link.children[1].offsetWidth);", "p").unwrap();
+        let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert_eq!(lines[0], "https://example.test:81/dir/x https://example.test:81/dir/ https://example.test:81/page");
+        assert!(lines[1].ends_with("true"), "an inline element around others has their box: {lines:?}");
+        assert_eq!(browser.page.as_ref().unwrap().base_url, "https://example.test:81/dir/");
     }
 
     #[tokio::test]
@@ -5102,6 +5120,19 @@ fn is_labelable(node: &dom::Node) -> bool {
         "select" | "textarea" | "button" => true,
         _ => false,
     }
+}
+
+/// What relative URLs of a document at `address` resolve against: its first `<base href>`, if any.
+fn document_base(root: &dom::Node, address: &str) -> String {
+    fn href(node: &dom::Node) -> Option<&str> {
+        if node.is_element("base") && let Some(href) = node.get_attribute("href") {
+            return Some(href);
+        }
+        node.children().iter().filter(|child| !child.is_element("body")).find_map(href)
+    }
+    href(root)
+        .and_then(|href| url::Url::parse_with_base(href.trim(), url::Url::parse(address).ok().as_ref()).ok())
+        .map_or_else(|| address.to_string(), |url| url.to_string())
 }
 
 /// The element whose `id` attribute is `id`.

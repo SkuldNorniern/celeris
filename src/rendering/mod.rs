@@ -98,6 +98,8 @@ pub struct DisplayList {
     /// The border boxes of the DOM elements laid out, in paint order, one per
     /// line or fragment an element occupies (unclipped).
     boxes: Vec<(usize, [f32; 4])>,
+    /// Where the text of inline elements is, which have no box of their own.
+    inline: Vec<(usize, [f32; 4])>,
     /// The overflow containers laid out, outer ones before the boxes inside them.
     containers: Vec<ScrollContainer>,
     /// The text runs laid out, for caret and selection geometry (see [`TextRun`]).
@@ -508,7 +510,7 @@ pub struct LayoutService {
     /// The rules adopted sheets add, after the page's own.
     adopted: std::cell::RefCell<Vec<crate::css::rules::Rule>>,
     /// The border box of each element in the current layout (the union of its fragments).
-    element_index: std::cell::RefCell<HashMap<usize, [f32; 4]>>,
+    element_index: std::cell::RefCell<ElementIndex>,
     /// Whether `cascade` matches the page as it is now. A change clears it; a restyle or a layout sets it.
     style_fresh: std::cell::Cell<bool>,
     /// The query container sizes of the last layout, which a restyle reuses.
@@ -596,7 +598,7 @@ impl LayoutService {
             zoom: std::cell::Cell::new(1.0),
             dark: std::cell::Cell::new(false),
             adopted: std::cell::RefCell::new(Vec::new()),
-            element_index: std::cell::RefCell::new(HashMap::new()),
+            element_index: Default::default(),
             style_fresh: std::cell::Cell::new(false),
             container_sizes: std::cell::RefCell::new(HashMap::new()),
         })
@@ -826,7 +828,8 @@ impl LayoutService {
         self.current.borrow().as_ref().map_or(0.0, DisplayList::height)
     }
 
-    fn ensure_layout(&self) {
+    /// Lays the page out if it changed since the last layout.
+    pub fn ensure_layout(&self) {
         if self.dirty.get() || self.current.borrow().is_none() {
             self.relayout();
         }
@@ -939,7 +942,7 @@ impl LayoutService {
         self.dirty.set(false);
         self.style_fresh.set(true);
         *self.container_sizes.borrow_mut() = sizes;
-        let mut index = element_union_boxes(list.element_boxes());
+        let mut index = ElementIndex { boxes: element_union_boxes(&list.boxes), inline: element_union_boxes(&list.inline) };
         // A page that got shorter scrolls back to its end.
         let (x, y) = self.scroll.get();
         self.scroll.set((x, y.min((list.height() - height as f32).max(0.0))));
@@ -1034,13 +1037,37 @@ impl LayoutService {
 
     /// The border box `(x, y, width, height)` of an element in the current
     /// layout, laid out again first if the page changed. Elements with several
-    /// fragments give their union.
+    /// fragments give their union, and one with none of its own (an inline element around others)
+    /// that of what is in it. The layout must be up to date.
+    pub fn node_box(&self, node: &crate::dom::Node) -> Option<[f32; 4]> {
+        fn find(node: &crate::dom::Node, index: &ElementIndex) -> Option<[f32; 4]> {
+            index.boxes.get(&node.id()).copied().or_else(|| {
+                let own = index.inline.get(&node.id()).copied();
+                own.into_iter().chain(node.children().iter().filter_map(|child| find(child, index))).reduce(|a, b| {
+                    let (x, y) = (a[0].min(b[0]), a[1].min(b[1]));
+                    [x, y, (a[0] + a[2]).max(b[0] + b[2]) - x, (a[1] + a[3]).max(b[1] + b[3]) - y]
+                })
+            })
+        }
+        find(node, &self.element_index.borrow())
+    }
+
+    /// The box of an element the layout gave one (see [`LayoutService::node_box`] for the others).
     pub fn element_box(&self, node: usize) -> Option<[f32; 4]> {
         if self.dirty.get() || self.current.borrow().is_none() {
             self.relayout();
         }
-        self.element_index.borrow().get(&node).copied()
+        self.element_index.borrow().boxes.get(&node).copied()
     }
+}
+
+/// Where the elements are in the current layout.
+#[derive(Default)]
+pub(crate) struct ElementIndex {
+    /// The border box of each element that has one.
+    pub boxes: HashMap<usize, [f32; 4]>,
+    /// The text directly in an inline element.
+    pub inline: HashMap<usize, [f32; 4]>,
 }
 
 /// The border box of each element that has boxes: the union of its fragments' rectangles.
@@ -1090,6 +1117,7 @@ impl DisplayList {
             hits: Vec::new(),
             hit_clip: None,
             boxes: Vec::new(),
+            inline: Vec::new(),
             containers: Vec::new(),
             text_runs: Vec::new(),
             run_transforms: Vec::new(),
@@ -1167,7 +1195,8 @@ impl DisplayList {
         let hits = self.hits.iter().map(|h| HitRegion { node: h.node, x: h.x * factor, y: h.y * factor, width: h.width * factor, height: h.height * factor, transform: h.transform.map(|m| transform::scaled(m, factor)) }).collect();
         let run_transforms = self.run_transforms.iter().map(|t| t.map(|m| transform::scaled(m, factor))).collect();
         let hit_clip = self.hit_clip.map(|(x, y, w, h)| (x * factor, y * factor, w * factor, h * factor));
-        let boxes = self.boxes.iter().map(|(node, [x, y, w, h])| (*node, [x * factor, y * factor, w * factor, h * factor])).collect();
+        let scaled_boxes = |boxes: &[(usize, [f32; 4])]| boxes.iter().map(|(node, rect)| (*node, rect.map(|v| v * factor))).collect();
+        let (boxes, inline) = (scaled_boxes(&self.boxes), scaled_boxes(&self.inline));
         let containers = self.containers.iter().map(|c| ScrollContainer { node: c.node, x: c.x * factor, y: c.y * factor, width: c.width * factor, height: c.height * factor, content_height: c.content_height * factor }).collect();
         let text_runs = self
             .text_runs
@@ -1181,7 +1210,7 @@ impl DisplayList {
                 boundaries: run.boundaries.iter().map(|b| b * factor).collect(),
             })
             .collect();
-        Self { items, hits, hit_clip, boxes, containers, text_runs, run_transforms, transforms: Vec::new(), pins: self.scaled_pins(factor), pinning: false, in_fixed: false, edges: self.edges.iter().map(|(node, edges)| (*node, edges.map(|v| v * factor))).collect(), extent: self.extent * factor, within: (0.0, 0.0), port: None }
+        Self { items, hits, hit_clip, boxes, inline, containers, text_runs, run_transforms, transforms: Vec::new(), pins: self.scaled_pins(factor), pinning: false, in_fixed: false, edges: self.edges.iter().map(|(node, edges)| (*node, edges.map(|v| v * factor))).collect(), extent: self.extent * factor, within: (0.0, 0.0), port: None }
     }
 
     /// Records an overflow container's border box and how far its content reaches.
@@ -1255,12 +1284,17 @@ impl DisplayList {
 
     /// Records the border box of a DOM element at `(x, y, width, height)`.
     pub fn add_box(&mut self, node: usize, x: f32, y: f32, width: f32, height: f32) {
-        // A box under a transform is recorded by its transformed bounds (window px).
-        let rect = match self.current_transform() {
-            Some(m) => transform::bounds(m, [x, y, width, height]),
-            None => [x, y, width, height],
-        };
-        self.boxes.push((node, rect));
+        self.boxes.push((node, self.transformed([x, y, width, height])));
+    }
+
+    /// Records where a part of an inline element's text is.
+    fn add_inline(&mut self, node: usize, x: f32, y: f32, width: f32, height: f32) {
+        self.inline.push((node, self.transformed([x, y, width, height])));
+    }
+
+    /// A box under a transform is recorded by its transformed bounds (window px).
+    fn transformed(&self, rect: [f32; 4]) -> [f32; 4] {
+        self.current_transform().map_or(rect, |m| transform::bounds(m, rect))
     }
 
     /// The element boxes laid out, in paint order.

@@ -18,7 +18,7 @@
 
   window.Worker = function Worker(url) {
     if (arguments.length === 0) throw new TypeError("Failed to construct 'Worker': 1 argument required, but only 0 present.");
-    var resolved = new URL(String(url), location.href).href;
+    var resolved = new URL(String(url), document.baseURI).href;
     this.onmessage = null;
     this.onerror = null;
     this.__listeners = { message: [], error: [] };

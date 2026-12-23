@@ -528,6 +528,11 @@ fn rect(x: f32, y: f32, width: f32, height: f32, color: Color) -> DisplayItem {
     DisplayItem::Rectangle { x, y, width, height, color }
 }
 
+/// An element whose content is not laid out as its children, or a control that stays in one piece.
+fn is_replaced(tag: &str) -> bool {
+    matches!(tag, "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" | "input" | "select" | "textarea" | "button" | "meter" | "progress")
+}
+
 /// What kind of form control an element is, if any.
 fn control_kind(node: &Node, tag: &str) -> Option<ControlKind> {
     if node.get_attribute("disabled").is_some() {
@@ -648,12 +653,13 @@ fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     }
     for (node, [rx, ry, rw, rh]) in &frag.regions {
         list.add_hit(*node, x + rx, y + ry, *rw, *rh);
+        list.add_inline(*node, x + rx, y + ry, *rw, *rh);
     }
     let reach = match frag.scroll_extent {
         Some(_) => frag.children.iter().map(|c| c.y + c.h).fold(frag.h, f32::max),
         None => frag.h,
     };
-    let mut add = |child: &Frag, list: &mut DisplayList| {
+    let add = |child: &Frag, list: &mut DisplayList| {
         list.within = (y, y + reach);
         flatten(child, x, y, list);
     };
@@ -2424,7 +2430,7 @@ impl<'a> Context<'a> {
                 let own_href = if tag == "a" { node.get_attribute("href") } else { None };
                 let href = own_href.or(href);
                 // Replaced elements are atomic even when `display: inline`.
-                let replaced = matches!(tag.as_str(), "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" | "input" | "select" | "textarea" | "button" | "meter" | "progress");
+                let replaced = is_replaced(&tag);
                 if style.display != Display::Inline || style.float || replaced {
                     let mut laid = self.layout_box(node, &style, width, width, if measure { Sizing::measure() } else { Sizing::fill() }, true);
                     if !measure {
@@ -2923,6 +2929,11 @@ impl<'a> Context<'a> {
     fn item_min_content(&self, node: &Node, style: &Style, parent: &Style) -> f32 {
         match node.node_type() {
             NodeType::Text(_) => self.flex_item(node, style, parent, 0.0, Sizing::measure()).frag.w,
+            // Its content's width, whatever width it is given; a replaced element is its own content.
+            NodeType::Element { .. } if !style.width.is_auto() && !is_replaced(&tag(node)) => {
+                let free = Style { width: Len::Auto, ..style.clone() };
+                self.min_content(node, &free)
+            }
             _ => self.min_content(node, style),
         }
     }
@@ -2956,14 +2967,16 @@ impl<'a> Context<'a> {
                     .or_else(|| definite(s.width, width).map(to_border))
                     .unwrap_or(max)
             };
-            let min = if let Some(min) = definite(s.min_width, width).filter(|m| *m > 0.0) {
-                to_border(min)
-            } else if s.overflow_hidden || definite(s.width, width).is_some() || definite(s.basis, width).is_some() {
-                definite(s.width, width).map(to_border).unwrap_or(0.0).min(base)
-            } else {
-                (self.item_min_content(node, s, style) - margins[1] - margins[3]).min(base)
-            };
             let max_w = definite(s.max_width, width).map(to_border).unwrap_or(f32::INFINITY);
+            let min = if let Some(min) = definite(s.min_width, width) {
+                to_border(min)
+            } else if s.overflow_hidden {
+                0.0
+            } else {
+                // An item gets no narrower than its content, or than its width when that is less.
+                let content = self.item_min_content(node, s, style) - margins[1] - margins[3];
+                definite(s.width, width).map_or(content, |w| content.min(to_border(w))).min(max_w)
+            };
             let base = base.min(max_w);
             sized.push(Item { base: base.max(min), min, max: max_w.max(min), grow: s.grow, shrink: s.shrink, margins, auto });
         }
@@ -4402,6 +4415,14 @@ mod tests {
         assert_eq!(tops.len(), 3, "two parts of the top border and the bottom one: {tops:?}");
         assert_eq!(tops[0].0, 9.0);
         assert!(text_at(&items, "body").1 > text_at(&items, "Title").1 + 19.0);
+    }
+
+    #[test]
+    fn a_flex_item_with_a_width_shrinks_to_its_content() {
+        let (list, _) = laid_out("<div style='display:flex;width:200px'><div id='a' style='width:100%;height:9px'>ab</div><div id='b' style='width:50px;height:9px;flex-shrink:0'></div></div><div style='display:flex;width:60px'><div style='width:90px;min-width:80px;height:7px'></div></div>", "", 400.0);
+        let widths = |height: f32| list.element_boxes().iter().filter(|(_, b)| b[3] == height).map(|(_, b)| b[2]).collect::<Vec<_>>();
+        assert_eq!(widths(9.0), [200.0, 150.0, 50.0]);
+        assert_eq!(widths(7.0), [60.0, 80.0]);
     }
 
     #[test]

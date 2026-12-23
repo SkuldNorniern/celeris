@@ -182,7 +182,7 @@
     function parts(el) {
       var raw = el.getAttribute('href');
       if (raw === null) return { raw: null, record: null };
-      return { raw: raw, record: __celeris_url_parse(raw, location.href) };
+      return { raw: raw, record: __celeris_url_parse(raw, document.baseURI) };
     }
     protos.forEach(function (proto) {
       Object.defineProperty(proto, 'href', {
@@ -300,7 +300,7 @@
   Object.defineProperty(document, 'baseURI', {
     configurable: true,
     get: function () {
-      var base = document.querySelector('base[href]');
+      var base = document.head && document.head.querySelector('base[href]');
       var href = base ? base.getAttribute('href') : '';
       try { return new URL(href, current.href).href; } catch (e) { return current.href; }
     }
@@ -545,7 +545,7 @@
   // window.open: a window name other than _self, _parent and _top opens a new tab (the host
   // is asked for it). The return value is a small stand-in that takes the calls pages make.
   window.open = function (url, target) {
-    var href = url === undefined || url === '' ? 'about:blank' : new URL(String(url), location.href).href;
+    var href = url === undefined || url === '' ? 'about:blank' : new URL(String(url), document.baseURI).href;
     var name = target === undefined ? '_blank' : String(target);
     if (name === '_self' || name === '_parent' || name === '_top') {
       __celeris_navigate(href, false);
@@ -1833,7 +1833,7 @@
     var entry = { kind: 'module', node: 0, url: '', text: '', modules: [], ready: false, sent: false, async: element.async !== false };
     var start;
     if (src) {
-      entry.url = new URL(src, location.href).href;
+      entry.url = new URL(src, document.baseURI).href;
       start = moduleFetch(entry.url);
     } else {
       entry.url = document.URL || location.href;
@@ -1865,7 +1865,7 @@
       insertedFlush();
       return;
     }
-    entry.url = new URL(src, location.href).href;
+    entry.url = new URL(src, document.baseURI).href;
     insertedEnqueue(element, entry);
     fetch(entry.url).then(function (response) {
       if (!response.ok) throw new Error('status ' + response.status);
@@ -1883,7 +1883,7 @@
     var href = element.getAttribute('href');
     if (!href || rel.indexOf('stylesheet') < 0) return;
     var entry = { kind: 'link', node: 0, url: '', text: '', ready: false, sent: false, async: true };
-    entry.url = new URL(href, location.href).href;
+    entry.url = new URL(href, document.baseURI).href;
     insertedEnqueue(element, entry);
     fetch(entry.url).then(function (response) {
       if (!response.ok) throw new Error('status ' + response.status);
@@ -1911,7 +1911,7 @@
       return;
     }
     var url;
-    try { url = new URL(href, location.href).href; } catch (e) { setTimeout(function () { fire(false); }, 0); return; }
+    try { url = new URL(href, document.baseURI).href; } catch (e) { setTimeout(function () { fire(false); }, 0); return; }
     fetch(url).then(function (response) {
       fire(response.ok);
     }, function () {

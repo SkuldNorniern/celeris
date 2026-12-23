@@ -136,9 +136,8 @@ impl fmt::Display for Uri {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}://{}{}{}",
-            self.scheme,
-            self.host,
+            "{}{}{}",
+            self.origin(),
             self.path,
             self.query
                 .as_ref()

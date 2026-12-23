@@ -2,10 +2,10 @@
 //! `sticky`). A layout records which part of the display list each one is; a scroll moves those
 //! parts, so it needs no layout.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
 
-use super::{DisplayItem, DisplayList, transform};
+use super::{DisplayItem, DisplayList, ElementIndex, transform};
 
 /// The insets a sticky box keeps from the top and bottom of what scrolls.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -30,6 +30,7 @@ pub(crate) struct Pin {
     boxes: Range<usize>,
     containers: Range<usize>,
     runs: Range<usize>,
+    inline: Range<usize>,
     /// How far the parts are moved now.
     moved: (f32, f32),
 }
@@ -75,7 +76,7 @@ impl Pin {
 /// Where a pinned box starts in the list, kept until its content is added.
 pub(crate) struct PinStart {
     kind: PinKind,
-    at: [usize; 5],
+    at: [usize; 6],
 }
 
 impl DisplayList {
@@ -100,12 +101,13 @@ impl DisplayList {
             boxes: from[2]..to[2],
             containers: from[3]..to[3],
             runs: from[4]..to[4],
+            inline: from[5]..to[5],
             moved: (0.0, 0.0),
         });
     }
 
-    fn ends(&self) -> [usize; 5] {
-        [self.items.len(), self.hits.len(), self.boxes.len(), self.containers.len(), self.text_runs.len()]
+    fn ends(&self) -> [usize; 6] {
+        [self.items.len(), self.hits.len(), self.boxes.len(), self.containers.len(), self.text_runs.len(), self.inline.len()]
     }
 
     /// Puts items under everything else.
@@ -139,7 +141,7 @@ impl DisplayList {
 
     /// Moves the pinned boxes to their places for the scroll offset in a viewport of `height`,
     /// and their entries of `index` (the box of each element) with them.
-    pub(crate) fn place_pins(&mut self, scroll: (f32, f32), height: f32, index: &mut HashMap<usize, [f32; 4]>) {
+    pub(crate) fn place_pins(&mut self, scroll: (f32, f32), height: f32, index: &mut ElementIndex) {
         let mut pins = std::mem::take(&mut self.pins);
         for pin in &mut pins {
             let to = pin.shift(scroll, height);
@@ -153,7 +155,7 @@ impl DisplayList {
         self.pins = pins;
     }
 
-    fn move_pin(&mut self, pin: &Pin, dx: f32, dy: f32, index: &mut HashMap<usize, [f32; 4]>) {
+    fn move_pin(&mut self, pin: &Pin, dx: f32, dy: f32, index: &mut ElementIndex) {
         // Inside a transformed group the coordinates stay and the group's matrix moves.
         let mut depth = 0;
         for item in &mut self.items[pin.items.clone()] {
@@ -192,13 +194,16 @@ impl DisplayList {
             container.x += dx;
             container.y += dy;
         }
-        let mut seen = HashSet::new();
-        for (node, rect) in &mut self.boxes[pin.boxes.clone()] {
-            rect[0] += dx;
-            rect[1] += dy;
-            if seen.insert(*node) && let Some(rect) = index.get_mut(node) {
+        let parts = [(&mut self.boxes[pin.boxes.clone()], &mut index.boxes), (&mut self.inline[pin.inline.clone()], &mut index.inline)];
+        for (parts, index) in parts {
+            let mut seen = HashSet::new();
+            for (node, rect) in parts {
                 rect[0] += dx;
                 rect[1] += dy;
+                if seen.insert(*node) && let Some(rect) = index.get_mut(node) {
+                    rect[0] += dx;
+                    rect[1] += dy;
+                }
             }
         }
     }

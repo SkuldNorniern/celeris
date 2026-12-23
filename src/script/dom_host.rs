@@ -346,6 +346,7 @@ impl DocumentHost {
         base_url: &str,
         layout: Option<Rc<crate::rendering::LayoutService>>,
     ) -> Self {
+        let base = crate::url::Url::parse(&crate::document_base(&root.borrow(), base_url)).ok();
         let heap = realm.heap_mut();
         // EventTarget <- Node <- CharacterData <- Text / Comment,
         //                     <- Element <- HTMLElement / SVGElement,
@@ -614,7 +615,7 @@ impl DocumentHost {
         }
         Self {
             root,
-            base: crate::url::Url::parse(base_url).ok(),
+            base,
             detached: RefCell::default(),
             node_hints: dom_tree::Hints::default(),
             document,
@@ -1095,7 +1096,7 @@ impl DocumentHost {
                 heap.set_prop(object, "height", Value::Number(f64::from(height)));
                 Ok(Value::Object(object))
             }
-            HAS_BOX => Ok(Value::Bool(self.layout.as_ref().is_some_and(|layout| layout.element_box(id).is_some()))),
+            HAS_BOX => Ok(Value::Bool(self.box_of(id).is_some())),
             EDGES => {
                 let edges = self.layout.as_ref().map(|layout| layout.edges(id).map(|v| v / layout.zoom())).unwrap_or_default();
                 Ok(Value::String(JsStr::from(edges.map(|v| v.to_string()).join(","))))
@@ -1117,7 +1118,7 @@ impl DocumentHost {
             RECT => {
                 // Relative to the viewport, in CSS pixels.
                 let place = |layout: &Rc<crate::rendering::LayoutService>| {
-                    let [x, y, width, height] = layout.element_box(id)?;
+                    let [x, y, width, height] = self.box_of(id)?;
                     let ((left, top), zoom) = (layout.scroll(), layout.zoom());
                     Some([(x - left) / zoom, (y - top) / zoom, width / zoom, height / zoom])
                 };
@@ -1134,6 +1135,12 @@ impl DocumentHost {
             }
             _ => self.node_accessor(id, binding, args, heap),
         }
+    }
+
+    /// The box of an element in page pixels, if the layout has one for it or for what is in it.
+    fn box_of(&self, id: usize) -> Option<[f32; 4]> {
+        let layout = self.layout.as_ref()?;
+        layout.element_box(id).or_else(|| self.with_forest(|forest| forest.get_ref(id).and_then(|node| layout.node_box(node))))
     }
 
     fn move_node(&self, parent: usize, child: usize, before: Option<usize>, heap: &mut Heap) -> Result<(), Value> {
