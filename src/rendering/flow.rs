@@ -3603,6 +3603,9 @@ impl<'a> Context<'a> {
                 l.frag.decoration.clear();
                 self.decorate(&mut l.frag, &cell.style);
             }
+                if let Some(clip) = &mut l.frag.clip {
+                    clip[3] += h - l.frag.h;
+                }
             // The table's baseline is its first row's: a cell on the baseline, else the lowest content edge.
             if cell.row == 0 {
                 if cell.style.vertical_middle {
