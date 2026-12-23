@@ -66,6 +66,9 @@ impl Default for Network {
     }
 }
 
+/// How far the pointer moves with the button held before a press becomes a drag, in pixels.
+const DRAG_START: f32 = 4.0;
+
 pub struct Browser {
     config: BrowserConfig,
     networking: Network,
@@ -76,8 +79,10 @@ pub struct Browser {
     page: Option<Page>,
     viewport: (u32, u32),
     zoom: f32,
-    /// A primary press is held in the page: a drag extends the selection.
-    pressing: bool,
+    /// Where the held primary press began: a drag from it extends the selection.
+    pressing: Option<(f32, f32)>,
+    /// The held press has moved far enough to be a drag, not a click.
+    dragging: bool,
     /// The `<select>` whose popup is open (its node id), until a choice is made.
     select_popup: Option<usize>,
     /// Animations whose start was already reported: (element, animation-name).
@@ -296,7 +301,8 @@ impl Browser {
             page: None,
             viewport: (1280, 800),
             zoom: 1.0,
-            pressing: false,
+            pressing: None,
+            dragging: false,
             select_popup: None,
             motion_animations: std::collections::HashSet::new(),
             motion_transitions: std::collections::HashMap::new(),
@@ -1114,11 +1120,20 @@ impl Browser {
         let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
         self.script.run_host_call(&format!("__celeris_pointer_move({node}, {x}, {y});"));
         // A drag from a press in text extends the selection to the text under the pointer.
-        if self.pressing {
+        if let Some((from_x, from_y)) = self.pressing {
+            if !self.dragging && (x - from_x).hypot(y - from_y) < DRAG_START {
+                return;
+            }
+            self.dragging = true;
             if let Some((text, offset)) = self.hit_text(x, y) {
                 self.script.run_host_call(&format!("__celeris_extend_selection({text}, {offset});"));
             }
         }
+    }
+
+    /// Whether a held press is being dragged, so the selection may have changed with the last move.
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
     }
 
     /// A wheel turn of `(dx, dy)` at `(x, y)`: the element under it gets a wheel event,
@@ -1186,7 +1201,10 @@ impl Browser {
                 self.script.run_host_call(&format!("__celeris_place_caret({text}, {offset}, {clicks});"));
             }
         }
-        self.pressing = !prevented && button == 0;
+        if button == 0 {
+            self.pressing = (!prevented).then_some((x, y));
+            self.dragging = false;
+        }
         PressOutcome { prevented }
     }
 
@@ -1210,6 +1228,10 @@ impl Browser {
     /// [`Browser::pointer_up`] for the given button. Only the primary button clicks; another
     /// button's release sends auxclick instead, and its outcome has no navigation or target.
     pub fn pointer_up_button(&mut self, x: f32, y: f32, button: u8) -> ClickOutcome {
+        if button == 0 {
+            self.pressing = None;
+            self.dragging = false;
+        }
         let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
         let result = self.script.dispatch_pointer_up(node as u32, x, y, button);
         if !result.prevented && result.target != 0 {
@@ -4573,6 +4595,29 @@ window.__log = log;
             matches!(item, rendering::DisplayItem::Rectangle { width, color, .. } if *width == 1.5 && color.rgba() == (0, 0, 0, 255))
         });
         assert!(caret_bar, "a collapsed selection paints a caret bar");
+    }
+
+    #[tokio::test]
+    async fn moving_after_a_click_selects_nothing_and_a_held_drag_selects() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html("<html><body><p id=\"p\">hello world</p></body></html>", "https://example.test/drag").await.unwrap();
+        let (x, y) = center_of(&mut browser, "p");
+        let start = (0..200).map(|i| i as f32).find(|x| browser.hit_text(*x, y).is_some()).unwrap();
+        browser.pointer_down_button(start + 1.0, y, 0);
+        browser.pointer_up_button(start + 1.0, y, 0);
+        browser.pointer_move(start + 60.0, y);
+        assert_eq!(browser.selected_text(), "", "the button is up");
+        browser.pointer_down_button(start + 1.0, y, 0);
+        browser.pointer_move(start + 3.0, y);
+        assert!(!browser.is_dragging(), "a small move is still a click");
+        browser.pointer_move(start + 60.0, y);
+        assert!(browser.is_dragging());
+        browser.pointer_up_button(start + 60.0, y, 0);
+        assert!(!browser.is_dragging());
+        let selected = browser.selected_text();
+        assert!(!selected.is_empty(), "a held drag selects ({x})");
+        browser.pointer_move(start + 5.0, y);
+        assert_eq!(browser.selected_text(), selected, "the selection stays after the release");
     }
 
     #[tokio::test]
