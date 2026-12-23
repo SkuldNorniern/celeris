@@ -1314,10 +1314,14 @@ impl Browser {
             if let Some(cursor) = page.layout.computed_text(node, "cursor") {
                 return cursor;
             }
-            let parent = {
+            let (parent, default) = {
                 let root = page.root.borrow();
-                parent_of(&root, node)
+                (parent_of(&root, node), default_cursor(&root, node))
             };
+            // The browser's own cursors: a link, button or select shows a hand, a text field a bar.
+            if let Some(default) = default {
+                return default.to_string();
+            }
             match parent {
                 Some(parent) => node = parent,
                 None => return "auto".to_string(),
@@ -4987,6 +4991,27 @@ fn first_labelable(node: &dom::Node) -> Option<&dom::Node> {
 
 /// The `<form>` around `id`.
 /// The id of `id`'s parent element in `node`'s tree.
+/// The cursor a control shows when the page does not set one.
+fn default_cursor(root: &dom::Node, id: usize) -> Option<&'static str> {
+    fn find(node: &dom::Node, id: usize) -> Option<&dom::Node> {
+        if node.id() == id {
+            return Some(node);
+        }
+        node.children().iter().find_map(|child| find(child, id))
+    }
+    let node = find(root, id)?;
+    if node.is_element("a") && node.get_attribute("href").is_some() {
+        return Some("pointer");
+    }
+    if node.is_element("button") || node.is_element("select") {
+        return Some("pointer");
+    }
+    if node.is_element("textarea") || (node.is_element("input") && node.get_attribute("type").is_none_or(|t| t == "text")) {
+        return Some("text");
+    }
+    None
+}
+
 fn parent_of(node: &dom::Node, id: usize) -> Option<usize> {
     fn walk(node: &dom::Node, id: usize) -> Option<Option<usize>> {
         if node.children().iter().any(|child| child.id() == id) {
