@@ -2,7 +2,8 @@
 // live here as plain JavaScript; the host fires them by calling
 // __celeris_fire / __celeris_run_timer.
 (function () {
-  var listeners = [];
+  // target -> { type: [entry] }
+  var listeners = new WeakMap();
   var timers = [];
   var nextTimer = 1;
 
@@ -129,33 +130,44 @@
     return element;
   };
 
+  function capturing(options) {
+    return typeof options === 'object' && options !== null ? !!options.capture : !!options;
+  }
+
   function addEventListener(type, listener, options) {
     if (!listener) return;
     type = String(type);
+    var target = this == null ? window : this;
+    var capture = capturing(options);
     // `signal`: an already aborted signal adds nothing, and aborting it later removes the listener.
     var signal = options && typeof options === 'object' ? options.signal : undefined;
-    if (signal) {
-      if (signal.aborted) return;
-      var owner = this;
-      signal.addEventListener('abort', function () { removeEventListener.call(owner, type, listener); });
+    if (signal && signal.aborted) return;
+    var types = listeners.get(target);
+    if (!types) listeners.set(target, types = Object.create(null));
+    var list = types[type] || (types[type] = []);
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].listener === listener && list[i].capture === capture) return;
     }
-    for (var i = 0; i < listeners.length; i++) {
-      var entry = listeners[i];
-      if (entry.target === this && entry.type === type && entry.listener === listener) return;
-    }
-    listeners.push({
-      target: this,
-      type: type,
+    list.push({
       listener: listener,
-      once: !!(options && typeof options === 'object' && options.once)
+      capture: capture,
+      once: !!(options && typeof options === 'object' && options.once),
+      removed: false
     });
+    if (signal) signal.addEventListener('abort', function () { removeEventListener.call(target, type, listener, capture); });
   }
 
-  function removeEventListener(type, listener) {
-    type = String(type);
-    for (var i = listeners.length - 1; i >= 0; i--) {
-      var entry = listeners[i];
-      if (entry.target === this && entry.type === type && entry.listener === listener) listeners.splice(i, 1);
+  function removeEventListener(type, listener, options) {
+    var types = listeners.get(this == null ? window : this);
+    var list = types && types[String(type)];
+    if (!list) return;
+    var capture = capturing(options);
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].listener === listener && list[i].capture === capture) {
+        list[i].removed = true;
+        list.splice(i, 1);
+        return;
+      }
     }
   }
 
@@ -200,6 +212,23 @@
     return attributeHandlers[source];
   }
 
+  function invokeListeners(target, event, capture) {
+    var types = listeners.get(target);
+    var list = types && types[event.type];
+    if (!list || !list.length) return;
+    var current = list.slice();
+    for (var i = 0; i < current.length; i++) {
+      if (event.__stopNow) return;
+      var entry = current[i];
+      if (entry.removed || entry.capture !== capture) continue;
+      if (entry.once) removeEventListener.call(target, event.type, entry.listener, capture);
+      try {
+        if (typeof entry.listener === 'function') entry.listener.call(target, event);
+        else if (entry.listener && typeof entry.listener.handleEvent === 'function') entry.listener.handleEvent(event);
+      } catch (error) { report(error); }
+    }
+  }
+
   function invoke(target, event) {
     event.currentTarget = target;
     var handler = target['on' + event.type];
@@ -209,35 +238,32 @@
         if (handler.call(target, event) === false) event.preventDefault();
       } catch (error) { report(error); }
     }
-    var current = listeners.slice();
-    for (var i = 0; i < current.length; i++) {
-      if (event.__stopNow) return;
-      var entry = current[i];
-      if (entry.target !== target || entry.type !== event.type) continue;
-      if (entry.once) removeEventListener.call(target, entry.type, entry.listener);
-      try {
-        if (typeof entry.listener === 'function') entry.listener.call(target, event);
-        else if (entry.listener && typeof entry.listener.handleEvent === 'function') entry.listener.handleEvent(event);
-      } catch (error) { report(error); }
-    }
+    invokeListeners(target, event, false);
   }
 
+  // Capture runs from the window down, then the target, then bubbling back up.
   function dispatchEvent(event) {
     event.target = this;
     var path = [this];
-    if (event.bubbles) {
-      var node = this;
-      while (node && node !== document && node !== window) {
-        node = node.parentNode;
-        if (node) path.push(node);
-      }
-      if (path[path.length - 1] === document) path.push(window);
+    var node = this;
+    while (node && node !== document && node !== window) {
+      node = node.parentNode;
+      if (node) path.push(node);
     }
-    for (var i = 0; i < path.length; i++) {
+    if (path[path.length - 1] === document) path.push(window);
+    for (var i = path.length - 1; i >= 0 && !event.__stop; i--) {
+      event.eventPhase = i === 0 ? 2 : 1;
+      event.currentTarget = path[i];
+      invokeListeners(path[i], event, true);
+    }
+    for (i = 0; i < path.length && !event.__stop; i++) {
+      if (i > 0 && !event.bubbles) break;
+      event.eventPhase = i === 0 ? 2 : 3;
       invoke(path[i], event);
-      if (event.__stop) break;
     }
+    event.eventPhase = 0;
     event.currentTarget = null;
+    event.__stop = event.__stopNow = false;
     return !event.defaultPrevented;
   }
 
