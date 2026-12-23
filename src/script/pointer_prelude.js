@@ -272,7 +272,7 @@
     }
     if (ctrl && (key === 'c' || key === 'C' || key === 'x' || key === 'X')) {
       var kind = (key === 'c' || key === 'C') ? 'copy' : 'cut';
-      var selected = isFieldElement(target) ? valueOf(target).slice(caretOf(target).start, caretOf(target).end) : (window.__celeris_selection_range && window.__celeris_selection_range() ? window.__celeris_selection_range().toString() : '');
+      var selected = isFieldElement(target) ? valueOf(target).slice(caretOf(target).start, caretOf(target).end) : (window.__celeris_selection_range && window.__celeris_selection_range() ? selectedBlockText(window.__celeris_selection_range()) : '');
       var result = clipboardEvent(kind, target, selected);
       if (!result.prevented) {
         var text = result.text !== undefined ? result.text : selected;
@@ -368,7 +368,43 @@
     }
     window.__celeris_caret_node = range.collapsed ? idOf(range.startContainer) : 0;
     window.__celeris_caret_offset = range.startOffset;
-    window.__celeris_selected_text = range.toString();
+    window.__celeris_selected_text = selectedBlockText(range);
+  }
+  // The selection as copied: block boundaries and <br> become line breaks, as in a browser's copy.
+  function selectedBlockText(range) {
+    var blocks = {address: 1, article: 1, aside: 1, blockquote: 1, dd: 1, div: 1, dl: 1, dt: 1, fieldset: 1, figcaption: 1,
+      figure: 1, footer: 1, form: 1, h1: 1, h2: 1, h3: 1, h4: 1, h5: 1, h6: 1, header: 1, hr: 1, li: 1, main: 1, nav: 1,
+      ol: 1, p: 1, pre: 1, section: 1, table: 1, tr: 1, ul: 1};
+    var out = '';
+    var newline = function () {
+      if (out.length && out.charAt(out.length - 1) !== '\n') out += '\n';
+    };
+    var walk = function (node) {
+      var kids = node.childNodes;
+      for (var i = 0; i < kids.length; i++) {
+        var child = kids[i];
+        if (!range.intersectsNode(child)) continue;
+        if (child.nodeType === 3) {
+          var from = child === range.startContainer ? range.startOffset : 0;
+          var to = child === range.endContainer ? range.endOffset : child.data.length;
+          out += child.data.slice(from, to);
+        } else if (child.nodeType === 1) {
+          var tag = String(child.tagName || '').toLowerCase();
+          if (tag === 'br') {
+            out += '\n';
+            continue;
+          }
+          var block = blocks[tag] === 1;
+          if (block) newline();
+          walk(child);
+          if (block) newline();
+        }
+      }
+    };
+    var root = range.commonAncestorContainer;
+    if (root.nodeType === 3) return root.data.slice(range.startOffset, range.endOffset);
+    walk(root);
+    return out.replace(/\n+$/, '');
   }
   window.__celeris_place_caret = function (node, offset, clicks) {
     var target = node ? document.__celeris_wrap(node) : null;
