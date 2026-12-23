@@ -59,6 +59,17 @@ mod regression_tests {
     use super::*;
 
     #[test]
+    fn long_strings_comments_and_lists_do_not_end_the_sheet_early() {
+        let long = "A".repeat(30_000);
+        let css = format!("@font-face {{ src: url(\"data:font/woff;base64,{long}\") }} .a {{ color: red }} /* {long} */ .b {{ background: url(data:image/png;base64,{long}); width: 1px }} .c {{ content: \"x\" }}");
+        let sheet = CssParser::new(css).parse();
+        assert_eq!(sheet.rules().len(), 4);
+        let frames: String = (0..=200).map(|i| format!("{}% {{ top: {i}px }}", i as f32 / 2.0)).collect();
+        let sheet = CssParser::new(format!("@keyframes k {{ {frames} }} .d {{ color: red }}")).parse();
+        assert_eq!(sheet.rules().len(), 2);
+    }
+
+    #[test]
     fn hex_alpha_colors_use_shared_validation_and_keep_following_declarations() {
         let sheet = CssParser::new("p{color:#0f08;background-color:#11223344} a{color:#fffx;width:12px}".into()).parse();
         let Rule::StyleRule { declarations, .. } = &sheet.rules()[0] else { panic!("style") };
@@ -584,7 +595,7 @@ impl CssParser {
 
         let mut keyframes = Vec::new();
         let mut keyframe_iterations = 0;
-        const MAX_KEYFRAMES: usize = 100; // Prevent excessive keyframes
+        const MAX_KEYFRAMES: usize = 10000; // Prevent excessive keyframes
 
         loop {
             self.consume_whitespace();
@@ -646,33 +657,14 @@ impl CssParser {
     }
 
     fn parse_until_char(&mut self, target: char) -> Option<String> {
-        let mut result = String::new();
-        let start_pos = self.position;
-        let mut iterations = 0;
-        const MAX_LENGTH: usize = 10000; // Prevent excessive memory usage
-
-        while self.peek_char() != target && !self.eof() && result.len() < MAX_LENGTH && iterations < MAX_LENGTH {
-            result.push(self.next_char());
-            iterations += 1;
-
-            // Safety check: if we haven't moved, break to prevent infinite loop
-            if self.position == start_pos && iterations > 0 {
-                log::warn!(target: "css", "parse_until_char: position not advancing, breaking to prevent infinite loop");
-                return None;
-            }
+        let start = self.position;
+        while !self.eof() && self.peek_char() != target {
+            self.next_char();
         }
-
-        if result.len() >= MAX_LENGTH {
-            log::warn!(target: "css", "parse_until_char: exceeded maximum length ({}), stopping", MAX_LENGTH);
+        if self.eof() {
             return None;
         }
-
-        if self.peek_char() != target {
-            // Didn't find the target character
-            return None;
-        }
-
-        Some(result.trim().to_string())
+        Some(self.input.get(start..self.position)?.trim().to_string())
     }
 
     fn skip_to_closing_brace(&mut self) {
@@ -971,7 +963,7 @@ impl CssParser {
             // Multiple values
             let mut values = vec![first_value.clone()];
             let mut iterations = 0;
-            const MAX_VALUES: usize = 100;
+            const MAX_VALUES: usize = 10000;
             
             while !self.eof() && self.peek_char() != '\0' && self.peek_char() != ';' && self.peek_char() != '}' && self.peek_char() != ')' && iterations < MAX_VALUES {
                 iterations += 1;
@@ -1044,10 +1036,7 @@ impl CssParser {
                 // Parse quoted string
                 let quote_char = self.next_char();
                 let mut value = String::new();
-                let mut iterations = 0;
-                const MAX_STRING_ITERATIONS: usize = 10000;
-                
-                while !self.eof() && self.peek_char() != quote_char && iterations < MAX_STRING_ITERATIONS {
+                while !self.eof() && self.peek_char() != quote_char {
                     if self.peek_char() == '\\' && self.position + 1 < self.input.len() {
                         // `\` + 1-6 hex digits (+ one optional space) is a
                         // code point; `\` + newline continues the line;
@@ -1072,7 +1061,6 @@ impl CssParser {
                     } else {
                         value.push(self.next_char());
                     }
-                    iterations += 1;
                 }
                 
                 if self.peek_char() == quote_char {
@@ -1265,10 +1253,7 @@ impl CssParser {
                     self.next_char(); // consume '/'
                     self.next_char(); // consume '*'
                     
-                    let mut iterations = 0;
-                    const MAX_COMMENT_ITERATIONS: usize = 10000;
-                    
-                    while !self.eof() && iterations < MAX_COMMENT_ITERATIONS {
+                    while !self.eof() {
                         if self.peek_char() == '*' && self.position + 1 < self.input.len() {
                             let next = self.input[self.position + 1..].chars().next();
                             if next == Some('/') {
@@ -1278,12 +1263,6 @@ impl CssParser {
                             }
                         }
                         self.next_char();
-                        iterations += 1;
-                    }
-                    
-                    if iterations >= MAX_COMMENT_ITERATIONS {
-                        log::warn!(target: "css", "Comment parsing exceeded maximum iterations, stopping");
-                        break;
                     }
                     continue; // Check for more whitespace/comments
                 }
@@ -1296,27 +1275,11 @@ impl CssParser {
     where
         F: Fn(char) -> bool,
     {
-        let mut result = String::new();
-        let start_pos = self.position;
-        let mut iterations = 0;
-        const MAX_ITERATIONS: usize = 10000; // Prevent infinite loops
-
-        while !self.eof() && test(self.peek_char()) && iterations < MAX_ITERATIONS {
-            result.push(self.next_char());
-            iterations += 1;
-
-            // Safety check: if we haven't moved, break to prevent infinite loop
-            if self.position == start_pos && iterations > 0 {
-                log::warn!(target: "css", "consume_while: position not advancing, breaking to prevent infinite loop");
-                break;
-            }
+        let start = self.position;
+        while !self.eof() && test(self.peek_char()) {
+            self.next_char();
         }
-
-        if iterations >= MAX_ITERATIONS {
-            log::warn!(target: "css", "consume_while: exceeded maximum iterations, stopping");
-        }
-
-        result
+        self.input.get(start..self.position).unwrap_or("").to_string()
     }
 
     fn next_char(&mut self) -> char {
