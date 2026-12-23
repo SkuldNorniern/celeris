@@ -2906,6 +2906,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_percent_width_inside_a_margin_does_not_blow_up_the_content_width() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html("<body style='margin:0'><div style='display:flex;width:800px'><div style='display:flex'><div style='display:flex;margin-left:10px'><a style='display:flex;width:100%'><span style='display:block;width:97px;height:33px'></span></a></div></div><div id='s' style='flex:1 1 auto'>s</div></div></body>", "https://fixture.invalid/").await.unwrap();
+        browser.evaluate_script("console.log(document.getElementById('s').getBoundingClientRect().left)", "t.js").unwrap();
+        assert_eq!(rx.try_iter().last().unwrap().1, "107");
+    }
+
+    #[tokio::test]
     async fn links_work_after_the_page_scripts_were_stopped() {
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         browser.load_html("<body style='margin:0'><a href='next.html' style='display:block;height:50px'><b>go</b></a></body>", "https://fixture.invalid/a/").await.unwrap();

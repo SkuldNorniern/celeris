@@ -25,6 +25,8 @@ use crate::css::style::{Cascade, Pseudo, is_pseudo_key, pseudo_key};
 use crate::dom::{Node, NodeType};
 
 const INFINITE: f32 = 1.0e7;
+/// Room from here up is no limit: `INFINITE`, less the margins and padding on the way in.
+const UNBOUNDED: f32 = 5.0e6;
 /// Space between a list marker and the item's text.
 const MARKER_GAP: f32 = 8.0;
 const PLACEHOLDER: Color = Color::new(117, 117, 117, 255);
@@ -884,13 +886,13 @@ fn shift_contents(frag: &mut Frag, dy: f32) {
 }
 
 fn resolve_edges(edges: &[Len; 4], base: f32) -> [f32; 4] {
-    let base = if base >= INFINITE { 0.0 } else { base };
+    let base = if base >= UNBOUNDED { 0.0 } else { base };
     [edges[0].or_zero(base), edges[1].or_zero(base), edges[2].or_zero(base), edges[3].or_zero(base)]
 }
 
 /// A definite length against `base`, unless it needs an unknown base.
 fn definite(len: Len, base: f32) -> Option<f32> {
-    if base >= INFINITE && len.has_percent() {
+    if base >= UNBOUNDED && len.has_percent() {
         return None;
     }
     len.resolve(base)
@@ -1618,7 +1620,7 @@ impl<'a> Context<'a> {
             let origin = self.origin.get();
             let band = (!measure).then_some((origin.0 + x, origin.1 + y + *cursor + *previous_margin));
             if first_line.get() {
-                self.indent.set(definite(style.text_indent, if width < INFINITE { width } else { 0.0 }).unwrap_or(0.0));
+                self.indent.set(definite(style.text_indent, if width < UNBOUNDED { width } else { 0.0 }).unwrap_or(0.0));
             }
             let (lines, height, used, first) = self.layout_inline(run, style, width, measure, band, owner_id);
             run.clear();
@@ -1859,7 +1861,7 @@ impl<'a> Context<'a> {
                     }).map(|(w, h)| {
                         // Only a view box: as wide as the containing block, like a block image.
                         if css_w.is_none() && css_h.is_none() && attr("width").is_none() && attr("height").is_none() {
-                            let fill = if cb > 0.0 && cb < INFINITE { cb } else { 300.0 };
+                            let fill = if cb > 0.0 && cb < UNBOUNDED { cb } else { 300.0 };
                             (fill, fill * h / w)
                         } else {
                             (w, h)
@@ -2261,7 +2263,7 @@ impl<'a> Context<'a> {
             if first_baseline.is_none() {
                 first_baseline = Some(baseline);
             }
-            let shift_x = line.offset + if measure || width >= INFINITE {
+            let shift_x = line.offset + if measure || width >= UNBOUNDED {
                 0.0
             } else {
                 match parent.align {
@@ -2708,7 +2710,7 @@ impl<'a> Context<'a> {
         }
         items.sort_by_key(|(_, s)| s.order);
         let (col_gap, row_gap) = (style.column_gap, style.row_gap);
-        let finite = !measure && width < INFINITE;
+        let finite = !measure && width < UNBOUNDED;
 
         // Explicit columns, with auto-repeat filled to the container.
         let mut columns: Vec<Track> = style.grid_columns.list.clone();
@@ -2862,20 +2864,20 @@ impl<'a> Context<'a> {
             }
             .max(base);
             // Without a definite width every track takes what it wants.
-            sizes[i] = if width >= INFINITE { limits[i] } else { base };
+            sizes[i] = if width >= UNBOUNDED { limits[i] } else { base };
         }
         // Measured, `fr` tracks keep their proportions: the widest content sets them all.
         if measure {
             let widest = limits.iter().zip(&flex).filter(|(_, f)| **f > 0.0).map(|(limit, f)| limit / f.max(1.0)).fold(0.0, f32::max);
             for i in (0..column_count).filter(|i| flex[*i] > 0.0) {
                 limits[i] = limits[i].max(widest * flex[i]);
-                if width >= INFINITE {
+                if width >= UNBOUNDED {
                     sizes[i] = limits[i];
                 }
             }
         }
         // The room left over is shared by the tracks still below their limit.
-        if width < INFINITE {
+        if width < UNBOUNDED {
             let mut free = width - col_gap * column_count.saturating_sub(1) as f32 - sizes.iter().sum::<f32>();
             loop {
                 let open: Vec<usize> = (0..column_count).filter(|i| sizes[*i] + 0.01 < limits[*i]).collect();
@@ -3174,7 +3176,7 @@ impl<'a> Context<'a> {
             let outer_sum: f32 = line_items.iter().map(|i| i.base + i.margins[1] + i.margins[3]).sum();
             extent = extent.max(outer_sum + gaps);
             let mut sizes: Vec<f32> = line_items.iter().map(|i| i.base).collect();
-            let mut free = if measure || width >= INFINITE { 0.0 } else { width - outer_sum - gaps };
+            let mut free = if measure || width >= UNBOUNDED { 0.0 } else { width - outer_sum - gaps };
             if free > 0.0 {
                 // Grow; an item that reaches its max-width is frozen there and
                 // the rest share what it could not take.
@@ -3247,7 +3249,7 @@ impl<'a> Context<'a> {
             // Main axis: auto margins take free space first.
             let autos: usize = line_items.iter().map(|i| usize::from(i.auto[1]) + usize::from(i.auto[3])).sum();
             // Items too wide for the line hang out of both sides, or of its start.
-            let over = if measure || width >= INFINITE {
+            let over = if measure || width >= UNBOUNDED {
                 0.0
             } else {
                 (width - gaps - laid.iter().map(|l| l.frag.w + l.margin[1] + l.margin[3]).sum::<f32>()).min(0.0)
@@ -3834,7 +3836,7 @@ fn columns(style: &Style, width: f32) -> Option<(usize, f32, f32)> {
         (Some(count), Some(fitting)) => count.min(fitting),
         (count, fitting) => count.or(fitting)?,
     };
-    (width < INFINITE).then(|| (count, ((width - gap * (count as f32 - 1.0)) / count as f32).max(1.0), gap))
+    (width < UNBOUNDED).then(|| (count, ((width - gap * (count as f32 - 1.0)) / count as f32).max(1.0), gap))
 }
 
 /// Whether a box starts its own block formatting context.
