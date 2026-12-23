@@ -631,13 +631,16 @@ impl DocumentHost {
     fn with_forest<R>(&self, work: impl FnOnce(&mut Forest<'_>) -> R) -> R {
         let mut root = self.root.borrow_mut();
         let mut detached = self.detached.borrow_mut();
-        let mut forest = Forest { root: &mut root, detached: &mut detached, hints: &self.node_hints, mutated: false };
+        let mut forest = Forest { root: &mut root, detached: &mut detached, hints: &self.node_hints, mutated: false, layout_touched: false };
         let result = work(&mut forest);
         // Only a forest that handed out a node for mutation can change the layout;
         // queries leave a clean layout alone.
         if forest.mutated {
             self.tree_version.set(self.tree_version.get() + 1);
-            if let Some(layout) = &self.layout {
+            // Writes to detached trees (not yet inserted, or removed) cannot change the layout.
+            if forest.layout_touched
+                && let Some(layout) = &self.layout
+            {
                 layout.mark_dirty();
             }
         }
@@ -1422,6 +1425,17 @@ impl DocumentHost {
 
     /// Sets, or with `None` removes, an attribute.
     fn set_attribute(&self, id: usize, name: &str, value: Option<String>) {
+        // Writing the value an attribute already has changes nothing, so it touches nothing.
+        let unchanged = self.with_forest(|forest| match forest.get_ref(id).map(Node::node_type) {
+            Some(NodeType::Element { attributes, .. }) => match &value {
+                Some(value) => attributes.iter().any(|a| a.name == name && a.value == *value),
+                None => !attributes.iter().any(|a| a.name == name),
+            },
+            _ => true,
+        });
+        if unchanged {
+            return;
+        }
         self.attr_version.set(self.attr_version.get() + 1);
         self.with_forest(|forest| {
             if let Some(node) = forest.get(id)

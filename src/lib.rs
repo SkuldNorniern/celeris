@@ -3252,6 +3252,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn detached_writes_lay_out_once_inserted() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(
+            "<html><body><div id='host'></div></body></html>",
+            "https://example.test/",
+        ).await.unwrap();
+        browser.evaluate_script(
+            "var d = document.createElement('div'); d.setAttribute('style', 'width: 50px; height: 20px');\
+             d.setAttribute('style', 'width: 50px; height: 20px');\
+             var host = document.getElementById('host');\
+             host.appendChild(d);\
+             console.log(d.getBoundingClientRect().width);",
+            "detached.js",
+        ).unwrap();
+        let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert!(lines.contains(&"50".to_string()), "{lines:?}");
+    }
+
+    #[tokio::test]
     async fn declared_styles_follow_class_changes_without_a_layout() {
         let mut browser = super::Browser::new(super::BrowserConfig {
             headless: true, debug: false, enable_javascript: true,
