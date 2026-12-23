@@ -29,6 +29,12 @@ pub fn is_candidate(node: &Node) -> bool {
     }
 }
 
+/// Whether an element is an `<input>` whose value goes its own way once typed or set, leaving
+/// its `value` attribute as it was.
+pub fn keeps_typed_value(node: &Node) -> bool {
+    node.is_element("input") && !matches!(input_type(node).as_str(), "hidden" | "submit" | "reset" | "button" | "image" | "checkbox" | "radio" | "file")
+}
+
 /// The value a control submits as its own: the text of a textarea, the `value` of an input, and
 /// the value of the selected option of a select (the first option when none is marked selected).
 pub fn value_of(node: &Node) -> String {

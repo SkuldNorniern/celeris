@@ -1011,6 +1011,33 @@
   };
 
   // Committed text that did not come through key events, such as a paste.
+  // defaultValue, the value a page wrote, apart from the one typed; and form.reset(), back to it.
+  if (window.HTMLInputElement) {
+    Object.defineProperty(window.HTMLInputElement.prototype, 'defaultValue', {
+      configurable: true, enumerable: true,
+      get: function () { return this.getAttribute('value') || ''; },
+      set: function (value) { this.setAttribute('value', String(value)); }
+    });
+  }
+  ['HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'HTMLButtonElement'].forEach(function (name) {
+    if (!window[name]) return;
+    Object.defineProperty(window[name].prototype, 'form', {
+      configurable: true, enumerable: true,
+      get: function () {
+        var id = this.getAttribute('form');
+        return id ? document.getElementById(id) : this.closest('form');
+      }
+    });
+  });
+  if (window.HTMLFormElement) {
+    window.HTMLFormElement.prototype.reset = function () {
+      if (!this.dispatchEvent(new Event('reset', { bubbles: true, cancelable: true }))) return;
+      Array.prototype.forEach.call(this.elements || [], function (control) {
+        if (control.tagName === 'INPUT' && !/^(checkbox|radio|file|submit|button|reset|image|hidden)$/i.test(control.type)) control.value = control.defaultValue;
+      });
+    };
+  }
+
   // selectionStart, selectionEnd, selectionDirection, setSelectionRange and select on text fields.
   [window.HTMLInputElement, window.HTMLTextAreaElement].forEach(function (ctor) {
     if (!ctor) return;

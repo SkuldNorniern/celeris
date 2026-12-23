@@ -926,6 +926,9 @@ impl Browser {
                     true
                 }
                 Some(element) => {
+                    if forms::keeps_typed_value(element) {
+                        page.layout.field_defaults.borrow_mut().entry(node).or_insert_with(|| element.get_attribute("value").map(str::to_string));
+                    }
                     element.set_attribute("value", value);
                     true
                 }
@@ -3466,6 +3469,25 @@ window.addEventListener('mousemove', function (e) { console.log('mouse ' + e.cli
         let requests = without_favicon(browser.take_page_requests());
         assert!(matches!(requests.as_slice(), [super::PageRequest::Navigate { url, replace: false }]
             if url == "https://fixture.invalid/search?q=rust+%EB%B8%8C%EB%9D%BC%EC%9A%B0%EC%A0%80&safe=1&lang=ko&go=Find"), "{requests:?}");
+    }
+
+    #[cfg(feature = "liora")]
+    #[tokio::test]
+    async fn a_typed_value_outlives_what_the_page_writes_in_the_attribute() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let html = "<html><body><form><input id='f' value='first'></form><script>window.f = document.getElementById('f');\
+            function say() { console.log(f.value + '|' + f.defaultValue + '|' + f.getAttribute('value')); }\
+            f.defaultValue = 'second'; say(); f.addEventListener('input', function () { say(); f.defaultValue = ''; say(); f.form.reset(); say(); });</script></body></html>";
+        let (frame, _) = browser.load_html(html, "https://fixture.invalid/page").await.unwrap();
+        let field = frame.items().iter().find_map(|item| match item {
+            crate::rendering::DisplayItem::Control { node, .. } => Some(*node),
+            _ => None,
+        }).expect("field");
+        browser.set_control_value(field, "typed");
+        let said: Vec<String> = rx.try_iter().map(|(_, text)| text).collect();
+        assert_eq!(said, ["second|second|second", "typed|second|second", "typed||", "||"]);
     }
 
     #[tokio::test]

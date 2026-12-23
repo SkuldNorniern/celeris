@@ -544,6 +544,10 @@ pub struct LayoutService {
     /// The horizontal scroll of each text field, kept between layouts.
     field_scrolls: std::cell::RefCell<HashMap<usize, f32>>,
     kept: std::cell::RefCell<flow::Kept>,
+    /// The `value` attribute of each text field whose value was typed or set by script. From then
+    /// on the element's attribute holds that value, which is what is painted, and the page's own
+    /// attribute lives here: writing it no longer changes what the field shows.
+    pub(crate) field_defaults: std::cell::RefCell<HashMap<usize, Option<String>>>,
     /// The page's own sheets, in document order.
     sheets: std::cell::RefCell<Vec<SheetEntry>>,
     /// The text of the stylesheet links inserted after load, by element.
@@ -647,6 +651,7 @@ impl LayoutService {
             unselectable: Default::default(),
             field_scrolls: std::cell::RefCell::new(HashMap::new()),
             kept: Default::default(),
+            field_defaults: Default::default(),
             sheets: std::cell::RefCell::new(Vec::new()),
             link_texts: std::cell::RefCell::new(std::collections::HashMap::new()),
             image_changes: std::cell::RefCell::new(Vec::new()),

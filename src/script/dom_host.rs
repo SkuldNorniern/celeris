@@ -1400,7 +1400,11 @@ impl DocumentHost {
                 if attribute == "value" && self.is_textarea(id) {
                     return self.set_textarea_value(id, args, heap);
                 }
-                self.set_attribute(id, attribute, Some(string_argument(args, 0)?));
+                let value = string_argument(args, 0)?;
+                if attribute == "value" {
+                    self.keep_default(id);
+                }
+                self.set_attribute(id, attribute, Some(value));
                 Ok(Value::Undefined)
             }
             SELECT_VALUE_GET => {
@@ -1535,6 +1539,18 @@ impl DocumentHost {
     }
 
     /// Whether the node is a `<textarea>`.
+    /// Sets a text field's `value` attribute aside before its value is set.
+    fn keep_default(&self, id: usize) {
+        let Some(layout) = &self.layout else { return };
+        let default = self.with_forest(|forest| {
+            let node = forest.get_ref(id)?;
+            crate::forms::keeps_typed_value(node).then(|| node.get_attribute("value").map(str::to_string))
+        });
+        if let Some(default) = default {
+            layout.field_defaults.borrow_mut().entry(id).or_insert(default);
+        }
+    }
+
     fn is_textarea(&self, id: usize) -> bool {
         self.with_forest(|f| f.get_ref(id).and_then(|n| n.tag_name()).is_some_and(|tag| tag.eq_ignore_ascii_case("textarea")))
     }
@@ -1599,6 +1615,24 @@ impl DocumentHost {
             Err(()) => return Err(type_error("Element no longer belongs to this document")),
             Ok(false) => return Err(type_error("Illegal invocation")),
             Ok(true) => {}
+        }
+        // A field whose value was typed or set shows that, whatever its attribute says.
+        if name == "value"
+            && let Some(layout) = &self.layout
+            && let Some(default) = layout.field_defaults.borrow_mut().get_mut(&id)
+        {
+            return Ok(match binding {
+                GET_ATTRIBUTE => default.clone().map_or(Value::Null, |s| Value::String(s.into())),
+                HAS_ATTRIBUTE => Value::Bool(default.is_some()),
+                SET_ATTRIBUTE => {
+                    *default = Some(string_argument(args, 1)?);
+                    Value::Undefined
+                }
+                _ => {
+                    *default = None;
+                    Value::Undefined
+                }
+            });
         }
         match binding {
             GET_ATTRIBUTE => Ok(self.attribute(id, &name).map(|s| Value::String(s.into())).unwrap_or(Value::Null)),
