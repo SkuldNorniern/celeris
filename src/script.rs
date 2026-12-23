@@ -428,6 +428,7 @@ mod liora_engine {
     }
 
     fn page_realm() -> Realm {
+        liora::runtime::zone::use_system();
         let mut realm = Realm::new();
         // A page may allocate up to 2 GB before its script is stopped (liora reports OOM first).
         realm.set_heap_limit(Some(2048 << 20));
