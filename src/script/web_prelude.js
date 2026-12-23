@@ -718,8 +718,14 @@
         return computedValue(element, name);
       }
     };
+    // Each property is read when the page asks for it: building every value up front cost a
+    // walk up the ancestors per property on each getComputedStyle call.
     COMPUTED_KEYS.forEach(function (dashed) {
-      style[camel(dashed)] = style.getPropertyValue(dashed);
+      Object.defineProperty(style, camel(dashed), {
+        get: function () { return style.getPropertyValue(dashed); },
+        enumerable: true,
+        configurable: true
+      });
     });
     return style;
   };
