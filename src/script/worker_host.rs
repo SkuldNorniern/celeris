@@ -468,7 +468,7 @@ mod tests {
 
     #[test]
     fn error_events_carry_name_and_message() {
-        assert_eq!(error_message("data:x: uncaught exception: Error: boom (at 1:11, near `x`) (JSINA-RUN-002)"), "Error: boom");
+        assert_eq!(error_message("data:x: uncaught exception: Error: boom (at 1:11, near `x`) (LIORA-RUN-002)"), "Error: boom");
         assert_eq!(error_message("plain failure"), "plain failure");
     }
 }
