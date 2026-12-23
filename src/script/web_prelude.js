@@ -774,6 +774,7 @@
   function ruleText(rule) {
     if (rule.type === 4) return '@media ' + rule.conditionText + ' { ' + rule.cssRules.map(ruleText).join(' ') + ' }';
     if (rule.type === 12) return '@supports ' + rule.conditionText + ' { ' + rule.cssRules.map(ruleText).join(' ') + ' }';
+    if (rule.type === 100) return '@layer ' + (rule.conditionText ? rule.conditionText + ' ' : '') + '{ ' + rule.cssRules.map(ruleText).join(' ') + ' }';
     if (rule.type === 1) return rule.selectorText + ' { ' + declarationsText(rule.declarations) + ' }';
     return '';
   }
@@ -859,7 +860,24 @@
   });
   window.CSSMediaRule = CSSMediaRule;
 
+  function CSSLayerBlockRule(rule, sheet) {
+    this.__rule = rule;
+    this.__sheet = sheet;
+    this.cssRules = rule.cssRules.map(function (inner) { return wrapRule(inner, sheet); });
+  }
+  CSSLayerBlockRule.prototype.type = 0;
+  Object.defineProperty(CSSLayerBlockRule.prototype, 'name', {
+    get: function () { return this.__rule.conditionText; },
+    configurable: true, enumerable: true
+  });
+  Object.defineProperty(CSSLayerBlockRule.prototype, 'cssText', {
+    get: function () { return ruleText(this.__rule); },
+    configurable: true, enumerable: true
+  });
+  window.CSSLayerBlockRule = CSSLayerBlockRule;
+
   function wrapRule(rule, sheet) {
+    if (rule.type === 100) return new CSSLayerBlockRule(rule, sheet);
     if (rule.type === 1) return new CSSStyleRule(rule, sheet);
     if (rule.type === 4 || rule.type === 12) return new CSSMediaRule(rule, sheet);
     return { type: 0, cssText: '' };
@@ -2349,10 +2367,12 @@
     ['Path2D', null], ['OffscreenCanvas', 'EventTarget'], ['ImageBitmap', null], ['AudioContext', 'EventTarget'],
     ['MediaSource', 'EventTarget'], ['MediaStream', 'EventTarget'], ['RTCPeerConnection', 'EventTarget'],
     ['PerformanceEntry', null], ['PerformanceNavigationTiming', 'PerformanceEntry'], ['MessagePort', 'EventTarget'],
-    ['ServiceWorkerRegistration', 'EventTarget']
+    ['ServiceWorkerRegistration', 'EventTarget'], ['DOMStringMap', null]
   ].forEach(function (pair) {
     define(window, pair[0], illegalInterface(pair[0], pair[1]));
   });
+  // No media can be fed from script yet, so no type is supported.
+  window.MediaSource.isTypeSupported = function isTypeSupported() { return false; };
   function elementConstructor(name, tag) {
     var ctor = function (first) {
       var element = document.createElement(tag);
@@ -2825,13 +2845,13 @@
     get: function () {
       var element = this;
       if (!element.__celerisDataset) {
-        var target = {};
+        var target = Object.create(window.DOMStringMap.prototype);
         if (hasProxy) {
           Object.defineProperty(element, '__celerisDataset', {
             value: new Proxy(target, {
               get: function (_, key) {
-                if (typeof key !== 'string') return undefined;
-                return element.hasAttribute(toAttribute(key)) ? element.getAttribute(toAttribute(key)) : undefined;
+                if (typeof key === 'string' && element.hasAttribute(toAttribute(key))) return element.getAttribute(toAttribute(key));
+                return target[key];
               },
               set: function (_, key, value) {
                 element.setAttribute(toAttribute(key), String(value));

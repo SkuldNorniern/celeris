@@ -164,7 +164,7 @@ impl Default for Declaration {
 
 /// The rules as JSON for the page's CSSOM: each is `{"type", "selectorText",
 /// "declarations": [[name, value]...]}` for a style rule, or `{"type",
-/// "conditionText", "cssRules"}` for `@media` and `@supports`; other rules are
+/// "conditionText", "cssRules"}` for `@media`, `@supports` and `@layer`; other rules are
 /// `{"type": 0}`.
 pub fn rules_json(rules: &[Rule]) -> String {
     let items: Vec<String> = rules.iter().map(rule_json).collect();
@@ -183,6 +183,8 @@ fn rule_json(rule: &Rule) -> String {
         }
         Rule::AtRule(AtRule::Media { condition, rules }) => nested_json(4, condition, rules),
         Rule::AtRule(AtRule::Supports { condition, rules }) => nested_json(12, condition, rules),
+        // `CSSRule.type` has no number for a layer; script reads 0.
+        Rule::AtRule(AtRule::Layer { name, rules }) => nested_json(100, name, rules),
         _ => "{\"type\":0}".to_string(),
     }
 }

@@ -3760,6 +3760,24 @@ window.addEventListener('mousemove', function (e) { console.log('mouse ' + e.cli
     }
 
     #[tokio::test]
+    async fn dataset_and_layer_rules_have_their_interfaces() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html("<html><head><style>@layer base { p { color: red } }</style></head><body data-a='1'></body></html>", "https://example.test/").await.unwrap();
+        browser.evaluate_script(
+            "var d = document.body.dataset; console.log([d instanceof DOMStringMap, d.a, d.b === undefined, Object.keys(d).join()].join(' '));\
+             var r = document.styleSheets[0].cssRules[0];\
+             console.log([r instanceof CSSLayerBlockRule, r.name, r.type, r.cssRules.length, MediaSource.isTypeSupported('video/mp4')].join(' '));",
+            "interfaces.js",
+        ).unwrap();
+        let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert_eq!(lines, ["true 1 true a", "true base 0 1 false"]);
+    }
+
+    #[tokio::test]
     async fn node_interfaces_construct() {
         let mut browser = super::Browser::new(super::BrowserConfig {
             headless: true, debug: false, enable_javascript: true,
