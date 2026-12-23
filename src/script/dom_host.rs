@@ -927,7 +927,7 @@ impl DocumentHost {
             }
             CREATE_ELEMENT => {
                 let tag = string_argument(args, 0)?.to_ascii_lowercase();
-                if tag.is_empty() || !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':') {
+                if !valid_element_name(&tag) {
                     return Err(dom_exception(heap, "InvalidCharacterError", "Invalid tag name", 5));
                 }
                 let node = element_node(&tag);
@@ -1831,6 +1831,12 @@ fn dom_exception(heap: &mut Heap, name: &str, message: &str, code: i32) -> Value
     heap.set_prop(object, "message", Value::String(message.into()));
     heap.set_prop(object, "code", Value::Int(code));
     Value::Object(object)
+}
+
+/// A name `createElement` accepts: what the HTML parser could have made.
+fn valid_element_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == ':' || c == '_' || !c.is_ascii())
+        && !name.contains(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>' | '\0'))
 }
 
 fn string_value(value: &Value) -> Result<String, Value> {
