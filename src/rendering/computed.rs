@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::Color;
+use super::background::{Extent, Fit, Layers, Line, Picture, Shadow, Size, Stop};
 use crate::css::{Declaration, Unit, Value};
 use crate::dom::Node;
 
@@ -189,7 +190,20 @@ pub struct Style {
     pub padding: [Len; 4],
     pub border: [f32; 4],
     pub border_color: [Color; 4],
-    pub radius: f32,
+    /// Corner radii: top left, top right, bottom right, bottom left.
+    pub radii: [Len; 4],
+    /// Background pictures (images and gradients), if any.
+    pub layers: Option<Rc<Layers>>,
+    /// `background-clip: text`: the picture only shows through the text.
+    pub clip_text: bool,
+    pub shadows: Vec<Shadow>,
+    /// `object-fit` and `object-position`.
+    pub fit: Fit,
+    pub fit_position: [Len; 2],
+    /// `aspect-ratio`, as width / height.
+    pub aspect_ratio: Option<f32>,
+    /// How far the text sits above its line's baseline (`vertical-align`), in pixels.
+    pub rise: f32,
     pub background: Option<Color>,
     pub background_image: Option<String>,
     /// `mask-image: url(...)`: the box shows the image's shape in its background colour.
@@ -289,7 +303,14 @@ impl Style {
             padding: [Len::ZERO; 4],
             border: [0.0; 4],
             border_color: [Color::new(0, 0, 0, 255); 4],
-            radius: 0.0,
+            radii: [Len::ZERO; 4],
+            layers: None,
+            clip_text: false,
+            shadows: Vec::new(),
+            fit: Fit::Fill,
+            fit_position: [Len::Fixed { px: 0.0, pct: 50.0 }; 2],
+            aspect_ratio: None,
+            rise: 0.0,
             background: None,
             background_image: None,
             mask_image: None,
@@ -361,6 +382,7 @@ impl Style {
             list_style: self.list_style,
             uppercase: self.uppercase,
             visible: self.visible,
+            rise: self.rise,
             no_pointer: self.no_pointer,
             vars: Rc::clone(&self.vars),
             ..Style::initial()
@@ -413,7 +435,7 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
     if appearance_none && matches!(tag.as_str(), "input" | "button" | "select" | "textarea") {
         style.background = None;
         style.border = [0.0; 4];
-        style.radius = 0.0;
+        style.radii = [Len::ZERO; 4];
     }
     style.appearance_none = appearance_none;
     // Custom properties first: they may be used by any other declaration.
@@ -444,7 +466,234 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
     if node.get_attribute("hidden").is_some() && !own.iter().any(|d| d.property.eq_ignore_ascii_case("display")) {
         style.display = Display::None;
     }
+    if style.display != Display::Inline {
+        style.rise = 0.0;
+    }
+    if style.clip_text {
+        // Text cannot be filled with a picture: it takes the gradient's first colour.
+        let first = style.layers.take().and_then(|layers| layers.pictures.iter().find_map(|picture| match picture {
+            Picture::Linear { stops, .. } | Picture::Radial { stops, .. } => stops.first().map(|stop| stop.color),
+            _ => None,
+        }));
+        if let Some(color) = first.or(style.background).filter(|_| style.color.a == 0) {
+            style.color = color;
+        }
+        style.background = None;
+        style.background_image = None;
+    }
     style
+}
+
+/// Splits a value at its top-level commas.
+fn comma_groups(value: &Value) -> Vec<Vec<&Value>> {
+    parts(value).split(|v| matches!(v, Value::Keyword(k) if k == ",")).map(<[&Value]>::to_vec).collect()
+}
+
+/// One `background-image` layer.
+fn picture(value: &Value, current: Color, font: f32, viewport: Viewport) -> Option<Picture> {
+    let (name, args) = match value {
+        Value::Function(name, args) => (name.to_ascii_lowercase(), args),
+        Value::Keyword(k) if k.eq_ignore_ascii_case("none") => return Some(Picture::None),
+        _ => return None,
+    };
+    if name == "url" {
+        return match args.first() {
+            Some(Value::String(url)) if !url.is_empty() => Some(Picture::Url(url.clone())),
+            _ => None,
+        };
+    }
+    let args: Vec<&Value> = args
+        .iter()
+        .flat_map(|a| match a {
+            Value::Multiple(values) => values.iter().collect::<Vec<_>>(),
+            other => vec![other],
+        })
+        .filter(|a| !matches!(a, Value::Keyword(k) if k == ","))
+        .collect();
+    if name == "image-set" || name == "-webkit-image-set" {
+        return args.iter().find_map(|a| match a {
+            Value::String(url) => Some(Picture::Url(url.clone())),
+            other => picture(other, current, font, viewport),
+        });
+    }
+    let first = args.iter().position(|a| color(a, current).is_some())?;
+    let (setup, colors) = args.split_at(first);
+    let mut stops: Vec<Stop> = Vec::new();
+    let mut placed = false;
+    for arg in colors {
+        if let Some(c) = color(arg, current) {
+            stops.push(Stop { color: c, at: None });
+            placed = false;
+        } else if let Some(at) = length(arg, font, viewport).filter(|l| !l.is_auto())
+            && let Some(last) = stops.last_mut()
+        {
+            // A second place on one colour is a second stop of it.
+            if placed {
+                let color = last.color;
+                stops.push(Stop { color, at: Some(at) });
+            } else {
+                last.at = Some(at);
+                placed = true;
+            }
+        }
+    }
+    let repeating = name.contains("repeating-");
+    let words: Vec<String> = setup.iter().filter_map(|v| keyword(v)).collect();
+    let has = |w: &str| words.iter().any(|x| x == w);
+    if name.ends_with("linear-gradient") {
+        let towards = |plus: &str, minus: &str| f32::from(has(plus)) - f32::from(has(minus));
+        let line = if let Some(a) = setup.iter().find_map(|v| angle(v)) {
+            // The prefixed form counts anticlockwise from "to right".
+            Line::Angle(if name.starts_with('-') { std::f32::consts::FRAC_PI_2 - a } else { a })
+        } else {
+            match (towards("right", "left"), towards("bottom", "top")) {
+                (0.0, 0.0) => Line::Corner(0.0, 1.0),
+                // The prefixed form names where the line starts.
+                (x, y) if name.starts_with('-') && !has("to") => Line::Corner(-x, -y),
+                (x, y) => Line::Corner(x, y),
+            }
+        };
+        return Some(Picture::Linear { line, stops, repeating });
+    }
+    if !name.ends_with("radial-gradient") {
+        return None;
+    }
+    let split = words.iter().any(|w| w == "at").then(|| setup.iter().position(|v| keyword(v).as_deref() == Some("at"))).flatten().unwrap_or(setup.len());
+    let (shape, at) = setup.split_at(split);
+    let sizes: Vec<Len> = shape.iter().filter_map(|v| length(v, font, viewport)).filter(|l| !l.is_auto()).collect();
+    let extent = match sizes.as_slice() {
+        [r] => Extent::Size(*r, *r),
+        [rx, ry, ..] => Extent::Size(*rx, *ry),
+        [] if has("closest-side") => Extent::ClosestSide,
+        [] if has("farthest-side") => Extent::FarthestSide,
+        [] if has("closest-corner") => Extent::ClosestCorner,
+        [] => Extent::FarthestCorner,
+    };
+    let at = position(at.get(1..).unwrap_or(&[]), font, viewport).unwrap_or([Len::Fixed { px: 0.0, pct: 50.0 }; 2]);
+    Some(Picture::Radial { circle: has("circle") || sizes.len() == 1, extent, at, stops, repeating })
+}
+
+/// A `background-position` / `object-position` value: one to four parts.
+fn position(values: &[&Value], font: f32, viewport: Viewport) -> Option<[Len; 2]> {
+    let percent = |pct: f32| Len::Fixed { px: 0.0, pct };
+    let mut axes: [Option<Len>; 2] = [None, None];
+    let mut pending_center = 0;
+    // The last edge word: an offset after it moves inwards from that edge.
+    let mut edge: Option<(usize, bool)> = None;
+    for value in values {
+        match keyword(value).as_deref() {
+            Some("center") => {
+                pending_center += 1;
+                edge = None;
+            }
+            Some(word @ ("left" | "right" | "top" | "bottom")) => {
+                let axis = usize::from(matches!(word, "top" | "bottom"));
+                let far = matches!(word, "right" | "bottom");
+                axes[axis] = Some(percent(if far { 100.0 } else { 0.0 }));
+                edge = Some((axis, far));
+            }
+            _ => {
+                let offset = length(value, font, viewport).filter(|l| !l.is_auto())?;
+                let Len::Fixed { px, pct } = offset else { return None };
+                match edge.take() {
+                    // `right 10px` is an offset from the edge, `left 20%` in a pair is the other axis.
+                    Some((axis, far)) if values.len() > 2 => axes[axis] = Some(if far { Len::Fixed { px: -px, pct: 100.0 - pct } } else { offset }),
+                    _ if axes[0].is_none() && pending_center == 0 => axes[0] = Some(offset),
+                    _ => axes[1] = Some(offset),
+                }
+            }
+        }
+    }
+    (!values.is_empty()).then(|| axes.map(|a| a.unwrap_or(percent(50.0))))
+}
+
+fn background_size(values: &[&Value], font: f32, viewport: Viewport) -> Option<Size> {
+    match values.first().and_then(|v| keyword(v)).as_deref() {
+        Some("cover") => Some(Size::Cover),
+        Some("contain") => Some(Size::Contain),
+        _ => {
+            let w = values.first().and_then(|v| length(v, font, viewport))?;
+            Some(Size::Lengths(w, values.get(1).and_then(|v| length(v, font, viewport)).unwrap_or(Len::Auto)))
+        }
+    }
+}
+
+fn background_repeat(values: &[&Value]) -> Option<[bool; 2]> {
+    let words: Vec<String> = values.iter().filter_map(|v| keyword(v)).collect();
+    let one = |w: &str| match w {
+        "repeat" | "round" | "space" => Some(true),
+        "no-repeat" => Some(false),
+        _ => None,
+    };
+    match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["repeat-x"] => Some([true, false]),
+        ["repeat-y"] => Some([false, true]),
+        [a] => one(a).map(|a| [a, a]),
+        [a, b] => Some([one(a)?, one(b)?]),
+        _ => None,
+    }
+}
+
+/// The picture layers of a `background` shorthand.
+fn background_layers(value: &Value, current: Color, font: f32, viewport: Viewport) -> Option<Layers> {
+    let mut layers = Layers::default();
+    for group in comma_groups(value) {
+        let mut shown = Picture::None;
+        let mut repeat: Vec<&Value> = Vec::new();
+        let mut place: Vec<&Value> = Vec::new();
+        let mut size: Vec<&Value> = Vec::new();
+        let mut after_slash = false;
+        for part in group {
+            if let Some(p) = picture(part, current, font, viewport) {
+                shown = p;
+                continue;
+            }
+            match keyword(part).as_deref() {
+                Some("/") => after_slash = true,
+                Some("repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "round" | "space") => {
+                    repeat.push(part);
+                    after_slash = false;
+                }
+                Some("scroll" | "fixed" | "local" | "border-box" | "padding-box" | "content-box" | "text") => after_slash = false,
+                Some("left" | "right" | "top" | "bottom" | "center") => place.push(part),
+                Some("cover" | "contain") => size.push(part),
+                _ if color(part, current).is_none() && length(part, font, viewport).is_some() => {
+                    if after_slash { size.push(part) } else { place.push(part) }
+                }
+                _ => {}
+            }
+        }
+        layers.pictures.push(shown);
+        layers.repeats.push(background_repeat(&repeat).unwrap_or([true; 2]));
+        layers.positions.push(position(&place, font, viewport).unwrap_or([Len::ZERO; 2]));
+        layers.sizes.push(background_size(&size, font, viewport).unwrap_or(Size::AUTO));
+    }
+    layers.pictures.iter().any(|p| *p != Picture::None).then_some(layers)
+}
+
+/// The shadows of `box-shadow`, topmost first.
+fn box_shadows(value: &Value, current: Color, font: f32, viewport: Viewport) -> Vec<Shadow> {
+    let mut out = Vec::new();
+    for group in comma_groups(value) {
+        let mut lengths = Vec::new();
+        let mut shade = None;
+        let mut inset = false;
+        for part in group {
+            if keyword(part).as_deref() == Some("inset") {
+                inset = true;
+            } else if let Some(c) = color(part, current) {
+                shade = Some(c);
+            } else if let Some(px) = length(part, font, viewport).and_then(|l| l.resolve(0.0)) {
+                lengths.push(px);
+            }
+        }
+        let shade = shade.unwrap_or(current);
+        if lengths.len() >= 2 && shade.a > 0 {
+            let at = |i: usize| lengths.get(i).copied().unwrap_or(0.0);
+            out.push(Shadow { x: at(0), y: at(1), blur: at(2).max(0.0), spread: at(3), color: shade, inset });
+        }
+    }
+    out
 }
 
 /// One function of a `transform` list, as a 2D operation (3D functions are flattened: `translateZ`
@@ -1304,7 +1553,14 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
         "s" | "del" | "strike" => style.strike = true,
         "small" => style.font_size = parent.font_size * 0.83,
         "big" => style.font_size = parent.font_size * 1.2,
-        "sub" | "sup" => style.font_size = parent.font_size * 0.83,
+        "sub" | "sup" => {
+            style.font_size = parent.font_size * 0.83;
+            style.rise += if tag == "sup" { parent.font_size / 3.0 + 1.0 } else { -(parent.font_size / 5.0 + 1.0) };
+        }
+        "mark" => {
+            style.background = Some(Color::new(255, 255, 0, 255));
+            style.color = Color::new(0, 0, 0, 255);
+        }
         "center" => style.align = Align::Center,
         "a" if node.get_attribute("href").is_some() => {
             style.color = Color::new(0, 0, 238, 255);
@@ -1338,7 +1594,7 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
         let control_border = Color::new(118, 118, 118, 255);
         style.border = [1.0; 4];
         style.border_color = [control_border; 4];
-        style.radius = 2.0;
+        style.radii = [Len::px(2.0); 4];
         let is_button = tag == "button" || matches!(kind.as_str(), "submit" | "button" | "reset" | "image") || tag == "select";
         if is_button {
             style.padding = [Len::px(1.0), Len::px(6.0), Len::px(1.0), Len::px(6.0)];
@@ -1348,7 +1604,7 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
             style.border = [1.0; 4];
             style.margin = [Len::px(3.0), Len::px(3.0), Len::px(3.0), Len::px(4.0)];
             style.background = Some(Color::new(255, 255, 255, 255));
-            style.radius = if kind == "radio" { 7.0 } else { 2.0 };
+            style.radii = [Len::px(if kind == "radio" { 7.0 } else { 2.0 }); 4];
         } else {
             style.padding = [Len::px(1.0), Len::px(2.0), Len::px(1.0), Len::px(2.0)];
             style.background = Some(Color::new(255, 255, 255, 255));
@@ -1366,7 +1622,7 @@ fn presentational_hints(tag: &str, node: &Node, style: &mut Style, parent: &Styl
         }
         value.trim_end_matches("px").parse().ok().map(Len::px)
     };
-    if matches!(tag, "table" | "td" | "th" | "col" | "hr" | "div" | "iframe" | "object" | "embed" | "video" | "canvas") {
+    if matches!(tag, "table" | "td" | "th" | "col" | "hr" | "div" | "iframe" | "object" | "embed" | "video" | "canvas" | "img" | "svg") {
         if let Some(w) = attr("width").and_then(dimension) {
             style.width = w;
         }
@@ -1747,10 +2003,76 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                 style.border[i] = 3.0;
             }
         }
-        "border-radius" => {
-            if let Some(r) = parts(value).first().and_then(|v| len(v)) {
-                style.radius = r.or_zero(0.0);
+        "border-radius" | "-webkit-border-radius" => {
+            // Only the horizontal radii of an elliptical `a / b` are used.
+            let values: Vec<Len> = parts(value).iter().take_while(|v| keyword(v).as_deref() != Some("/")).filter_map(|v| len(v)).collect();
+            if let Some(r) = edges4(&values) {
+                style.radii = r;
             }
+        }
+        "border-top-left-radius" | "border-start-start-radius" | "border-top-right-radius" | "border-start-end-radius" | "border-bottom-right-radius"
+        | "border-end-end-radius" | "border-bottom-left-radius" | "border-end-start-radius" => {
+            let corner = match property {
+                "border-top-left-radius" | "border-start-start-radius" => 0,
+                "border-top-right-radius" | "border-start-end-radius" => 1,
+                "border-bottom-right-radius" | "border-end-end-radius" => 2,
+                _ => 3,
+            };
+            if let Some(r) = parts(value).first().and_then(|v| len(v)) {
+                style.radii[corner] = r;
+            }
+        }
+        "box-shadow" | "-webkit-box-shadow" => style.shadows = box_shadows(value, style.color, font, viewport),
+        "object-fit" => {
+            style.fit = match k.as_deref() {
+                Some("contain") => Fit::Contain,
+                Some("cover") => Fit::Cover,
+                Some("none") => Fit::None,
+                Some("scale-down") => Fit::ScaleDown,
+                _ => Fit::Fill,
+            }
+        }
+        "object-position" => {
+            if let Some(p) = position(&parts(value), font, viewport) {
+                style.fit_position = p;
+            }
+        }
+        "aspect-ratio" => {
+            let numbers: Vec<f32> = parts(value).iter().filter_map(|v| number(v)).collect();
+            style.aspect_ratio = match numbers.as_slice() {
+                [w] if *w > 0.0 => Some(*w),
+                [w, h, ..] if *w > 0.0 && *h > 0.0 => Some(w / h),
+                _ => None,
+            };
+        }
+        "background-clip" | "-webkit-background-clip" => style.clip_text = parts(value).iter().any(|v| keyword(v).as_deref() == Some("text")),
+        "-webkit-text-fill-color" => {
+            if let Some(c) = color(value, style.color) {
+                style.color = c;
+            }
+        }
+        "background-size" | "-webkit-background-size" | "background-position" | "background-repeat" | "background-position-x" | "background-position-y" => {
+            let mut layers = style.layers.as_deref().cloned().unwrap_or_default();
+            let groups = comma_groups(value);
+            match property {
+                "background-repeat" => layers.repeats = groups.iter().filter_map(|g| background_repeat(g)).collect(),
+                "background-position" => layers.positions = groups.iter().filter_map(|g| position(g, font, viewport)).collect(),
+                "background-position-x" | "background-position-y" => {
+                    let axis = usize::from(property.ends_with('y'));
+                    let values: Vec<Len> = groups.iter().filter_map(|g| position(g, font, viewport).map(|p| if matches!(g.as_slice(), [v] if matches!(keyword(v).as_deref(), Some("top" | "bottom"))) { p[1] } else { p[0] })).collect();
+                    let count = layers.positions.len().max(values.len());
+                    if !values.is_empty() {
+                        let old = std::mem::take(&mut layers.positions);
+                        for i in 0..count {
+                            let mut p = if old.is_empty() { [Len::ZERO; 2] } else { old[i % old.len()] };
+                            p[axis] = values[i % values.len()];
+                            layers.positions.push(p);
+                        }
+                    }
+                }
+                _ => layers.sizes = groups.iter().filter_map(|g| background_size(g, font, viewport)).collect(),
+            }
+            style.layers = Some(Rc::new(layers));
         }
         "background" | "background-color" => {
             let mut found = None;
@@ -1768,6 +2090,7 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
             }
             if property == "background" {
                 style.background = found.filter(|c| c.a > 0);
+                style.layers = background_layers(value, style.color, font, viewport).map(Rc::new);
                 if k.as_deref() == Some("none") {
                     style.background_image = None;
                 }
@@ -1785,6 +2108,10 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
             }
         }
         "background-image" => {
+            let pictures: Vec<Picture> = comma_groups(value).iter().filter_map(|g| g.first().and_then(|v| picture(v, style.color, font, viewport))).collect();
+            let mut layers = style.layers.as_deref().cloned().unwrap_or_default();
+            layers.pictures = pictures;
+            style.layers = Some(Rc::new(layers));
             style.background_image = match value {
                 Value::Function(name, args) if name.eq_ignore_ascii_case("url") => match args.first() {
                     Some(Value::String(url)) => Some(url.clone()),
@@ -1936,7 +2263,15 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                 };
             }
         }
-        "vertical-align" => style.vertical_middle = k.as_deref() == Some("middle"),
+        "vertical-align" => {
+            style.vertical_middle = k.as_deref() == Some("middle");
+            style.rise = parent.rise + match k.as_deref() {
+                Some("super") => parent.font_size / 3.0 + 1.0,
+                Some("sub") => -(parent.font_size / 5.0 + 1.0),
+                Some(_) => 0.0,
+                None => len(value).map_or(0.0, |l| l.or_zero(style.line_px())),
+            };
+        }
         "flex-direction" | "-webkit-flex-direction" => {
             style.column = matches!(k.as_deref(), Some("column") | Some("column-reverse"));
             style.reverse = k.as_deref().is_some_and(|k| k.ends_with("-reverse"));
@@ -2131,7 +2466,12 @@ fn inherit_one(property: &str, style: &mut Style, parent: &Style) {
         "font-weight" => style.weight = parent.weight,
         "line-height" => style.line_height = parent.line_height,
         "display" => style.display = parent.display,
-        "background" | "background-color" => style.background = parent.background,
+        "background-color" => style.background = parent.background,
+        "background" => {
+            style.background = parent.background;
+            style.layers = parent.layers.clone();
+        }
+        "border-radius" => style.radii = parent.radii,
         "width" => style.width = parent.width,
         "height" => style.height = parent.height,
         "text-decoration" | "text-decoration-line" => {

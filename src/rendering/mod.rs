@@ -4,6 +4,7 @@ use std::error::Error;
 
 pub mod linebreak;
 pub mod transform;
+mod background;
 pub mod computed;
 pub mod flow;
 pub mod layout;
@@ -180,10 +181,45 @@ pub enum DisplayItem {
         y: f32,
         width: f32,
         height: f32,
-        radius: f32,
+        /// Top left, top right, bottom right, bottom left.
+        radii: [f32; 4],
         fill: Option<Color>,
         border: f32,
         border_color: Color,
+    },
+    /// One background layer: `tile` (x, y, width, height, relative to the box) filled with
+    /// `fill` and repeated along x and y as `repeat` says, cut to the box and its corners.
+    Background {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        radii: [f32; 4],
+        tile: [f32; 4],
+        repeat: [bool; 2],
+        fill: BackgroundFill,
+    },
+    /// The shadow of a box: outside it, or inside its edges when `inset`. The rectangle is the
+    /// box itself; the shadow is moved by `offset` and grown by `spread`.
+    Shadow {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        radii: [f32; 4],
+        offset: (f32, f32),
+        blur: f32,
+        spread: f32,
+        color: Color,
+        inset: bool,
+    },
+    /// Like `Clip`, with rounded corners. Ends with `Unclip` too.
+    ClipRound {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        radii: [f32; 4],
     },
     /// Vector artwork (an inline `<svg>`), with `currentColor` as `color`.
     /// An image's shape painted in `color`: `mask-image` on a box with a background.
@@ -241,6 +277,31 @@ pub enum DisplayItem {
         width: f32,
         height: f32,
     },
+}
+
+/// What fills a background tile.
+#[derive(Debug, Clone)]
+pub enum BackgroundFill {
+    Image {
+        url: String,
+        data: Option<Arc<[u8]>>,
+        opacity: f32,
+    },
+    Gradient(Arc<Gradient>),
+}
+
+/// A gradient with every length resolved, relative to its tile.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gradient {
+    pub shape: GradientShape,
+    /// Places from 0 to 1 in rising order, with their colours.
+    pub stops: Vec<(f32, Color)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GradientShape {
+    Linear { start: (f32, f32), end: (f32, f32) },
+    Radial { center: (f32, f32), radius: (f32, f32) },
 }
 
 /// What a form control does when used.
@@ -629,6 +690,21 @@ impl LayoutService {
     }
 
     /// The display list of the current layout (laid out first if the page changed).
+    /// The background images the current layout paints that have not loaded.
+    pub fn missing_backgrounds(&self) -> Vec<String> {
+        if self.dirty.get() || self.current.borrow().is_none() {
+            self.relayout();
+        }
+        let current = self.current.borrow();
+        let items = current.iter().flat_map(|list| list.items());
+        items
+            .filter_map(|item| match item {
+                DisplayItem::Background { fill: BackgroundFill::Image { url, data: None, .. }, .. } => Some(url.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn current_list(&self) -> DisplayList {
         if self.dirty.get() || self.current.borrow().is_none() {
             self.relayout();
@@ -947,13 +1023,32 @@ impl DisplayList {
                     s(width);
                     s(height);
                 }
-                DisplayItem::RoundedBox { x, y, width, height, radius, border, .. } => {
+                DisplayItem::RoundedBox { x, y, width, height, radii, border, .. } => {
                     s(x);
                     s(y);
                     s(width);
                     s(height);
-                    s(radius);
+                    radii.iter_mut().for_each(s);
                     s(border);
+                }
+                DisplayItem::ClipRound { x, y, width, height, radii } => {
+                    [x, y, width, height].into_iter().for_each(s);
+                    radii.iter_mut().for_each(s);
+                }
+                DisplayItem::Shadow { x, y, width, height, radii, offset, blur, spread, .. } => {
+                    [x, y, width, height, blur, spread, &mut offset.0, &mut offset.1].into_iter().for_each(s);
+                    radii.iter_mut().for_each(s);
+                }
+                DisplayItem::Background { x, y, width, height, radii, tile, fill, .. } => {
+                    [x, y, width, height].into_iter().for_each(s);
+                    radii.iter_mut().for_each(s);
+                    tile.iter_mut().for_each(s);
+                    if let BackgroundFill::Gradient(gradient) = fill {
+                        let mut scaled = (**gradient).clone();
+                        let (GradientShape::Linear { start: a, end: b } | GradientShape::Radial { center: a, radius: b }) = &mut scaled.shape;
+                        [&mut a.0, &mut a.1, &mut b.0, &mut b.1].into_iter().for_each(s);
+                        *gradient = Arc::new(scaled);
+                    }
                 }
                 DisplayItem::PushTransform { matrix } => *matrix = transform::scaled(*matrix, factor),
                 DisplayItem::Unclip | DisplayItem::PopTransform => {}

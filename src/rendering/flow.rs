@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::background;
 use super::computed::{self, Align, Display, GridPlacement, Items, Justify, Len, ListStyle, Position, Style, Track, Viewport};
 use super::{Color, ControlKind, DisplayItem, DisplayList, TextMeasure, TextStyle};
 use crate::css::style::{Cascade, Pseudo, is_pseudo_key, pseudo_key};
@@ -204,6 +205,7 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         origin: Cell::new((0.0, 0.0)),
         // The initial containing block is the viewport.
         cb_height: Cell::new(viewport.height),
+        canvas: Cell::new(None),
     };
     let initial = Rc::new(Style::initial());
     let mut list = DisplayList::new();
@@ -220,6 +222,14 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
     if style.display == Display::None {
         return list;
     }
+    // The root's pictures, or else the body's, are painted on the canvas instead of their box.
+    let body = node.children().iter().find(|c| c.is_element("body")).map(|body| (body.id(), context.style(body, &style)));
+    let pictures = match &body {
+        _ if style.layers.is_some() => Some((node.id(), Rc::clone(&style))),
+        Some((id, s)) if style.background.is_none() && s.layers.is_some() && s.display != Display::None => Some((*id, Rc::clone(s))),
+        _ => None,
+    };
+    context.canvas.set(pictures.as_ref().map(|(id, _)| *id));
     let laid = context.layout_box(node, &style, viewport.width, viewport.width, Sizing::fill(), false);
     // The root's background, or else the body's, covers the whole canvas.
     let canvas = style.background.or_else(|| {
@@ -240,14 +250,22 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         frag.overlays.push(placed);
     }
     flatten(&frag, 0.0, 0.0, &mut list);
-    if let Some(color) = canvas {
+    if canvas.is_some() || pictures.is_some() {
         // Content can overflow a root sized to the viewport (`height: 100%`).
         let bottom = list.items().iter().fold(page_h, |max, item| match item {
             DisplayItem::Rectangle { y, height, .. } => max.max(y + height),
             DisplayItem::Text { y, style, .. } => max.max(y + style.line_height),
             _ => max,
         });
-        list.items.insert(0, DisplayItem::Rectangle { x: 0.0, y: 0.0, width: viewport.width, height: bottom, color });
+        let mut under = Vec::new();
+        if let Some(color) = canvas {
+            under.push(rect(0.0, 0.0, viewport.width, bottom, color));
+        }
+        if let Some(layers) = pictures.as_ref().and_then(|(_, s)| s.layers.as_deref()) {
+            let image = |url: &str| images.get(url).map(|i| (i.width, i.height, Arc::clone(&i.data)));
+            background::paint(layers, [0.0, 0.0, viewport.width, bottom], [0.0; 4], [frag.x, frag.y, frag.w, frag.h], 1.0, &image, &mut under);
+        }
+        list.items.splice(0..0, under);
     }
     list
 }
@@ -273,6 +291,8 @@ struct Context<'a> {
     /// Content height of the containing block when it is definite, else
     /// `INFINITE`: what percentage heights resolve against.
     cb_height: Cell<f32>,
+    /// The element whose background pictures the canvas paints.
+    canvas: Cell<Option<usize>>,
 }
 
 /// A placed float's margin box.
@@ -313,6 +333,8 @@ struct Frag {
     /// `overflow` other than visible: content shows only in this rectangle
     /// (the padding box), relative to this box.
     clip: Option<[f32; 4]>,
+    /// The corner radii of `clip`.
+    clip_radii: [f32; 4],
     /// The `href` of an `<a>` this box is, so the whole box is a link.
     href: Option<String>,
     /// The DOM node this box is, for clicks (none for hidden or pointer-less boxes).
@@ -400,6 +422,9 @@ fn shift(item: &mut DisplayItem, dx: f32, dy: f32) {
         | DisplayItem::RoundedBox { x, y, .. }
         | DisplayItem::Vector { x, y, .. }
         | DisplayItem::Mask { x, y, .. }
+        | DisplayItem::Background { x, y, .. }
+        | DisplayItem::Shadow { x, y, .. }
+        | DisplayItem::ClipRound { x, y, .. }
         | DisplayItem::Clip { x, y, .. } => {
             *x += dx;
             *y += dy;
@@ -429,7 +454,11 @@ fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     let saved_hit_clip = list.hit_clip;
     if let Some([cx, cy, cw, ch]) = frag.clip {
         list.set_hit_clip(x + cx, y + cy, cw, ch);
-        list.add_item(DisplayItem::Clip { x: x + cx, y: y + cy, width: cw, height: ch });
+        list.add_item(if frag.clip_radii == [0.0; 4] {
+            DisplayItem::Clip { x: x + cx, y: y + cy, width: cw, height: ch }
+        } else {
+            DisplayItem::ClipRound { x: x + cx, y: y + cy, width: cw, height: ch, radii: frag.clip_radii }
+        });
     }
     for item in &frag.items {
         let mut item = item.clone();
@@ -817,6 +846,11 @@ impl<'a> Context<'a> {
         let explicit_h = sizing.height.map(|h| (h - frame_h).max(0.0)).or_else(|| {
             definite(style.height, base_h).map(|h| if style.border_box { (h - frame_h).max(0.0) } else { h })
         });
+        let explicit_h = explicit_h.or_else(|| {
+            let ratio = style.aspect_ratio?;
+            let w = w?;
+            Some(if style.border_box { (w / ratio - frame_h).max(0.0) } else { (w - frame_w).max(0.0) / ratio })
+        });
         // Children's percentage heights resolve against this box's height.
         self.cb_height.set(explicit_h.unwrap_or(INFINITE));
         let (content_h, extent, baseline) = match style.display {
@@ -853,9 +887,15 @@ impl<'a> Context<'a> {
         if style.display == Display::ListItem && style.list_style != ListStyle::None && !sizing.measure {
             self.marker(node, style, &mut frag, content_x, content_y);
         }
-        self.decorate(&mut frag, style);
+        if self.canvas.get() == Some(node.id()) {
+            let plain = Style { layers: None, background: None, ..style.clone() };
+            self.decorate(&mut frag, &plain);
+        } else {
+            self.decorate(&mut frag, style);
+        }
         if style.overflow_hidden && !sizing.measure {
             frag.clip = Some([border[3], border[0], (frag.w - border[1] - border[3]).max(0.0), (frag.h - border[0] - border[2]).max(0.0)]);
+            frag.clip_radii = background::inner_radii(background::radii(&style.radii, frag.w, frag.h), border.iter().copied().fold(0.0, f32::max));
         }
         if style.overflow_scroll && !sizing.measure {
             let extent = frag.children.iter().map(|c| c.y + c.h).fold(0.0f32, f32::max);
@@ -949,43 +989,71 @@ impl<'a> Context<'a> {
             let data = self.images.get(url).map(|image| Arc::clone(&image.data));
             frag.decoration.push(DisplayItem::Mask { url: url.clone(), x: 0.0, y: 0.0, width: frag.w, height: frag.h, color: fade(bg), data });
         }
-        if style.radius > 0.0 {
-            let border = style.border[0];
-            if (style.background.is_some() && masked.is_none()) || border > 0.0 {
-                frag.decoration.push(DisplayItem::RoundedBox {
-                    x: 0.0,
-                    y: 0.0,
-                    width: frag.w,
-                    height: frag.h,
-                    radius: style.radius.min(frag.w / 2.0).min(frag.h / 2.0),
-                    fill: style.background.filter(|_| masked.is_none()).map(fade),
-                    border,
-                    border_color: fade(style.border_color[0]),
-                });
+        let (w, h) = (frag.w, frag.h);
+        let radii = background::radii(&style.radii, w, h);
+        let shadow = |s: &background::Shadow| DisplayItem::Shadow {
+            x: 0.0,
+            y: 0.0,
+            width: w,
+            height: h,
+            radii,
+            offset: (s.x, s.y),
+            blur: s.blur,
+            spread: s.spread,
+            color: fade(s.color),
+            inset: s.inset,
+        };
+        let out = &mut frag.decoration;
+        out.extend(style.shadows.iter().rev().filter(|s| !s.inset).map(shadow));
+        let fill = style.background.filter(|_| masked.is_none()).map(fade);
+        let [t, r, b, l] = style.border;
+        let c = style.border_color;
+        let covered = style.layers.is_some() || style.shadows.iter().any(|s| s.inset);
+        let rounded = radii != [0.0; 4];
+        // One rounded outline when every side is alike; otherwise the sides are straight bars.
+        let ring = rounded && t > 0.0 && t == r && r == b && b == l && c.iter().all(|x| *x == c[0]);
+        let outline = |fill: Option<Color>, border: f32| DisplayItem::RoundedBox { x: 0.0, y: 0.0, width: w, height: h, radii, fill, border, border_color: fade(c[0]) };
+        if rounded {
+            let border = if ring && !covered { t } else { 0.0 };
+            if fill.is_some() || border > 0.0 {
+                out.push(outline(fill, border));
             }
-            return;
+        } else if let Some(bg) = fill {
+            out.push(rect(0.0, 0.0, w, h, bg));
         }
         // An icon with no background colour: its background image, shaped by the mask.
         if let (None, Some(_), Some(url)) = (style.background, style.mask_image.as_ref(), style.background_image.as_ref()) {
             let data = self.images.get(url).map(|image| Arc::clone(&image.data));
-            frag.decoration.push(DisplayItem::Image { url: url.clone(), x: 0.0, y: 0.0, width: frag.w, height: frag.h, alt: String::new(), data });
+            out.push(DisplayItem::Image { url: url.clone(), x: 0.0, y: 0.0, width: w, height: h, alt: String::new(), data });
+        } else if let (Some(layers), None) = (style.layers.as_deref(), &style.mask_image) {
+            let image = |url: &str| self.images.get(url).map(|i| (i.width, i.height, Arc::clone(&i.data)));
+            background::paint(layers, [0.0, 0.0, w, h], radii, [l, t, w - l - r, h - t - b], style.opacity, &image, out);
         }
-        if let (Some(bg), None) = (style.background, masked) {
-            frag.decoration.push(rect(0.0, 0.0, frag.w, frag.h, fade(bg)));
+        out.extend(style.shadows.iter().rev().filter(|s| s.inset).map(shadow));
+        if ring {
+            if covered {
+                out.push(outline(None, t));
+            }
+            return;
         }
-        let [t, r, b, l] = style.border;
-        let c = style.border_color;
+        if rounded {
+            out.push(DisplayItem::ClipRound { x: 0.0, y: 0.0, width: w, height: h, radii });
+        }
+        let before = out.len();
         if t > 0.0 {
-            frag.decoration.push(rect(0.0, 0.0, frag.w, t, fade(c[0])));
+            out.push(rect(0.0, 0.0, w, t, fade(c[0])));
         }
         if b > 0.0 {
-            frag.decoration.push(rect(0.0, frag.h - b, frag.w, b, fade(c[2])));
+            out.push(rect(0.0, h - b, w, b, fade(c[2])));
         }
         if l > 0.0 {
-            frag.decoration.push(rect(0.0, 0.0, l, frag.h, fade(c[3])));
+            out.push(rect(0.0, 0.0, l, h, fade(c[3])));
         }
         if r > 0.0 {
-            frag.decoration.push(rect(frag.w - r, 0.0, r, frag.h, fade(c[1])));
+            out.push(rect(w - r, 0.0, r, h, fade(c[1])));
+        }
+        if rounded {
+            if out.len() > before { out.push(DisplayItem::Unclip) } else { out.truncate(before - 1) }
         }
     }
 
@@ -1259,15 +1327,37 @@ impl<'a> Context<'a> {
                     _ => Some((300.0, 150.0)),
                 });
                 let (aw, ah) = (attr("width"), attr("height"));
-                let (mut w, mut h) = (css_w.or(aw), css_h.or(ah));
-                let ratio = intrinsic.filter(|(iw, ih)| *iw > 0.0 && *ih > 0.0).map(|(iw, ih)| iw / ih).or_else(|| aw.zip(ah).filter(|(_, h)| *h > 0.0).map(|(w, h)| w / h));
+                let (mut w, mut h) = (css_w, css_h);
+                let ratio = style.aspect_ratio.or_else(|| intrinsic.filter(|(iw, ih)| *iw > 0.0 && *ih > 0.0).map(|(iw, ih)| iw / ih).or_else(|| aw.zip(ah).filter(|(_, h)| *h > 0.0).map(|(w, h)| w / h)));
+                let (free_w, free_h) = (w.is_none(), h.is_none());
                 match (w, h, ratio) {
                     (Some(_), None, Some(r)) => h = w.map(|w| w / r),
                     (None, Some(_), Some(r)) => w = h.map(|h| h * r),
                     _ => {}
                 }
-                let w = w.or(intrinsic.map(|i| i.0)).unwrap_or(0.0);
-                let h = h.or(intrinsic.map(|i| i.1)).unwrap_or(0.0);
+                let mut w = w.or(intrinsic.map(|i| i.0)).unwrap_or(0.0);
+                let mut h = h.or(intrinsic.map(|i| i.1)).unwrap_or(0.0);
+                // The limits shrink or grow both sides while the ratio is free to hold.
+                let content = |len: Len, base: f32, a: usize, b: usize| {
+                    definite(len, base).map(|v| if style.border_box { (v - style.border[a] - style.border[b] - style.padding[a].or_zero(cb) - style.padding[b].or_zero(cb)).max(0.0) } else { v })
+                };
+                let base_h = self.cb_height.get();
+                let (min_w, max_w) = (content(style.min_width, cb, 1, 3).unwrap_or(0.0), content(style.max_width, cb, 1, 3).unwrap_or(f32::MAX));
+                let (min_h, max_h) = (content(style.min_height, base_h, 0, 2).unwrap_or(0.0), content(style.max_height, base_h, 0, 2).unwrap_or(f32::MAX));
+                let limited = w.min(max_w).max(min_w);
+                if limited != w {
+                    if let Some(r) = ratio.filter(|_| free_h) {
+                        h = limited / r;
+                    }
+                    w = limited;
+                }
+                let limited = h.min(max_h).max(min_h);
+                if limited != h {
+                    if let Some(r) = ratio.filter(|_| free_w) {
+                        w = (limited * r).min(max_w).max(min_w);
+                    }
+                    h = limited;
+                }
                 let mut paint = Vec::new();
                 if tag == "svg" && w > 0.0 && h > 0.0 && style.visible {
                     let mut markup = String::new();
@@ -1287,7 +1377,19 @@ impl<'a> Context<'a> {
                     paint.push(DisplayItem::Unclip);
                 }
                 if tag == "img" && (w > 0.0 || h > 0.0) {
-                    paint.push(DisplayItem::Image { url: src, x: 0.0, y: 0.0, width: w, height: h, alt: node.get_attribute("alt").unwrap_or("").to_string(), data: loaded.map(|i| Arc::clone(&i.data)) });
+                    let [x, y, dw, dh] = background::fit(style.fit, &style.fit_position, intrinsic.unwrap_or((0.0, 0.0)), w, h);
+                    let radii = background::radii(&style.radii, w, h);
+                    let clip = if radii != [0.0; 4] {
+                        Some(DisplayItem::ClipRound { x: 0.0, y: 0.0, width: w, height: h, radii })
+                    } else {
+                        (dw > w + 0.5 || dh > h + 0.5).then_some(DisplayItem::Clip { x: 0.0, y: 0.0, width: w, height: h })
+                    };
+                    let clipped = clip.is_some();
+                    paint.extend(clip);
+                    paint.push(DisplayItem::Image { url: src, x, y, width: dw, height: dh, alt: node.get_attribute("alt").unwrap_or("").to_string(), data: loaded.map(|i| Arc::clone(&i.data)) });
+                    if clipped {
+                        paint.push(DisplayItem::Unclip);
+                    }
                 }
                 Some((w, h, paint))
             }
@@ -1300,7 +1402,7 @@ impl<'a> Context<'a> {
                             // The mark is round for a radio and softly cornered for a checkbox.
                             let blue = Color::new(0, 117, 255, 255);
                             let (inset, size, radius) = if kind == "radio" { (3.0, 7.0, 3.5) } else { (2.0, 9.0, 1.5) };
-                            paint.push(DisplayItem::RoundedBox { x: inset, y: inset, width: size, height: size, radius, fill: Some(blue), border: 0.0, border_color: blue });
+                            paint.push(DisplayItem::RoundedBox { x: inset, y: inset, width: size, height: size, radii: [radius; 4], fill: Some(blue), border: 0.0, border_color: blue });
                         }
                         Some((css_w.unwrap_or(13.0), css_h.unwrap_or(13.0), paint))
                     }
@@ -1543,8 +1645,8 @@ impl<'a> Context<'a> {
                 match &atoms[i] {
                     Atom::Word { style, .. } | Atom::Space { style, .. } => {
                         let s = Strut::of(style);
-                        ascent = ascent.max(s.ascent);
-                        descent = descent.max(s.descent);
+                        ascent = ascent.max(s.ascent + style.rise);
+                        descent = descent.max(s.descent - style.rise);
                     }
                     Atom::Box { laid, middle, .. } => {
                         let h = laid.frag.h + laid.margin[0] + laid.margin[2];
@@ -1606,26 +1708,16 @@ impl<'a> Context<'a> {
                     if !style.visible {
                         continue;
                     }
+                    let baseline = baseline - style.rise;
                     let top = baseline - style.font_size * 0.9 - decor.padding[0] - style.border[0];
                     let bottom = baseline + style.font_size * 0.25 + decor.padding[2] + style.border[2];
                     let (x0, x1) = (start + decor.margin_left_if(start == line.start_of(*id, &atoms)), end);
                     let h = bottom - top;
-                    if let Some(bg) = style.background {
-                        frag.decoration.push(rect(x0, top, (x1 - x0).max(0.0), h, bg));
-                    }
-                    let [bt, br, bb, bl] = style.border;
-                    let c = style.border_color;
-                    if bt > 0.0 {
-                        frag.decoration.push(rect(x0, top, x1 - x0, bt, c[0]));
-                    }
-                    if bb > 0.0 {
-                        frag.decoration.push(rect(x0, bottom - bb, x1 - x0, bb, c[2]));
-                    }
-                    if bl > 0.0 {
-                        frag.decoration.push(rect(x0, top, bl, h, c[3]));
-                    }
-                    if br > 0.0 {
-                        frag.decoration.push(rect(x1 - br, top, br, h, c[1]));
+                    let mut span = Frag { w: (x1 - x0).max(0.0), h, ..Frag::default() };
+                    self.decorate(&mut span, style);
+                    for mut item in span.decoration {
+                        shift(&mut item, x0, top);
+                        frag.decoration.push(item);
                     }
                 }
             }
@@ -1648,6 +1740,7 @@ impl<'a> Context<'a> {
                     return;
                 }
                 let text_style = style.text_style();
+                let baseline = baseline - style.rise;
                 let y = baseline - style.font_size * 0.8;
                 frag.items.push(DisplayItem::Text { content: trimmed.to_string(), x, y, color: style.color, style: Arc::new(text_style) });
                 if style.underline {
@@ -1664,6 +1757,7 @@ impl<'a> Context<'a> {
         for &(i, x) in &line.placed {
             match &atoms[i] {
                 Atom::Word { text, style, href, width, owner, source, .. } => {
+                    let baseline = baseline - style.rise;
                     if *owner != usize::MAX && style.visible && !style.no_pointer {
                         frag.regions.push((*owner, [x, baseline - style.font_size, *width, style.font_size * 1.25]));
                     }
@@ -1689,6 +1783,7 @@ impl<'a> Context<'a> {
                     }
                 }
                 Atom::Space { style, width, href, owner, source, .. } => {
+                    let baseline = baseline - style.rise;
                     if *owner != usize::MAX && style.visible && !style.no_pointer {
                         frag.regions.push((*owner, [x, baseline - style.font_size, *width, style.font_size * 1.25]));
                     }
@@ -3186,6 +3281,72 @@ mod tests {
         assert!(a.1 > h.1 + 10.0, "row two starts below the header: {h:?} {a:?}");
     }
 
+    fn background(items: &[DisplayItem]) -> Vec<(&crate::rendering::BackgroundFill, [f32; 4], [bool; 2])> {
+        items.iter().filter_map(|i| match i {
+            DisplayItem::Background { fill, tile, repeat, .. } => Some((fill, *tile, *repeat)),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn gradients_and_pictures_paint_as_layers_with_the_first_on_top() {
+        use crate::rendering::{BackgroundFill, GradientShape};
+        let items = render("<div class='a'></div>", "body{margin:0} .a{width:200px;height:100px;background:url(a.png) right 10px top 0/20px 10px no-repeat, linear-gradient(to right, red, blue 50%)}", 400.0);
+        let layers = background(&items);
+        assert_eq!(layers.len(), 2, "{items:?}");
+        let BackgroundFill::Gradient(gradient) = layers[0].0 else { panic!("{items:?}") };
+        assert_eq!(gradient.shape, GradientShape::Linear { start: (0.0, 50.0), end: (200.0, 50.0) });
+        assert_eq!(gradient.stops.iter().map(|s| s.0).collect::<Vec<_>>(), [0.0, 0.5]);
+        assert!(matches!(layers[1].0, BackgroundFill::Image { url, data: None, .. } if url == "a.png"));
+        assert_eq!((layers[1].1, layers[1].2), ([170.0, 0.0, 20.0, 10.0], [false, false]));
+    }
+
+    #[test]
+    fn background_longhands_after_a_shorthand_apply() {
+        let items = render("<div class='a'></div>", "body{margin:0} .a{width:200px;height:100px;background-image:url(a.png);background-size:50% 20px;background-position:center;background-repeat:repeat-x}", 400.0);
+        assert_eq!(background(&items).iter().map(|l| (l.1, l.2)).collect::<Vec<_>>(), [([50.0, 40.0, 100.0, 20.0], [true, false])]);
+    }
+
+    #[test]
+    fn a_body_picture_covers_the_canvas_once() {
+        let items = render("<p>x</p>", "body{background:linear-gradient(red, blue)}", 400.0);
+        let boxes: Vec<_> = items.iter().filter_map(|i| match i {
+            DisplayItem::Background { x, width, .. } => Some((*x, *width)),
+            _ => None,
+        }).collect();
+        assert_eq!(boxes, [(0.0, 400.0)]);
+    }
+
+    #[test]
+    fn percentage_corners_and_shadows_paint() {
+        let items = render("<div class='a'></div>", "body{margin:0} .a{width:80px;height:80px;border-radius:50%;background:red;box-shadow:0 2px 4px rgba(0,0,0,.5), inset 0 0 0 1px blue}", 400.0);
+        assert!(items.iter().any(|i| matches!(i, DisplayItem::RoundedBox { radii, .. } if *radii == [40.0; 4])), "{items:?}");
+        let shadows: Vec<bool> = items.iter().filter_map(|i| if let DisplayItem::Shadow { inset, .. } = i { Some(*inset) } else { None }).collect();
+        assert_eq!(shadows, [false, true]);
+    }
+
+    #[test]
+    fn image_height_attribute_gives_way_to_css_auto_and_max_width_keeps_the_ratio() {
+        let size = |css: &str| {
+            render("<div style='width:100px'><img src='a.png' width='400' height='200'></div>", css, 400.0).iter().find_map(|i| match i {
+                DisplayItem::Image { width, height, .. } => Some((*width, *height)),
+                _ => None,
+            })
+        };
+        assert_eq!(size(""), Some((400.0, 200.0)));
+        assert_eq!(size("img{max-width:100%;height:auto}"), Some((100.0, 50.0)));
+        assert_eq!(size("img{width:60px;height:auto}"), Some((60.0, 30.0)));
+        assert_eq!(size("img{width:60px;height:auto;aspect-ratio:1}"), Some((60.0, 60.0)));
+    }
+
+    #[test]
+    fn superscript_sits_above_the_line_and_subscript_below() {
+        let items = render("<p>a<sup>b</sup><sub>c</sub></p>", "", 400.0);
+        let y = |t: &str| text_at(&items, t).1;
+        assert!(y("b") < y("a"), "{items:?}");
+        assert!(y("c") > y("b") + 6.0, "{items:?}");
+    }
+
     #[test]
     fn masked_icon_without_background_colour_paints_its_background_image() {
         let items = render("<html><body><span class='i'></span></body></html>",
@@ -3348,7 +3509,7 @@ mod tests {
     fn rounded_boxes_clips_and_inline_svg_reach_the_display_list() {
         let items = render("<html><body><a class='pill' href='/l'>Go</a><div class='skip'>Skip me</div><svg viewBox='0 0 24 12' width='48'><path d='M0 0h24v12z'/></svg></body></html>",
             "body{margin:0} .pill{display:inline-block;border-radius:100px;background:#0b57d0;padding:4px} .skip{overflow:hidden;width:1px;height:1px}", 400.0);
-        assert!(items.iter().any(|i| matches!(i, DisplayItem::RoundedBox { radius, fill: Some(_), .. } if *radius > 0.0)));
+        assert!(items.iter().any(|i| matches!(i, DisplayItem::RoundedBox { radii, fill: Some(_), .. } if radii[0] > 0.0)));
         let clip = items.iter().position(|i| matches!(i, DisplayItem::Clip { width, height, .. } if *width == 1.0 && *height == 1.0)).expect("clip");
         let skip = items.iter().position(|i| matches!(i, DisplayItem::Text { content, .. } if content.contains("Skip"))).expect("text");
         let unclip = items.iter().position(|i| matches!(i, DisplayItem::Unclip)).expect("unclip");

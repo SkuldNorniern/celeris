@@ -785,6 +785,8 @@ impl Browser {
         sources.truncate(MAX_IMAGES);
         // Mask images come from the stylesheets, after the document's own images.
         sources.extend(page.layout.styles.borrow().mask_urls().into_iter().filter(|s| !page.layout.images.borrow().contains_key(s) && seen.insert(s.clone())).take(MAX_IMAGES));
+        // Backgrounds: only the pictures of boxes that are laid out.
+        sources.extend(page.layout.missing_backgrounds().into_iter().filter(|s| seen.insert(s.clone())).take(MAX_IMAGES));
         if sources.is_empty() {
             return false;
         }
@@ -2272,7 +2274,7 @@ impl Browser {
                         log::warn!(target: "browser", "Not using stylesheet {}: {}", resolved, reason);
                         continue;
                     }
-                    let css = String::from_utf8_lossy(&response.body).to_string();
+                    let css = css::rebase_urls(&String::from_utf8_lossy(&response.body), &resolved.to_string());
                     log::debug!(target: "browser", "Parsing external CSS from {} ({} chars)", resolved, css.len());
                     let mut parser = css::parser::CssParser::new(css.clone());
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse())) {
@@ -4499,12 +4501,12 @@ window.__log = log;
         browser.load_html(html, "https://example.test/radio").await.unwrap();
         let items = browser.reflow().unwrap();
         let round_marks: Vec<f32> = items.items().iter().filter_map(|i| match i {
-            rendering::DisplayItem::RoundedBox { width, radius, fill: Some(fill), .. } if fill.rgba() == (0, 117, 255, 255) => Some(*radius - *width / 2.0),
+            rendering::DisplayItem::RoundedBox { width, radii, fill: Some(fill), .. } if fill.rgba() == (0, 117, 255, 255) => Some(radii[0] - *width / 2.0),
             _ => None,
         }).collect();
         assert_eq!(round_marks.len(), 2, "{round_marks:?}");
         assert!(round_marks.iter().any(|d| d.abs() < 0.01), "the radio mark is a full circle: {round_marks:?}");
-        let frames = items.items().iter().filter(|i| matches!(i, rendering::DisplayItem::RoundedBox { radius, width, .. } if (radius - width / 2.0).abs() < 0.01)).count();
+        let frames = items.items().iter().filter(|i| matches!(i, rendering::DisplayItem::RoundedBox { radii, width, .. } if (radii[0] - width / 2.0).abs() < 0.01)).count();
         assert!(frames >= 1, "the radio frame is a circle");
     }
 
