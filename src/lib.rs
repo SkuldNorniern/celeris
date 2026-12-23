@@ -2867,6 +2867,18 @@ mod tests {
 
     #[cfg(feature = "liora")]
     #[tokio::test]
+    async fn the_load_of_an_element_does_not_reach_the_window() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html("<body><img id='i'></body>", "https://fixture.invalid/").await.unwrap();
+        browser.evaluate_script("var seen = []; window.addEventListener('load', function () { seen.push('window'); }, true); document.addEventListener('load', function () { seen.push('document'); }, true); document.getElementById('i').dispatchEvent(new Event('load')); window.dispatchEvent(new Event('load')); console.log(seen.join());", "t.js").unwrap();
+        assert_eq!(rx.try_iter().last().unwrap().1, "document,window");
+        browser.evaluate_script("var count = 0; function many(e) { count++; } for (var i = 0; i < 40; i++) window.addEventListener('q', function () { count++; }); window.addEventListener('q', many); window.addEventListener('q', many); window.dispatchEvent(new Event('q')); window.removeEventListener('q', many); window.dispatchEvent(new Event('q')); window.addEventListener('q', many); window.dispatchEvent(new Event('q')); console.log(count);", "t.js").unwrap();
+        assert_eq!(rx.try_iter().last().unwrap().1, "122");
+    }
+
+    #[tokio::test]
     async fn links_work_after_the_page_scripts_were_stopped() {
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         browser.load_html("<body style='margin:0'><a href='next.html' style='display:block;height:50px'><b>go</b></a></body>", "https://fixture.invalid/a/").await.unwrap();

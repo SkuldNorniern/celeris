@@ -208,8 +208,18 @@
     var types = listeners.get(target);
     if (!types) listeners.set(target, types = Object.create(null));
     var list = types[type] || (types[type] = []);
-    for (var i = 0; i < list.length; i++) {
-      if (list[i].listener === listener && list[i].capture === capture) return;
+    // Which listeners a long list holds is looked up, not searched for.
+    if (list.length > 16 && !list.known) {
+      list.known = [new Set(), new Set()];
+      list.forEach(function (entry) { list.known[+entry.capture].add(entry.listener); });
+    }
+    if (list.known) {
+      if (list.known[+capture].has(listener)) return;
+      list.known[+capture].add(listener);
+    } else {
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].listener === listener && list[i].capture === capture) return;
+      }
     }
     list.push({
       listener: listener,
@@ -229,6 +239,7 @@
       if (list[i].listener === listener && list[i].capture === capture) {
         list[i].removed = true;
         list.splice(i, 1);
+        if (list.known) list.known[+capture].delete(listener);
         return;
       }
     }
@@ -313,7 +324,8 @@
       node = node.parentNode;
       if (node) path.push(node);
     }
-    if (path[path.length - 1] === document) path.push(window);
+    // An element's load does not reach the window, whose own load means the whole page.
+    if (path[path.length - 1] === document && event.type !== 'load') path.push(window);
     for (var i = path.length - 1; i >= 0 && !event.__stop; i--) {
       event.eventPhase = i === 0 ? 2 : 1;
       event.currentTarget = path[i];
