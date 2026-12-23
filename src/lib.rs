@@ -85,6 +85,8 @@ pub struct Browser {
     page: Option<Page>,
     viewport: (u32, u32),
     zoom: f32,
+    /// Messages from this frame to the page that embeds it.
+    for_parent: Vec<String>,
     /// Whether the page prefers a dark colour scheme.
     dark: bool,
     /// Where the held primary press began: a drag from it extends the selection.
@@ -314,6 +316,7 @@ impl Browser {
             page: None,
             viewport: (1280, 800),
             zoom: 1.0,
+            for_parent: Vec::new(),
             dark: false,
             pressing: None,
             dragging: false,
@@ -713,17 +716,13 @@ impl Browser {
         ran |= self.apply_images(false);
         let mut repainted = Vec::new();
         if let Some(page) = self.page.as_mut() {
-            // Messages between this page and its frames, delivered synchronously.
+            // Messages between this page and its frames, delivered synchronously. Those for the page
+            // that embeds this one wait for it.
             let mut to_frames = std::collections::HashSet::new();
-            for (node, child) in page.child_frames.iter_mut() {
-                for (target, text) in child.script.take_frame_messages() {
-                    if target == 0 && self.script.deliver_frame_message(*node as u32, &text) {
-                        ran = true;
-                    }
-                }
-            }
             for (target, text) in self.script.take_frame_messages() {
-                if let Some(child) = page.child_frames.get_mut(&(target as usize)) {
+                if target == 0 {
+                    self.for_parent.push(text);
+                } else if let Some(child) = page.child_frames.get_mut(&(target as usize)) {
                     child.script.deliver_frame_message(0, &text);
                     to_frames.insert(target as usize);
                 }
@@ -731,6 +730,9 @@ impl Browser {
             // Frames run their own work; a frame whose layout changed repaints here.
             for (node, child) in page.child_frames.iter_mut() {
                 let touched = child.pump() | to_frames.contains(node);
+                for text in std::mem::take(&mut child.for_parent) {
+                    ran |= self.script.deliver_frame_message(*node as u32, &text);
+                }
                 if touched && let Some(list) = child.reflow() {
                     repainted.push((*node, std::sync::Arc::new(list)));
                 }
@@ -2518,7 +2520,7 @@ mod tests {
             for mut stream in listener.incoming().flatten() {
                 let mut buffer = [0; 2048];
                 let _ = stream.read(&mut buffer);
-                let body = "<html><body><script>window.addEventListener('message', function (e) { console.log('child got ' + e.data + ' from parent ' + (e.source === window.parent)); }); window.parent.postMessage('ping', '*');</script></body></html>";
+                let body = "<html><body><script>window.addEventListener('message', function (e) { console.log('child got ' + e.data + ' from parent ' + (e.source === window.parent)); if (e.ports[0]) { e.ports[0].onmessage = function (m) { console.log('child port ' + m.data); }; e.ports[0].postMessage('up'); } }); window.parent.postMessage('ping', '*'); window.parent.postMessage('lost', 'https://elsewhere.test');</script></body></html>";
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             }
         });
@@ -2527,20 +2529,24 @@ mod tests {
         browser.set_console_log_sender(tx);
         let html = "<html><body><iframe id='f' src='/inner' width='200' height='50'></iframe><script>
             window.addEventListener('message', function (e) { console.log('parent got ' + e.data + ' from frame ' + (e.source === document.getElementById('f').contentWindow)); });
-            document.getElementById('f').contentWindow.postMessage('pong', '*');
+            var channel = new MessageChannel();
+            channel.port1.onmessage = function (m) { console.log('parent port ' + m.data); channel.port1.postMessage('down'); };
+            document.getElementById('f').contentWindow.postMessage('pong', location.origin, [channel.port2]);
         </script></body></html>";
         browser.load_html(html, &format!("{base}/page")).await.unwrap();
         let mut logs: Vec<String> = Vec::new();
         for _ in 0..50 {
             browser.pump();
             logs.extend(rx.try_iter().map(|(_, message)| message));
-            if logs.len() >= 3 {
+            if logs.iter().any(|line| line.starts_with("child port")) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(logs.contains(&"parent got ping from frame true".to_string()), "{logs:?}");
         assert!(logs.contains(&"child got pong from parent true".to_string()), "{logs:?}");
+        assert!(logs.contains(&"parent port up".to_string()) && logs.contains(&"child port down".to_string()), "a port works across the frame: {logs:?}");
+        assert!(!logs.iter().any(|line| line.contains("lost")), "a message for another origin is not delivered: {logs:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
