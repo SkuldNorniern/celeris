@@ -342,6 +342,8 @@ pub struct Style {
     pub color: Color,
     pub families: Vec<String>,
     pub font_size: f32,
+    /// The metrics of the font, once the layout has asked for them.
+    pub font_line: super::FontLine,
     pub weight: u16,
     pub italic: bool,
     pub line_height: LineHeight,
@@ -459,6 +461,7 @@ impl Style {
             color: Color::new(0, 0, 0, 255),
             families: vec!["serif".into()],
             font_size: ROOT_FONT,
+            font_line: super::FontLine::estimated(ROOT_FONT),
             weight: 400,
             italic: false,
             line_height: LineHeight::Normal,
@@ -518,6 +521,7 @@ impl Style {
             color: self.color,
             families: self.families.clone(),
             font_size: self.font_size,
+            font_line: self.font_line,
             weight: self.weight,
             italic: self.italic,
             line_height: self.line_height,
@@ -549,7 +553,7 @@ impl Style {
     /// Used line height in pixels.
     pub fn line_px(&self) -> f32 {
         match self.line_height {
-            LineHeight::Normal => self.font_size * 1.2,
+            LineHeight::Normal => self.font_line.height,
             LineHeight::Factor(f) => self.font_size * f,
             LineHeight::Px(px) => px,
         }
@@ -1031,7 +1035,8 @@ fn transform_origin(value: &Value, font: f32, viewport: Viewport) -> [Len; 2] {
     };
     let mut origin = [Len::Fixed { px: 0.0, pct: 50.0 }; 2];
     let mut next_axis = 0;
-    for token in tokens {
+    // A third length is the depth, which a flat page does not have.
+    for token in tokens.into_iter().take(2) {
         let fraction = |word: &str| match word {
             "left" | "top" => Some(Len::Fixed { px: 0.0, pct: 0.0 }),
             "center" => Some(Len::Fixed { px: 0.0, pct: 50.0 }),
@@ -1055,7 +1060,7 @@ fn transform_origin(value: &Value, font: f32, viewport: Viewport) -> [Len; 2] {
             },
         };
         origin[axis] = len;
-        next_axis = axis + 1;
+        next_axis = 1 - axis;
     }
     origin
 }

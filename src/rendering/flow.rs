@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::FontLine;
 use super::pins::{Insets, PinKind, sticky_shift};
 use super::background;
 use super::computed::{self, Align, ClipShape, Display, GridPlacement, Items, Justify, Len, LineAlign, LineDots, ListStyle, Position, Style, Track, Viewport};
@@ -312,6 +313,8 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         origin: Cell::new((0.0, 0.0)),
         // The initial containing block is the viewport.
         cb_height: Cell::new(viewport.height),
+        font_lines: RefCell::new(HashMap::new()),
+        content_floor: RefCell::new(HashMap::new()),
         canvas: Cell::new(None),
         in_flow: Cell::new(false),
         joined: Cell::new((false, false)),
@@ -320,7 +323,9 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         indent: Cell::new(0.0),
         lead: RefCell::new(None),
     };
-    let initial = Rc::new(Style::initial());
+    let mut initial = Style::initial();
+    initial.font_line = measure.font_line(&initial.text_style());
+    let initial = Rc::new(initial);
     let mut list = DisplayList::new();
     // The document node itself has no box; lay its element out.
     let (node, parent) = if root.is_element("#document") {
@@ -407,6 +412,11 @@ struct Context<'a> {
     /// Content height of the containing block when it is definite, else
     /// `INFINITE`: what percentage heights resolve against.
     cb_height: Cell<f32>,
+    /// The metrics of the fonts used so far, by family list, size, weight and slant.
+    #[allow(clippy::type_complexity)]
+    font_lines: RefCell<HashMap<(Vec<String>, u32, u16, bool), FontLine>>,
+    /// The least width of the content of flex items that have a width of their own.
+    content_floor: RefCell<HashMap<usize, f32>>,
     /// The element whose background pictures the canvas paints.
     canvas: Cell<Option<usize>>,
     /// Set just before a block is laid out in its parent's flow: its margins may join its children's.
@@ -526,6 +536,11 @@ fn tag(node: &Node) -> String {
 
 fn rect(x: f32, y: f32, width: f32, height: f32, color: Color) -> DisplayItem {
     DisplayItem::Rectangle { x, y, width, height, color }
+}
+
+/// Whether a block has no height and nothing in it to see, not even further down.
+fn is_void(frag: &Frag) -> bool {
+    frag.h == 0.0 && frag.items.is_empty() && frag.decoration.is_empty() && frag.children.iter().all(is_void)
 }
 
 /// An element whose content is not laid out as its children, or a control that stays in one piece.
@@ -857,6 +872,15 @@ fn definite(len: Len, base: f32) -> Option<f32> {
 }
 
 impl<'a> Context<'a> {
+    /// The metrics of a style's font, which are its parent's when the font is.
+    fn font_line(&self, style: &Style, parent: &Style) -> FontLine {
+        if style.font_size == parent.font_size && style.weight == parent.weight && style.italic == parent.italic && style.families == parent.families {
+            return parent.font_line;
+        }
+        let key = (style.families.clone(), style.font_size.to_bits(), style.weight, style.italic);
+        *self.font_lines.borrow_mut().entry(key).or_insert_with(|| self.measure.font_line(&style.text_style()))
+    }
+
     fn style(&self, node: &Node, parent: &Style) -> Rc<Style> {
         if let Some(style) = self.styles.borrow().get(&node.id()) {
             return Rc::clone(style);
@@ -870,6 +894,7 @@ impl<'a> Context<'a> {
             style.border = [0.0; 4];
             style.background = None;
         }
+        style.font_line = self.font_line(&style, parent);
         let style = Rc::new(style);
         self.styles.borrow_mut().insert(node.id(), Rc::clone(&style));
         style
@@ -1488,7 +1513,9 @@ impl<'a> Context<'a> {
                 }
             }
         };
-        Some((text, Rc::new(computed::marker(own, style, self.viewport))))
+        let mut marker = computed::marker(own, style, self.viewport);
+        marker.font_line = self.font_line(&marker, style);
+        Some((text, Rc::new(marker)))
     }
 
     /// The children of a block's flow, each with the style it inherits from. An inline element that
@@ -1661,7 +1688,7 @@ impl<'a> Context<'a> {
             let top = laid.margin[0];
             // An empty block (no height, content or decoration) has no box of its own:
             // its top and bottom margins collapse together and with its neighbours'.
-            if laid.frag.h == 0.0 && laid.frag.children.is_empty() && laid.frag.items.is_empty() && laid.frag.decoration.is_empty() {
+            if is_void(&laid.frag) {
                 laid.frag.x = x + laid.margin[3];
                 laid.frag.y = y + cursor + gap_above(top);
                 previous_margin = join_margins(join_margins(previous_margin, top), laid.margin[2]);
@@ -2316,7 +2343,7 @@ impl<'a> Context<'a> {
                     self.text_line(x, baseline - style.font_size * 0.3, w, &style, frag);
                 }
                 if let Some(href) = href {
-                    frag.items.push(DisplayItem::Link { href, x, y: baseline - style.font_size, width: w, height: style.font_size * 1.25 });
+                    frag.items.push(DisplayItem::Link { href, x, y: baseline - style.font_line.ascent, width: w, height: style.font_line.ascent + style.font_line.descent });
                 }
             }
         };
@@ -2325,7 +2352,7 @@ impl<'a> Context<'a> {
                 Atom::Word { text, style, href, width, owner, source, .. } => {
                     let baseline = baseline - style.rise;
                     if *owner != usize::MAX && style.visible && !style.no_pointer {
-                        frag.regions.push((*owner, [x, baseline - style.font_size, *width, style.font_size * 1.25]));
+                        frag.regions.push((*owner, [x, baseline - style.font_line.ascent, *width, style.font_line.ascent + style.font_line.descent]));
                     }
                     if source.0 != usize::MAX {
                         let text_style = style.text_style();
@@ -2335,7 +2362,7 @@ impl<'a> Context<'a> {
                             let prefix: String = chars[..i].iter().collect();
                             boundaries.push(x + self.text_width(&prefix, &text_style));
                         }
-                        frag.text_runs.push(crate::rendering::TextRun { node: source.0, start: source.1, x, y: baseline - style.font_size, height: style.font_size * 1.25, boundaries });
+                        frag.text_runs.push(crate::rendering::TextRun { node: source.0, start: source.1, x, y: baseline - style.font_line.ascent, height: style.font_line.ascent + style.font_line.descent, boundaries });
                     }
                     let joinable = run.as_ref().is_some_and(|(_, rx, rw, rs, rh)| Rc::ptr_eq(rs, style) && rh == href && (rx + rw - x).abs() < 0.5);
                     if joinable {
@@ -2351,10 +2378,10 @@ impl<'a> Context<'a> {
                 Atom::Space { style, width, href, owner, source, .. } => {
                     let baseline = baseline - style.rise;
                     if *owner != usize::MAX && style.visible && !style.no_pointer {
-                        frag.regions.push((*owner, [x, baseline - style.font_size, *width, style.font_size * 1.25]));
+                        frag.regions.push((*owner, [x, baseline - style.font_line.ascent, *width, style.font_line.ascent + style.font_line.descent]));
                     }
                     if source.0 != usize::MAX {
-                        frag.text_runs.push(crate::rendering::TextRun { node: source.0, start: source.1, x, y: baseline - style.font_size, height: style.font_size * 1.25, boundaries: vec![x, x + width] });
+                        frag.text_runs.push(crate::rendering::TextRun { node: source.0, start: source.1, x, y: baseline - style.font_line.ascent, height: style.font_line.ascent + style.font_line.descent, boundaries: vec![x, x + width] });
                     }
                     let joinable = run.as_ref().is_some_and(|(_, rx, rw, rs, rh)| Rc::ptr_eq(rs, style) && rh == href && (rx + rw - x).abs() < 0.5);
                     // A zero-width space is only a place a line may break: it adds no character.
@@ -2929,13 +2956,24 @@ impl<'a> Context<'a> {
     fn item_min_content(&self, node: &Node, style: &Style, parent: &Style) -> f32 {
         match node.node_type() {
             NodeType::Text(_) => self.flex_item(node, style, parent, 0.0, Sizing::measure()).frag.w,
-            // Its content's width, whatever width it is given; a replaced element is its own content.
-            NodeType::Element { .. } if !style.width.is_auto() && !is_replaced(&tag(node)) => {
-                let free = Style { width: Len::Auto, ..style.clone() };
-                self.min_content(node, &free)
-            }
             _ => self.min_content(node, style),
         }
+    }
+
+    /// The least width of a flex item's content, whatever width the item is given. A replaced
+    /// element is its own content.
+    fn item_floor(&self, node: &Node, style: &Style, parent: &Style) -> f32 {
+        if style.width.is_auto() || is_replaced(&tag(node)) {
+            return self.item_min_content(node, style, parent);
+        }
+        if let Some(w) = self.content_floor.borrow().get(&node.id()) {
+            return *w;
+        }
+        let free = Style { width: Len::Auto, ..style.clone() };
+        let laid = self.layout_box(node, &free, INFINITE, 0.0, Sizing::measure(), false);
+        let w = laid.frag.w + laid.margin[1] + laid.margin[3];
+        self.content_floor.borrow_mut().insert(node.id(), w);
+        w
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2974,7 +3012,7 @@ impl<'a> Context<'a> {
                 0.0
             } else {
                 // An item gets no narrower than its content, or than its width when that is less.
-                let content = self.item_min_content(node, s, style) - margins[1] - margins[3];
+                let content = self.item_floor(node, s, style) - margins[1] - margins[3];
                 definite(s.width, width).map_or(content, |w| content.min(to_border(w))).min(max_w)
             };
             let base = base.min(max_w);
@@ -3629,8 +3667,9 @@ struct Strut {
 impl Strut {
     fn of(style: &Style) -> Self {
         let line = style.line_px();
-        let half = (line - style.font_size) / 2.0;
-        Strut { ascent: half + style.font_size * 0.8, descent: half + style.font_size * 0.2 }
+        let font = style.font_line;
+        let half = (line - font.ascent - font.descent) / 2.0;
+        Strut { ascent: half + font.ascent, descent: half + font.descent }
     }
 }
 
@@ -4423,6 +4462,20 @@ mod tests {
         let widths = |height: f32| list.element_boxes().iter().filter(|(_, b)| b[3] == height).map(|(_, b)| b[2]).collect::<Vec<_>>();
         assert_eq!(widths(9.0), [200.0, 150.0, 50.0]);
         assert_eq!(widths(7.0), [60.0, 80.0]);
+    }
+
+    #[test]
+    fn margins_collapse_through_a_box_with_only_empty_boxes() {
+        let (list, _) = laid_out("<div style='margin:24px 0'><div></div></div><div style='height:9px'></div>", "", 400.0);
+        let top = list.element_boxes().iter().find(|(_, b)| b[3] == 9.0).unwrap().1[1];
+        let (plain, _) = laid_out("<div style='margin:24px 0'></div><div style='height:9px'></div>", "", 400.0);
+        assert_eq!(top, plain.element_boxes().iter().find(|(_, b)| b[3] == 9.0).unwrap().1[1]);
+    }
+
+    #[test]
+    fn a_transform_origin_may_name_a_depth() {
+        let (list, _) = laid_out("<div style='width:10px;height:10px;transform:rotate(45deg);transform-origin:top left 0'></div><div style='transform:scale(2);transform-origin:50% 50% 0'>a</div>", "", 400.0);
+        assert!(!list.items().is_empty());
     }
 
     #[test]

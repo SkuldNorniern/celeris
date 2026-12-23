@@ -26,6 +26,26 @@ pub trait TextMeasure: Send + Sync {
     fn width_styled(&self, text: &str, style: &TextStyle) -> f32 {
         self.width(text, style.size)
     }
+
+    /// The vertical metrics of the style's font.
+    fn font_line(&self, style: &TextStyle) -> FontLine {
+        FontLine::estimated(style.size)
+    }
+}
+
+/// How far a font reaches above and below the baseline, and how high its lines are when the page
+/// does not say (`line-height: normal`), in pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FontLine {
+    pub ascent: f32,
+    pub descent: f32,
+    pub height: f32,
+}
+
+impl FontLine {
+    pub fn estimated(size: f32) -> Self {
+        Self { ascent: size * 0.8, descent: size * 0.2, height: size * 1.2 }
+    }
 }
 
 /// Font settings shared by layout and the embedder's text painter.
