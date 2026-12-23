@@ -2033,6 +2033,7 @@ fn presentational_hints(tag: &str, node: &Node, style: &mut Style, parent: &Styl
         style.nowrap = true;
     }
     if tag == "table" {
+        style.border_box = true;
         style.cell_spacing = attr("cellspacing").and_then(|v| v.parse().ok());
         style.cell_padding = attr("cellpadding").and_then(|v| v.parse().ok());
         if let Some(b) = attr("border").and_then(|v| v.parse::<f32>().ok()).filter(|b| *b > 0.0) {

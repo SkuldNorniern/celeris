@@ -3485,8 +3485,13 @@ impl<'a> Context<'a> {
         }
         let mut order: Vec<&TableCell> = if fixed_table { Vec::new() } else { cells.iter().collect() };
         order.sort_by_key(|c| c.across);
+        // Columns a cell gives a width, for spare room to pass over.
+        let mut sized: Vec<bool> = given.iter().map(Option::is_some).collect();
         for cell in order {
             let set = fixed_width(cell);
+            if set.is_some() && cell.across == 1 {
+                sized[cell.column] = true;
+            }
             let least = self.min_content(cell.node, &cell.style);
             let min = set.map_or(least, |w| w.max(least));
             let max = set.map_or_else(|| self.max_content(cell.node, &cell.style), |w| w.max(least));
@@ -3522,7 +3527,7 @@ impl<'a> Context<'a> {
                 max_w
             } else {
                 // Columns without a width of their own take the spare room.
-                let free = |c: usize| given[c].is_none();
+                let free = |c: usize| !sized[c];
                 let open: f32 = (0..columns).filter(|c| free(*c)).map(|c| max_w[c]).sum();
                 let (total, open_only) = if open > 0.0 { (open, true) } else { (sum_max, false) };
                 (0..columns)
@@ -4608,6 +4613,20 @@ mod tests {
     fn a_cell_made_taller_by_its_row_clips_at_its_new_height() {
         let items = render("<table><tr><td id='a' style='overflow:hidden'>a</td><td style='height:80px'>b</td></tr></table>", "body { margin: 0 } td { padding: 0 }", 400.0);
         assert!(items.iter().any(|i| matches!(i, DisplayItem::Clip { height, .. } if *height == 80.0)), "{items:?}");
+    }
+
+    #[test]
+    fn spare_table_width_goes_to_the_columns_without_one() {
+        let (list, ids) = laid_out(
+            "<table cellpadding='0' cellspacing='0' width='100%' style='padding:2px'><tr><td id='a' style='width:18px;padding-right:4px'>a</td><td id='b'>b</td><td id='c' style='text-align:right;padding-right:4px'><span id='s'>c</span></td></tr></table>",
+            "body { margin: 0 }",
+            400.0,
+        );
+        let boxes = |id: &str| list.boxes.iter().chain(&list.inline).find(|(node, _)| *node == ids[id]).expect(id).1;
+        assert_eq!(boxes("a")[2], 22.0);
+        let (cell, text) = (boxes("c"), boxes("s"));
+        assert_eq!(cell[0] + cell[2], 398.0);
+        assert_eq!(text[0] + text[2], 394.0);
     }
 
     #[test]
