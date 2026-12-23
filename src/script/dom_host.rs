@@ -1090,7 +1090,8 @@ impl DocumentHost {
                 Ok(Value::String(JsStr::from(self.text_of(id))))
             }
             TEXT_SET => {
-                let text = string_argument(args, 0)?;
+                // textContent and innerHTML are nullable strings: null means the empty string.
+                let text = nullable_string_argument(args, 0)?;
                 self.with_forest(|forest| {
                     let Some(node) = forest.get(id) else { return };
                     if let NodeType::Text(value) | NodeType::Comment(value) = node.node_type_mut() {
@@ -1115,8 +1116,8 @@ impl DocumentHost {
                 out
             })))),
             HTML_SET => {
-                let html = string_argument(args, 0)?;
-                let children = dom_tree::parse_fragment(&html);
+                let html = nullable_string_argument(args, 0)?;
+                let children = if html.is_empty() { Vec::new() } else { dom_tree::parse_fragment(&html) };
                 self.with_forest(|forest| {
                     if forest.get_ref(id).is_some_and(|node| matches!(node.node_type(), NodeType::Element { .. })) {
                         forest.replace_children(id, children);
@@ -1614,6 +1615,14 @@ fn string_value(value: &Value) -> Result<String, Value> {
 
 fn string_argument(args: &[Value], index: usize) -> Result<String, Value> {
     string_value(args.get(index).ok_or_else(|| type_error("Missing required argument"))?)
+}
+
+/// A nullable DOMString argument: null is the empty string, anything else converts as usual.
+fn nullable_string_argument(args: &[Value], index: usize) -> Result<String, Value> {
+    match args.get(index) {
+        Some(Value::Null) => Ok(String::new()),
+        _ => string_argument(args, index),
+    }
 }
 
 fn find_id<'a>(node: &'a Node, id: &str) -> Option<&'a Node> {

@@ -1465,3 +1465,10 @@ fn a_page_that_grows_the_dom_forever_is_stopped() {
     engine.run_script("console.log('dom alive')", "dom-after.js").unwrap();
     assert!(logs(&rx).iter().any(|line| line.contains("dom alive")));
 }
+
+#[test]
+fn null_text_content_and_inner_html_are_empty() {
+    let (mut engine, _root, rx) = fixture();
+    engine.run_script("var p = document.getElementById('target'); p.textContent = null; var a = p.childNodes.length; p.innerHTML = '<i>q</i>'; p.innerHTML = null; var b = p.childNodes.length; var t = document.createTextNode('x'); t.textContent = null; console.log(a, b, t.data === '', p.innerHTML === '');", "null-text.js").unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "0 0 true true");
+}
