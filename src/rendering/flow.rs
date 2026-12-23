@@ -1741,7 +1741,7 @@ impl<'a> Context<'a> {
         match node.node_type() {
             NodeType::Text(text) => {
                 let style = Rc::new(parent.clone());
-                self.text_atoms(text, &style, href, owners, owner, node.id(), out);
+                self.text_atoms(text, &style, href, owners, owner, node.id(), width <= 0.0, out);
             }
             NodeType::Element { .. } => {
                 let style = self.style(node, parent);
@@ -1787,7 +1787,10 @@ impl<'a> Context<'a> {
         }
     }
 
-    fn text_atoms(&self, text: &str, style: &Rc<Style>, href: Option<&str>, owners: &[usize], owner: usize, node: usize, out: &mut Vec<Atom>) {
+    /// `min_content`: the text is measured for its min-content width (a zero-width line). Only then does
+    /// `overflow-wrap: anywhere` make every character a break point; at a real width, a word is split
+    /// only when it is wider than the line (`split_overlong`), as for `break-word`.
+    fn text_atoms(&self, text: &str, style: &Rc<Style>, href: Option<&str>, owners: &[usize], owner: usize, node: usize, min_content: bool, out: &mut Vec<Atom>) {
         let text_style = style.text_style();
         let transformed;
         let text = match style.uppercase {
@@ -1839,7 +1842,7 @@ impl<'a> Context<'a> {
             let chars: Vec<char> = word.chars().collect();
             let mut piece_start = 0usize;
             for i in 1..=chars.len() {
-                let anywhere = style.overflow_wrap == crate::rendering::linebreak::OverflowWrap::Anywhere;
+                let anywhere = min_content && style.overflow_wrap == crate::rendering::linebreak::OverflowWrap::Anywhere;
                 if i < chars.len() && !crate::rendering::linebreak::may_break_at(&chars, i, style.word_break, anywhere) {
                     continue;
                 }
