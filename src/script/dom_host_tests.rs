@@ -1387,3 +1387,35 @@ fn a_script_appended_after_load_runs_and_fires_load() {
     assert!(seen.contains(&"dyn ran".to_string()), "{seen:?}");
     assert!(seen.contains(&"dyn load".to_string()), "{seen:?}");
 }
+
+#[test]
+fn a_page_that_allocates_forever_is_stopped_and_the_browser_lives() {
+    let (mut engine, _root, rx) = page("<html><body></body></html>");
+    let base = super::memory::private_bytes().expect("the process reports its memory");
+    engine.set_memory_limit(base + (192 << 20));
+    let started = std::time::Instant::now();
+    let stopped = engine.run_script("var keep = []; while (true) { keep.push({ a: 1, b: [2, 3] }); }", "forever.js");
+    let message = stopped.expect_err("an endless allocation must be stopped");
+    assert!(message.contains("cancel") || message.contains("memory"), "{message}");
+    let refused = engine.run_script("console.log('still running')", "after.js");
+    assert!(refused.expect_err("the page is over its limit").contains("memory limit"));
+    engine.set_memory_limit(0);
+    engine.run_script("console.log('alive again')", "after-limit.js").unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(120));
+    assert!(logs(&rx).iter().any(|line| line.contains("alive again")));
+}
+
+#[test]
+fn a_page_that_grows_the_dom_forever_is_stopped() {
+    let (mut engine, _root, rx) = page("<html><body></body></html>");
+    let base = super::memory::private_bytes().expect("the process reports its memory");
+    engine.set_memory_limit(base + (96 << 20));
+    let stopped = engine.run_script(
+        "while (true) { var p = document.createElement('p'); p.textContent = 'x'; document.body.appendChild(p); }",
+        "dom-forever.js",
+    );
+    assert!(stopped.is_err(), "endless DOM growth must be stopped");
+    engine.set_memory_limit(0);
+    engine.run_script("console.log('dom alive')", "dom-after.js").unwrap();
+    assert!(logs(&rx).iter().any(|line| line.contains("dom alive")));
+}

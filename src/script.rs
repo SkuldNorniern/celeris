@@ -19,6 +19,7 @@ mod dom_host;
 mod web_host;
 mod indexed_db_host;
 mod worker_host;
+mod memory;
 mod watchdog;
 pub(crate) mod profile;
 mod zlib_host;
@@ -83,6 +84,11 @@ pub struct SelectOptionInfo {
 pub trait ScriptEngine {
     /// Shared interruption signal for the page's bytecode execution.
     fn set_interrupt_flag(&mut self, _flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {}
+
+    /// Sets the most private bytes the process may commit for the page's scripts (0 for none).
+    /// Scripts that would start while the process is over it are not run, and a running one is
+    /// stopped. Defaults to 4 GB, or half of the free memory at first use.
+    fn set_memory_limit(&mut self, _bytes: u64) {}
 
     /// Forgets the previous page's scripts; called before a page's first one.
     fn begin_page(&mut self) {}
@@ -623,6 +629,14 @@ mod liora_engine {
 
     impl LioraEngine {
     fn run_script_on_stack(&mut self, source: &str, origin: &str) -> Result<(), String> {
+        // A page over its memory limit runs no more script; the console says why once per call.
+        if self.watch.over_memory_limit() {
+            let message = format!("{origin}: page memory limit reached; the script was not run");
+            if let Some(console) = &self.console {
+                let _ = console.send(("error".to_string(), message.clone()));
+            }
+            return Err(message);
+        }
         // A stop the embedder asked for applies at once, not at the watchdog's next poll.
         if self.watch.stopped() {
             self.watch.flag.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -669,6 +683,10 @@ mod liora_engine {
 }
 
 impl ScriptEngine for LioraEngine {
+        fn set_memory_limit(&mut self, bytes: u64) {
+            self.watch.set_memory_limit(bytes);
+        }
+
         fn set_interrupt_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
             // The realm sees the watchdog's flag, which also follows this embedder flag.
             self.watch.set_embedder(flag.clone());

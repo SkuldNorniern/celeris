@@ -41,6 +41,8 @@ pub struct Watch {
     spawned: AtomicBool,
     /// How many runs are in progress (a task may run a script inside another).
     depth: AtomicU64,
+    /// The most private bytes the process may commit before the page's scripts are stopped; 0 for none.
+    memory_limit: AtomicU64,
     /// Bit i is set once the warning at `WARN_AT[i]` has been logged for the running task.
     warned: AtomicU64,
     epoch: Instant,
@@ -54,6 +56,7 @@ impl Default for Watch {
             running_since: AtomicU64::new(0),
             spawned: AtomicBool::new(false),
             depth: AtomicU64::new(0),
+            memory_limit: AtomicU64::new(super::memory::default_limit()),
             warned: AtomicU64::new(0),
             epoch: Instant::now(),
         }
@@ -63,6 +66,17 @@ impl Default for Watch {
 impl Watch {
     pub fn set_embedder(&self, flag: Option<Arc<AtomicBool>>) {
         *self.embedder.lock().unwrap_or_else(|e| e.into_inner()) = flag;
+    }
+
+    /// Sets the most private bytes the process may commit before the page's scripts are stopped (0: none).
+    pub fn set_memory_limit(&self, bytes: u64) {
+        self.memory_limit.store(bytes, Ordering::SeqCst);
+    }
+
+    /// Whether the process has committed more memory than the page may use. Scripts do not start then.
+    pub fn over_memory_limit(&self) -> bool {
+        let limit = self.memory_limit.load(Ordering::SeqCst);
+        limit > 0 && super::memory::private_bytes().is_some_and(|used| used > limit)
     }
 
     /// Whether the embedder asked the page to stop.
@@ -122,6 +136,9 @@ fn run(weak: Weak<Watch>) {
             if elapsed > *at && watch.warned.fetch_or(mask, Ordering::SeqCst) & mask == 0 {
                 log::warn!(target: "javascript", "a page task has run for over {} s", at.as_secs());
             }
+        }
+        if watch.over_memory_limit() && !watch.flag.swap(true, Ordering::SeqCst) {
+            log::warn!(target: "javascript", "page memory is over its limit; the running script is being stopped");
         }
         let limit = hard_limit();
         if elapsed > limit && !watch.flag.swap(true, Ordering::SeqCst) {
