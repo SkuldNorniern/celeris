@@ -1000,6 +1000,7 @@ fetch(url).then(function (response) { return response.arrayBuffer(); }).then(fun
     assert_eq!(next_log_while_pumping(&mut engine, &rx), "bytes 10485760 97 97");
 }
 
+#[test]
 fn blobs_files_and_form_data_hold_their_bytes() {
     let (mut engine, _root, rx) = secure_fixture();
     engine
