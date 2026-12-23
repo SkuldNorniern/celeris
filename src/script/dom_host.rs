@@ -1079,6 +1079,28 @@ impl DocumentHost {
             .map_err(|name| dom_exception(heap, name, "The node cannot be inserted here", if name == "NotFoundError" { 8 } else { 3 }))
     }
 
+    /// Setting a textarea's value does not change its child nodes in a browser. When the textarea
+    /// has one text child, its data is replaced in place so the node keeps its identity (a template
+    /// binding on that text stays attached); otherwise the value replaces the children.
+    fn set_textarea_value(&self, id: usize, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
+        let text = string_argument(args, 0)?;
+        let single_text = self.with_forest(|forest| {
+            forest.get_ref(id).is_some_and(|node| matches!(node.children(), [child] if matches!(child.node_type(), NodeType::Text(_))))
+        });
+        if single_text {
+            self.with_forest(|forest| {
+                if let Some(child) = forest.get(id).and_then(|node| node.children_mut().first_mut())
+                    && let NodeType::Text(value) = child.node_type_mut()
+                {
+                    value.clear();
+                    value.push_str(&text);
+                }
+            });
+            return Ok(Value::Undefined);
+        }
+        self.node_accessor(id, TEXT_SET, args, heap)
+    }
+
     fn node_accessor(&self, id: usize, binding: u32, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
         let root_id = self.root.borrow().id();
         match binding {
@@ -1242,7 +1264,7 @@ impl DocumentHost {
             b if (REFLECT_SET..REFLECT_SET + REFLECTED.len() as u32).contains(&b) => {
                 let attribute = REFLECTED[(b - REFLECT_SET) as usize].1;
                 if attribute == "value" && self.is_textarea(id) {
-                    return self.node_accessor(id, TEXT_SET, args, heap);
+                    return self.set_textarea_value(id, args, heap);
                 }
                 self.set_attribute(id, attribute, Some(string_argument(args, 0)?));
                 Ok(Value::Undefined)

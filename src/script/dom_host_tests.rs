@@ -1472,3 +1472,10 @@ fn null_text_content_and_inner_html_are_empty() {
     engine.run_script("var p = document.getElementById('target'); p.textContent = null; var a = p.childNodes.length; p.innerHTML = '<i>q</i>'; p.innerHTML = null; var b = p.childNodes.length; var t = document.createTextNode('x'); t.textContent = null; console.log(a, b, t.data === '', p.innerHTML === '');", "null-text.js").unwrap();
     assert_eq!(rx.try_recv().unwrap().1, "0 0 true true");
 }
+
+#[test]
+fn textarea_value_keeps_its_text_node() {
+    let (mut engine, _root, rx) = fixture();
+    engine.run_script("var t = document.createElement('textarea'); t.appendChild(document.createTextNode('{{v}}')); var kept = t.firstChild; t.value = 'x'; var same = t.firstChild === kept; var e = document.createElement('textarea'); e.value = 'y'; console.log(same, t.textContent, t.value, t.childNodes.length, e.textContent);", "ta-value.js").unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "true x x 1 y");
+}
