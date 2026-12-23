@@ -558,7 +558,7 @@ mod liora_engine {
         fn run_timed(&mut self, source: &str, origin: &str) -> std::time::Duration {
             let started = std::time::Instant::now();
             if let Err(error) = self.run_script(source, origin) {
-                log::warn!(target: "javascript", "{error}");
+                warn_error(&error);
             }
             let took = started.elapsed();
             if took > LONG_TASK {
@@ -569,6 +569,17 @@ mod liora_engine {
                 log::warn!(target: "javascript", "a {origin} task ran for {} ms: {}", took.as_millis(), last);
             }
             took
+        }
+    }
+
+    /// How the error of a script refused for memory ends.
+    const MEMORY_REFUSAL: &str = "page memory limit reached; the script was not run";
+
+    /// Logs a script error. A memory refusal was already reported once by `run_script_on_stack`.
+    fn warn_error(error: &impl std::fmt::Display) {
+        let error = error.to_string();
+        if !error.ends_with(MEMORY_REFUSAL) {
+            log::warn!(target: "javascript", "{error}");
         }
     }
 
@@ -585,7 +596,7 @@ mod liora_engine {
                     layout.set_link_sheet(node, &text);
                 }
                 if let Err(error) = self.run_script(&format!("__celeris_dynamic_done({node}, true);"), "inserted") {
-                    log::warn!(target: "javascript", "{error}");
+                    warn_error(&error);
                 }
             }
             while let Some(script) = self.web.take_dynamic() {
@@ -600,12 +611,12 @@ mod liora_engine {
                     let module = super::ModuleSource { url: script.url.clone(), source: script.text.clone(), resolved };
                     let result = self.run_modules(&script.url, vec![module]);
                     if let Err(error) = &result {
-                        log::warn!(target: "javascript", "{error}");
+                        warn_error(&error);
                     }
                     if script.node != 0 {
                         let done = format!("__celeris_dynamic_done({}, {});", script.node, result.is_ok());
                         if let Err(error) = self.run_script(&done, "inserted") {
-                            log::warn!(target: "javascript", "{error}");
+                            warn_error(&error);
                         }
                     }
                     continue;
@@ -616,11 +627,11 @@ mod liora_engine {
                 let result = self.run_script(&text, &script.url);
                 self.set_current_script(None);
                 if let Err(error) = &result {
-                    log::warn!(target: "javascript", "{error}");
+                    warn_error(&error);
                 }
                 let done = format!("__celeris_dynamic_done({}, {});", script.node, result.is_ok());
                 if let Err(error) = self.run_script(&done, "inserted") {
-                    log::warn!(target: "javascript", "{error}");
+                    warn_error(&error);
                 }
             }
             handled
@@ -631,7 +642,7 @@ mod liora_engine {
     fn run_script_on_stack(&mut self, source: &str, origin: &str) -> Result<(), String> {
         // A page over its memory limit runs no more script; the console says why once per call.
         if self.watch.over_memory_limit() {
-            let message = format!("{origin}: page memory limit reached; the script was not run");
+            let message = format!("{origin}: {MEMORY_REFUSAL}");
             if self.watch.first_refusal() {
                 log::warn!(target: "javascript", "{message}");
                 if let Some(console) = &self.console {
@@ -753,7 +764,7 @@ impl ScriptEngine for LioraEngine {
 
         fn run_host_call(&mut self, call: &str) {
             if let Err(error) = self.run_script(call, "host call") {
-                log::warn!(target: "javascript", "{error}");
+                warn_error(&error);
             }
         }
 
@@ -969,7 +980,7 @@ impl ScriptEngine for LioraEngine {
             self.realm.set_global("__celeris_event_type", Value::String(event_type.into()));
             let script = "__celeris_event_result = __celeris_fire(__celeris_event_target, __celeris_event_type, true);";
             if let Err(error) = self.run_script(script, "user event") {
-                log::warn!(target: "javascript", "{error}");
+                warn_error(&error);
             }
             let proceed = self.realm.get_global("__celeris_event_result") != Value::Bool(false);
             self.realm.set_global("__celeris_event_target", Value::Undefined);
@@ -987,7 +998,7 @@ impl ScriptEngine for LioraEngine {
             self.realm.set_global("__celeris_event_type", Value::String(event_type.into()));
             let script = "__celeris_fire(__celeris_event_target, __celeris_event_type, false);";
             if let Err(error) = self.run_script(script, "element event") {
-                log::warn!(target: "javascript", "{error}");
+                warn_error(&error);
             }
             self.realm.set_global("__celeris_event_target", Value::Undefined);
         }
