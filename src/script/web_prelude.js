@@ -1096,9 +1096,19 @@
   // MutationObserver: the changes script code makes through the DOM methods (insertion, removal,
   // attributes, text and innerHTML) queue records for each observer that watches the node or, with
   // subtree, one of its ancestors. Records are delivered in a microtask, as a browser does.
-  var moRegistrations = [];
+  // Each node keeps the registrations that target it (`__moRegs`) and each observer keeps its own
+  // (`__moRegs`) and its pending queue (`__moQueue`), so a mutation looks only at the nodes it touches.
   var moQueues = [];
   var moScheduled = false;
+  var moSeq = 0;
+  var moLive = 0;
+  function moDrop(reg) {
+    var list = reg.target.__moRegs;
+    if (list) list.splice(list.indexOf(reg), 1);
+    var own = reg.observer.__moRegs;
+    if (own) own.splice(own.indexOf(reg), 1);
+    moLive--;
+  }
   function MutationObserver(callback) {
     if (typeof callback !== 'function') {
       throw new TypeError("Failed to construct 'MutationObserver': The callback provided as parameter 1 is not a function.");
@@ -1122,43 +1132,56 @@
     if (!opts.childList && !opts.attributes && !opts.characterData) {
       throw new TypeError("Failed to execute 'observe' on 'MutationObserver': The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.");
     }
-    for (var i = moRegistrations.length - 1; i >= 0; i--) {
-      if (moRegistrations[i].observer === this && moRegistrations[i].target === target) moRegistrations.splice(i, 1);
+    var own = this.__moRegs || (this.__moRegs = []);
+    for (var i = own.length - 1; i >= 0; i--) {
+      if (own[i].target === target) moDrop(own[i]);
     }
-    moRegistrations.push({ observer: this, target: target, options: opts });
+    var list = target.__moRegs || (target.__moRegs = []);
+    var reg = { observer: this, target: target, options: opts, seq: ++moSeq };
+    list.push(reg);
+    own.push(reg);
+    moLive++;
   };
   MutationObserver.prototype.disconnect = function () {
-    moRegistrations = moRegistrations.filter(function (r) { return r.observer !== this; }, this);
+    var own = this.__moRegs || [];
+    while (own.length) moDrop(own[own.length - 1]);
     moQueues = moQueues.filter(function (q) { return q.observer !== this; }, this);
+    this.__moQueue = null;
   };
   MutationObserver.prototype.takeRecords = function () {
     var taken = [];
-    moQueues = moQueues.filter(function (q) {
-      if (q.observer === this) { taken = taken.concat(q.records); return false; }
-      return true;
-    }, this);
+    var queue = this.__moQueue;
+    if (queue) {
+      taken = queue.records;
+      moQueues = moQueues.filter(function (q) { return q !== queue; });
+      this.__moQueue = null;
+    }
     return taken;
   };
   function moWants(options, kind) {
     return kind === 'childList' ? options.childList : kind === 'attributes' ? options.attributes : options.characterData;
   }
   function moEnqueue(node, kind, record) {
+    if (!moLive) return;
+    // The registrations that apply: those on the node, and subtree ones on its ancestors.
+    var found = [];
+    var here = node.__moRegs;
+    if (here) for (var i = 0; i < here.length; i++) found.push(here[i]);
+    for (var a = node.parentNode; a; a = a.parentNode) {
+      var above = a.__moRegs;
+      if (above) for (var k = 0; k < above.length; k++) if (above[k].options.subtree) found.push(above[k]);
+    }
+    if (!found.length) return;
+    found.sort(function (x, y) { return x.seq - y.seq; });
     var seen = [];
-    for (var i = 0; i < moRegistrations.length; i++) {
-      var reg = moRegistrations[i];
+    for (var r = 0; r < found.length; r++) {
+      var reg = found[r];
       if (!moWants(reg.options, kind)) continue;
       if (kind === 'attributes' && reg.options.attributeFilter && reg.options.attributeFilter.indexOf(record.attributeName) < 0) continue;
-      var inScope = reg.target === node;
-      if (!inScope && reg.options.subtree) {
-        for (var a = node.parentNode; a; a = a.parentNode) {
-          if (a === reg.target) { inScope = true; break; }
-        }
-      }
-      if (!inScope || seen.indexOf(reg.observer) >= 0) continue;
+      if (seen.indexOf(reg.observer) >= 0) continue;
       seen.push(reg.observer);
-      var entry = null;
-      for (var q = 0; q < moQueues.length; q++) if (moQueues[q].observer === reg.observer) entry = moQueues[q];
-      if (!entry) { entry = { observer: reg.observer, records: [] }; moQueues.push(entry); }
+      var entry = reg.observer.__moQueue;
+      if (!entry) { entry = reg.observer.__moQueue = { observer: reg.observer, records: [] }; moQueues.push(entry); }
       var copy = {};
       for (var key in record) copy[key] = record[key];
       if (kind === 'attributes' && !reg.options.attributeOldValue) copy.oldValue = null;
@@ -1176,6 +1199,7 @@
     moQueues = [];
     for (var i = 0; i < batches.length; i++) {
       var batch = batches[i];
+      batch.observer.__moQueue = null;
       if (!batch.records.length) continue;
       try {
         batch.observer.__callback.call(batch.observer, batch.records, batch.observer);

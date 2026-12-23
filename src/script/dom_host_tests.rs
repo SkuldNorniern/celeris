@@ -1479,3 +1479,28 @@ fn textarea_value_keeps_its_text_node() {
     engine.run_script("var t = document.createElement('textarea'); t.appendChild(document.createTextNode('{{v}}')); var kept = t.firstChild; t.value = 'x'; var same = t.firstChild === kept; var e = document.createElement('textarea'); e.value = 'y'; console.log(same, t.textContent, t.value, t.childNodes.length, e.textContent);", "ta-value.js").unwrap();
     assert_eq!(rx.try_recv().unwrap().1, "true x x 1 y");
 }
+
+#[test]
+fn mutation_observers_deliver_in_creation_order_and_respect_disconnect() {
+    let (mut engine, _root, rx) = fixture();
+    engine.run_script(r#"
+        var log = [];
+        var root = document.getElementById('target');
+        var a = new MutationObserver(function (r) { log.push('a' + r.length); });
+        a.observe(root, { childList: true, subtree: true });
+        var b = new MutationObserver(function (r) { log.push('b' + r.length); });
+        b.observe(document.body, { childList: true });
+        var c = new MutationObserver(function (r) { log.push('c' + r.length); });
+        c.observe(document.body, { childList: true, subtree: true });
+        var d = new MutationObserver(function () { log.push('d'); });
+        d.observe(root, { childList: true });
+        d.disconnect();
+        root.appendChild(document.createElement('i'));
+        var e = new MutationObserver(function () { log.push('e'); });
+        e.observe(root, { childList: true });
+        root.appendChild(document.createElement('u'));
+        var taken = e.takeRecords().length;
+        Promise.resolve().then(function () { console.log(log.join(','), taken); });
+    "#, "mo-order.js").unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "a2,c2 1");
+}
