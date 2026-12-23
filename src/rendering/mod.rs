@@ -1267,18 +1267,20 @@ impl DisplayList {
     /// offset in its text, the nearest boundary of the run on that line. `None` when no text is there.
     pub fn text_offset_at(&self, point: (f32, f32)) -> Option<(usize, usize)> {
         // The run whose line holds the point (in the run's own space, under its transform), then the
-        // nearest boundary within it.
-        let mut best: Option<(f32, &TextRun, (f32, f32))> = None;
+        // nearest boundary within it. Between two lines, or a little above or below one, the nearest
+        // line counts.
+        let mut best: Option<((f32, f32), &TextRun, (f32, f32))> = None;
         for (i, run) in self.text_runs.iter().enumerate() {
             let Some((px, py)) = Self::to_layout(point, self.run_transforms.get(i).copied().flatten()) else { continue };
-            if py < run.y || py >= run.y + run.height {
+            let above = (run.y - py).max(py - (run.y + run.height)).max(0.0);
+            if above > run.height * 0.5 {
                 continue;
             }
             let left = run.x;
             let right = run.boundaries.last().copied().unwrap_or(run.x);
             let distance = if px < left { left - px } else if px > right { px - right } else { 0.0 };
-            if best.map_or(true, |(d, _, _)| distance < d) {
-                best = Some((distance, run, (px, py)));
+            if best.map_or(true, |(d, _, _)| (above, distance) < d) {
+                best = Some(((above, distance), run, (px, py)));
             }
         }
         let (_, run, (px, _)) = best?;
