@@ -841,63 +841,70 @@ fn length(value: &Value, font: f32, viewport: Viewport) -> Option<Len> {
 }
 
 /// `calc()` with `+ - * /` over lengths and numbers.
+/// One operand of `calc()`: a length (`px` plus `pct` of the containing block) or a plain number.
+#[derive(Clone, Copy)]
+enum CalcTerm {
+    Len(f32, f32),
+    Num(f32),
+}
+
 fn calc(args: &[Value], font: f32, viewport: Viewport) -> Option<Len> {
-    #[derive(Clone, Copy)]
-    enum Term {
-        Len(f32, f32),
-        Num(f32),
+    match calc_term(args, font, viewport)? {
+        CalcTerm::Len(px, pct) => Some(Len::Fixed { px, pct }),
+        CalcTerm::Num(n) => Some(Len::Fixed { px: n, pct: 0.0 }),
     }
-    let term = |value: &Value| -> Option<Term> {
+}
+
+/// Evaluates a `calc()` argument list. A parenthesised group made of plain numbers stays a number
+/// (`(0.9 * 16)` in `1rem / (0.9 * 16)`), so a length divided by it is still a length.
+fn calc_term(args: &[Value], font: f32, viewport: Viewport) -> Option<CalcTerm> {
+    let term = |value: &Value| -> Option<CalcTerm> {
         if let Value::Keyword(k) = value
             && let Ok(n) = k.parse::<f32>()
         {
-            return Some(Term::Num(n));
+            return Some(CalcTerm::Num(n));
         }
         match length(value, font, viewport)? {
-            Len::Fixed { px, pct } => Some(Term::Len(px, pct)),
+            Len::Fixed { px, pct } => Some(CalcTerm::Len(px, pct)),
             Len::Auto => None,
         }
     };
+    // The running sum, and whether any length went into it (without one, the result is a number).
     let mut sum = (0.0f32, 0.0f32);
-    let mut current: Option<Term> = None;
+    let mut saw_len = false;
+    let mut current: Option<CalcTerm> = None;
     let mut sign = 1.0f32;
     let mut pending: Option<char> = None;
-    let flush = |current: Option<Term>, sign: f32, sum: &mut (f32, f32)| {
-        match current {
-            Some(Term::Len(px, pct)) => {
-                sum.0 += sign * px;
-                sum.1 += sign * pct;
-            }
-            Some(Term::Num(n)) => sum.0 += sign * n,
-            None => {}
+    let flush = |current: Option<CalcTerm>, sign: f32, sum: &mut (f32, f32), saw_len: &mut bool| match current {
+        Some(CalcTerm::Len(px, pct)) => {
+            *saw_len = true;
+            sum.0 += sign * px;
+            sum.1 += sign * pct;
         }
+        Some(CalcTerm::Num(n)) => sum.0 += sign * n,
+        None => {}
     };
     for arg in args {
         match arg {
             Value::Keyword(k) if k == "+" || k == "-" => {
-                flush(current.take(), sign, &mut sum);
+                flush(current.take(), sign, &mut sum, &mut saw_len);
                 sign = if k == "-" { -1.0 } else { 1.0 };
             }
             Value::Keyword(k) if k == "*" || k == "/" => pending = k.chars().next(),
             Value::Function(..) | Value::Length(..) | Value::Keyword(_) => {
                 let t = match arg {
-                    Value::Function(name, inner) if name.is_empty() || name.eq_ignore_ascii_case("calc") => {
-                        match calc(inner, font, viewport)? {
-                            Len::Fixed { px, pct } => Term::Len(px, pct),
-                            Len::Auto => return None,
-                        }
-                    }
+                    Value::Function(name, inner) if name.is_empty() || name.eq_ignore_ascii_case("calc") => calc_term(inner, font, viewport)?,
                     _ => term(arg)?,
                 };
                 current = Some(match (current, pending.take(), t) {
-                    (Some(Term::Len(px, pct)), Some('*'), Term::Num(n)) | (Some(Term::Num(n)), Some('*'), Term::Len(px, pct)) => Term::Len(px * n, pct * n),
-                    (Some(Term::Len(px, pct)), Some('/'), Term::Num(n)) if n != 0.0 => Term::Len(px / n, pct / n),
-                    (Some(Term::Num(a)), Some('*'), Term::Num(b)) => Term::Num(a * b),
-                    (Some(Term::Num(a)), Some('/'), Term::Num(b)) if b != 0.0 => Term::Num(a / b),
+                    (Some(CalcTerm::Len(px, pct)), Some('*'), CalcTerm::Num(n)) | (Some(CalcTerm::Num(n)), Some('*'), CalcTerm::Len(px, pct)) => CalcTerm::Len(px * n, pct * n),
+                    (Some(CalcTerm::Len(px, pct)), Some('/'), CalcTerm::Num(n)) if n != 0.0 => CalcTerm::Len(px / n, pct / n),
+                    (Some(CalcTerm::Num(a)), Some('*'), CalcTerm::Num(b)) => CalcTerm::Num(a * b),
+                    (Some(CalcTerm::Num(a)), Some('/'), CalcTerm::Num(b)) if b != 0.0 => CalcTerm::Num(a / b),
                     (None, _, t) => t,
                     (Some(previous), None, t) => {
                         // A space-separated `-10px` after a term.
-                        flush(Some(previous), sign, &mut sum);
+                        flush(Some(previous), sign, &mut sum, &mut saw_len);
                         sign = 1.0;
                         t
                     }
@@ -907,8 +914,8 @@ fn calc(args: &[Value], font: f32, viewport: Viewport) -> Option<Len> {
             _ => return None,
         }
     }
-    flush(current, sign, &mut sum);
-    Some(Len::Fixed { px: sum.0, pct: sum.1 })
+    flush(current, sign, &mut sum, &mut saw_len);
+    Some(if saw_len { CalcTerm::Len(sum.0, sum.1) } else { CalcTerm::Num(sum.0) })
 }
 
 fn number(value: &Value) -> Option<f32> {
@@ -2198,6 +2205,21 @@ mod tests {
 
     fn viewport() -> Viewport {
         Viewport { width: 1000.0, height: 800.0 }
+    }
+
+    #[test]
+    fn calc_keeps_a_group_of_numbers_a_number_so_a_length_divided_by_it_is_a_length() {
+        // DuckDuckGo sizes result titles with `calc(var(--px-in-rem) * 22)`, where --px-in-rem is
+        // `(1rem / (0.9 * 16))`; the group must stay a number for the division to be a length.
+        let value = |k: &str| Value::Keyword(k.to_string());
+        let rem = Value::Length(1.0, Unit::Rem);
+        let group = Value::Function(String::new(), vec![value("0.9"), value("*"), value("16")]);
+        let inner = Value::Function(String::new(), vec![rem, value("/"), group]);
+        let len = calc(&[inner, value("*"), value("22")], 16.0, viewport()).expect("calc resolves");
+        match len {
+            Len::Fixed { px, .. } => assert!((px - 22.0 * 16.0 / 14.4).abs() < 0.01, "{px}"),
+            Len::Auto => panic!("auto"),
+        }
     }
 
     fn style_of(css: &str, html: &str) -> Style {
