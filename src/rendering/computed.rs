@@ -440,7 +440,7 @@ impl Style {
             height: Len::Auto,
             min_width: Len::Auto,
             max_width: Len::Auto,
-            min_height: Len::ZERO,
+            min_height: Len::Auto,
             max_height: Len::Auto,
             border_box: false,
             margin: [Len::ZERO; 4],
@@ -2258,7 +2258,7 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                     "height" | "block-size" => style.height = l,
                     "min-width" => style.min_width = l,
                     "max-width" => style.max_width = l,
-                    "min-height" => style.min_height = if l.is_auto() { Len::ZERO } else { l },
+                    "min-height" => style.min_height = l,
                     _ => style.max_height = l,
                 }
             }

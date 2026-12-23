@@ -307,6 +307,7 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         scrolls,
         styles: RefCell::new(HashMap::new()),
         max_content: RefCell::new(HashMap::new()),
+        items: RefCell::new(HashMap::new()),
         min_content: RefCell::new(HashMap::new()),
         floats: RefCell::new(vec![Vec::new()]),
         origin: Cell::new((0.0, 0.0)),
@@ -335,10 +336,10 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
     } else {
         (root, initial)
     };
-    let style = context.style(node, &parent);
     computed::set_rem(None);
-    if style.display == Display::None {
+    let style = context.style(node, &parent);
     computed::set_rem(Some(style.font_size));
+    if style.display == Display::None {
         return list;
     }
     // The root's pictures, or else the body's, are painted on the canvas instead of their box.
@@ -406,6 +407,9 @@ struct Context<'a> {
     scrolls: &'a HashMap<usize, f32>,
     styles: RefCell<HashMap<usize, Rc<Style>>>,
     max_content: RefCell<HashMap<usize, f32>>,
+    /// Flex items laid out at a width and height: an outer flex box that resizes an inner one
+    /// lays the same items out again.
+    items: RefCell<HashMap<(usize, [u32; 4]), Laid>>,
     min_content: RefCell<HashMap<usize, f32>>,
     /// Floats of each open block formatting context, innermost last, in
     /// that context's coordinates.
@@ -497,6 +501,7 @@ struct Frag {
     text_runs: Vec<crate::rendering::TextRun>,
 }
 
+#[derive(Clone)]
 struct Laid {
     frag: Frag,
     /// Resolved margins; `auto` counts as zero here.
@@ -1233,6 +1238,15 @@ impl<'a> Context<'a> {
         }
         frag.w = w;
         frag.h = h + frame_h;
+        // A button's content sits in its middle.
+        let mut baseline = baseline;
+        if tag == "button" && h > content_h && !sizing.measure && !style.display.is_flex() && !style.display.is_grid() {
+            let down = ((h - content_h) / 2.0).floor();
+            for child in &mut frag.children {
+                child.y += down;
+            }
+            baseline = baseline.map(|b| b + down);
+        }
         if !sizing.measure && border.iter().chain(&padding).any(|width| *width != 0.0) {
             let mut edges = [0.0; 8];
             edges[..4].copy_from_slice(&border);
@@ -2948,7 +2962,48 @@ impl<'a> Context<'a> {
             }
             return Laid { frag, margin: [0.0; 4], auto_margin: [false; 4], baseline };
         }
-        self.layout_box(node, style, cb, sizing.width.map(|w| w + resolve_edges(&style.margin, cb)[1] + resolve_edges(&style.margin, cb)[3]).unwrap_or(cb), sizing, true)
+        let avail = sizing.width.map(|w| w + resolve_edges(&style.margin, cb)[1] + resolve_edges(&style.margin, cb)[3]).unwrap_or(cb);
+        if sizing.measure || !self.follows_height(node, style) {
+            return self.layout_box(node, style, cb, avail, sizing, true);
+        }
+        let bits = |v: Option<f32>| v.unwrap_or(f32::NAN).to_bits();
+        // Percentage heights in it depend on the container's.
+        let key = (node.id(), [bits(sizing.width), bits(sizing.height), cb.to_bits(), self.cb_height.get().to_bits()]);
+        if let Some(laid) = self.items.borrow().get(&key) {
+            return laid.clone();
+        }
+        let laid = self.layout_box(node, style, cb, avail, sizing, true);
+        self.items.borrow_mut().insert(key, laid.clone());
+        laid
+    }
+
+    /// Whether the content of a flex item is placed by the item's height.
+    fn follows_height(&self, node: &Node, style: &Style) -> bool {
+        matches!(node.node_type(), NodeType::Element { .. })
+            && (style.display.is_flex()
+                || style.display.is_grid()
+                || style.overflow_hidden
+                || style.position != Position::Static
+                || style.clip_shape.is_some()
+                || node.is_element("button")
+                || node.children().iter().any(|child| {
+                    matches!(child.node_type(), NodeType::Element { .. })
+                        && matches!(self.style(child, style).height, Len::Fixed { pct, .. } if pct != 0.0)
+                }))
+    }
+
+    /// A flex item laid out already, now `height` high (border box).
+    fn resized(&self, node: &Node, style: &Style, parent: &Style, cb: f32, mut laid: Laid, height: f32) -> Laid {
+        if (laid.frag.h - height).abs() < 0.01 {
+            return laid;
+        }
+        if self.follows_height(node, style) {
+            return self.flex_item(node, style, parent, cb, Sizing { width: Some(laid.frag.w), height: Some(height), measure: false });
+        }
+        laid.frag.h = height;
+        laid.frag.decoration.clear();
+        self.decorate(&mut laid.frag, style);
+        laid
     }
 
     fn item_max_content(&self, node: &Node, style: &Style, parent: &Style) -> f32 {
@@ -3124,8 +3179,20 @@ impl<'a> Context<'a> {
             }
             // Main axis: auto margins take free space first.
             let autos: usize = line_items.iter().map(|i| usize::from(i.auto[1]) + usize::from(i.auto[3])).sum();
-            let (mut lead, between) = if autos > 0 || free <= 0.0 {
+            // Items too wide for the line hang out of both sides, or of its start.
+            let over = if measure || width >= INFINITE {
+                0.0
+            } else {
+                (width - gaps - laid.iter().map(|l| l.frag.w + l.margin[1] + l.margin[3]).sum::<f32>()).min(0.0)
+            };
+            let (mut lead, between) = if autos > 0 {
                 (0.0, 0.0)
+            } else if free <= 0.0 {
+                match style.justify {
+                    Justify::Center => (over / 2.0, 0.0),
+                    Justify::End if !style.reverse => (over, 0.0),
+                    _ => (0.0, 0.0),
+                }
             } else {
                 let n = laid.len() as f32;
                 // `row-reverse` starts at the right.
@@ -3149,7 +3216,7 @@ impl<'a> Context<'a> {
             let first_line_baseline = laid.iter().filter_map(|l| l.baseline).fold(None, |a: Option<f32>, b| Some(a.map_or(b, |a| a.max(b))));
             for (k, mut l) in laid.into_iter().enumerate() {
                 let item = &line_items[k];
-                let s = &items[range.start + k].1;
+                let (node, s) = &items[range.start + k];
                 if item.auto[3] {
                     cursor += per_auto;
                 }
@@ -3166,10 +3233,7 @@ impl<'a> Context<'a> {
                         if !measure && s.height.is_auto() && !(item.auto[0] || item.auto[2]) {
                             let stretched = cross - l.margin[0] - l.margin[2];
                             if stretched > l.frag.h {
-                                // Re-decorate at the stretched height.
-                                l.frag.h = stretched;
-                                l.frag.decoration.clear();
-                                self.decorate(&mut l.frag, s);
+                                l = self.resized(node, s, style, width, l, stretched);
                             }
                         }
                         0.0
@@ -3217,14 +3281,23 @@ impl<'a> Context<'a> {
             extent = extent.max(l.frag.w + l.margin[1] + l.margin[3]);
             laid.push(l);
         }
-        let total: f32 = laid.iter().map(|l| l.frag.h + l.margin[0] + l.margin[2]).sum::<f32>() + gap * laid.len().saturating_sub(1) as f32;
+        let gaps = gap * laid.len().saturating_sub(1) as f32;
+        // In a container of definite height the items flex from their bases.
+        let mut flexed = false;
+        if let Some(height) = height.filter(|_| !measure) {
+            let targets = self.column_heights(items, &laid, width, height - gaps);
+            flexed = items.iter().any(|(_, s)| s.grow > 0.0);
+            laid = laid.into_iter().zip(targets).zip(items).map(|((l, target), (node, s))| self.resized(node, s, style, width, l, target)).collect();
+        }
+        let total: f32 = laid.iter().map(|l| l.frag.h + l.margin[0] + l.margin[2]).sum::<f32>() + gaps;
         // Free space is measured against the container's used height: its
         // definite height, or else its px min-height.
         let main = height.or_else(|| definite(style.min_height, 0.0).filter(|m| *m > 0.0));
-        let mut free = main.map(|h| h - total).unwrap_or(0.0).max(0.0);
+        let over = main.map(|h| h - total).unwrap_or(0.0);
+        let mut free = over.max(0.0);
         let grow: f32 = items.iter().map(|(_, s)| s.grow).sum();
         let mut grown = vec![0.0f32; laid.len()];
-        if free > 0.0 && grow > 0.0 && !measure {
+        if free > 0.0 && grow > 0.0 && !measure && !flexed {
             for (k, (_, s)) in items.iter().enumerate() {
                 grown[k] = free * s.grow / grow.max(1.0);
             }
@@ -3232,8 +3305,8 @@ impl<'a> Context<'a> {
         }
         let n = laid.len() as f32;
         let (mut cursor, between) = match style.justify {
-            Justify::End => (free, 0.0),
-            Justify::Center => (free / 2.0, 0.0),
+            Justify::End => (if height.is_some() { over } else { free }, 0.0),
+            Justify::Center => (if height.is_some() { over } else { free } / 2.0, 0.0),
             Justify::SpaceBetween if n > 1.0 => (0.0, free / (n - 1.0)),
             Justify::SpaceAround if n > 0.0 => (free / n / 2.0, free / n),
             Justify::SpaceEvenly => (free / (n + 1.0), free / (n + 1.0)),
@@ -3241,11 +3314,10 @@ impl<'a> Context<'a> {
         };
         let mut baseline = None;
         for (k, mut l) in laid.into_iter().enumerate() {
-            let s = &items[k].1;
+            let (node, s) = &items[k];
             if grown[k] > 0.0 {
-                l.frag.h += grown[k];
-                l.frag.decoration.clear();
-                self.decorate(&mut l.frag, s);
+                let height = l.frag.h + grown[k];
+                l = self.resized(node, s, style, width, l, height);
             }
             let align = s.align_self.unwrap_or(style.align_items);
             let outer_w = l.frag.w + l.margin[1] + l.margin[3];
@@ -3273,6 +3345,72 @@ impl<'a> Context<'a> {
         }
         let used = (cursor - if n > 0.0 { gap + between } else { 0.0 }).max(0.0);
         (height.unwrap_or(used), extent, baseline)
+    }
+
+    /// The border-box heights of a column's items in `room` (the gaps taken off).
+    fn column_heights(&self, items: &[(&Node, Rc<Style>)], laid: &[Laid], width: f32, room: f32) -> Vec<f32> {
+        struct Item {
+            base: f32,
+            min: f32,
+            max: f32,
+            grow: f32,
+            shrink: f32,
+        }
+        let sized: Vec<Item> = items
+            .iter()
+            .zip(laid)
+            .map(|((node, s), l)| {
+                if !matches!(node.node_type(), NodeType::Element { .. }) {
+                    return Item { base: l.frag.h, min: l.frag.h, max: l.frag.h, grow: 0.0, shrink: 0.0 };
+                }
+                let padding = resolve_edges(&s.padding, width);
+                let frame = padding[0] + padding[2] + s.border[0] + s.border[2];
+                let to_border = |h: f32| if s.border_box { h.max(frame) } else { h + frame };
+                let max = definite(s.max_height, room).map_or(f32::INFINITY, to_border);
+                // No lower than its content, unless that can be scrolled or clipped.
+                let min = match definite(s.min_height, room) {
+                    Some(min) => to_border(min),
+                    _ if s.overflow_hidden => frame,
+                    _ => l.frag.h.min(max),
+                };
+                let base = definite(s.basis, room).map_or(l.frag.h, to_border);
+                Item { base, min, max: max.max(min), grow: s.grow, shrink: s.shrink }
+            })
+            .collect();
+        let margins: f32 = laid.iter().map(|l| l.margin[0] + l.margin[2]).sum();
+        let room = room - margins;
+        let clamped = |k: usize, h: f32| h.max(sized[k].min).min(sized[k].max);
+        let mut sizes: Vec<f32> = (0..sized.len()).map(|k| clamped(k, sized[k].base)).collect();
+        let growing = sizes.iter().sum::<f32>() < room;
+        let factor = |item: &Item| if growing { item.grow } else { item.shrink * item.base };
+        let mut frozen: Vec<bool> = sized.iter().zip(&sizes).map(|(i, size)| factor(i) <= 0.0 || if growing { i.base > *size } else { i.base < *size }).collect();
+        for _ in 0..sized.len() {
+            let total: f32 = sized.iter().zip(&frozen).filter(|(_, f)| !**f).map(|(i, _)| factor(i)).sum();
+            if total <= 0.0 {
+                break;
+            }
+            let taken: f32 = (0..sized.len()).map(|k| if frozen[k] { sizes[k] } else { sized[k].base }).sum();
+            let share = (room - taken) * if growing { total.min(1.0) } else { 1.0 };
+            let wanted: Vec<f32> = sized.iter().map(|i| i.base + share * factor(i) / total).collect();
+            // The items their limits stop keep them, on the side that broke more of them.
+            let broken: f32 = (0..sized.len()).filter(|k| !frozen[*k]).map(|k| clamped(k, wanted[k]) - wanted[k]).sum();
+            let mut stopped = false;
+            for k in 0..sized.len() {
+                if frozen[k] {
+                    continue;
+                }
+                sizes[k] = clamped(k, wanted[k]);
+                let off = sizes[k] - wanted[k];
+                if off != 0.0 && (broken == 0.0 || (off > 0.0) == (broken > 0.0)) {
+                    frozen[k] = true;
+                    stopped = true;
+                }
+            }
+            if !stopped {
+                break;
+            }
+        }
+        sizes
     }
 
     /// Rows of a table, cells sized by their content.
@@ -4448,6 +4586,32 @@ mod tests {
             _ => None,
         });
         assert_eq!(link, Some(("/next".to_string(), 0.0, 0.0, 200.0, 40.0)));
+    }
+
+    #[test]
+    fn rem_counts_the_root_font_size() {
+        let (list, ids) = laid_out("<html><body><div id='a'></div></body></html>", "html{font-size:62.5%} #a{width:4rem;height:2.5rem}", 400.0);
+        let a = list.element_boxes().iter().find(|(id, _)| *id == ids["a"]).unwrap().1;
+        assert_eq!([a[2], a[3]], [40.0, 25.0]);
+    }
+
+    #[test]
+    fn resized_flex_items_place_their_content_again() {
+        let html = "<html><body><div id='row'><div id='tall'></div><div id='mid'><i id='dot'></i></div><button id='b'><i id='icon'></i></button></div>\
+            <div id='app'><header></header><main id='main'><section id='fill'><i id='foot'></i></section></main></div>\
+            <div id='over'><i id='wide'></i></div></body></html>";
+        let css = "body{margin:0} i{display:block;width:10px;height:10px;flex:none} #row{display:flex} #tall{width:10px;height:50px} #mid{display:flex;align-items:center} #b{border:0;padding:0}\
+            #app{display:flex;flex-direction:column;height:300px} header{height:40px} main{flex:1;min-height:0;display:flex;flex-direction:column} #fill{flex:1;height:900px;min-height:0;display:flex;flex-direction:column;justify-content:flex-end}\
+            #over{display:flex;justify-content:center;width:20px;margin-left:100px} #wide{width:40px}";
+        let (list, ids) = laid_out(html, css, 400.0);
+        let at = |id: &str| list.element_boxes().iter().find(|(node, _)| *node == ids[id]).unwrap().1;
+        assert_eq!(at("mid")[3], 50.0);
+        assert_eq!(at("dot")[1], 20.0);
+        assert_eq!((at("b")[3], at("icon")[1]), (50.0, 20.0));
+        assert_eq!((at("main")[1], at("main")[3]), (90.0, 260.0));
+        assert_eq!(at("fill")[3], 260.0);
+        assert_eq!(at("foot")[1], 340.0);
+        assert_eq!(at("wide")[0], 90.0);
     }
 
     #[test]
