@@ -1314,6 +1314,12 @@ impl Browser {
     }
 
     /// Forwards `console.*` calls from page scripts as `(level, message)`.
+    /// Whether the page's scripts were stopped for memory since this was last asked. The embedder can then
+    /// offer a reload; the other pages are unaffected.
+    pub fn take_memory_stop(&mut self) -> bool {
+        self.script.take_memory_stop()
+    }
+
     pub fn set_console_log_sender(&mut self, sender: std::sync::mpsc::Sender<(String, String)>) {
         self.console = Some(sender.clone());
         self.script.set_console_sender(sender);

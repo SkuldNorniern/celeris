@@ -1443,12 +1443,32 @@ fn a_page_that_allocates_forever_is_stopped_and_the_browser_lives() {
     let stopped = engine.run_script("var keep = []; while (true) { keep.push({ a: 1, b: [2, 3] }); }", "forever.js");
     let message = stopped.expect_err("an endless allocation must be stopped");
     assert!(message.contains("cancel") || message.contains("memory"), "{message}");
+    assert!(engine.take_memory_stop(), "the embedder is told once");
+    assert!(!engine.take_memory_stop());
     let refused = engine.run_script("console.log('still running')", "after.js");
-    assert!(refused.expect_err("the page is over its limit").contains("memory limit"));
+    assert!(refused.expect_err("a stopped page stays stopped").contains("memory limit"));
     engine.set_memory_limit(0);
-    engine.run_script("console.log('alive again')", "after-limit.js").unwrap();
+    assert!(engine.run_script("console.log('still stopped')", "after-limit.js").is_err());
     assert!(started.elapsed() < std::time::Duration::from_secs(120));
-    assert!(logs(&rx).iter().any(|line| line.contains("alive again")));
+    assert!(!logs(&rx).iter().any(|line| line.contains("still stopped")));
+}
+
+#[test]
+fn only_the_heaviest_page_is_stopped_and_the_other_keeps_running() {
+    let (mut heavy, _root, _heavy_rx) = page("<html><body></body></html>");
+    let (mut light, _root2, light_rx) = page("<html><body></body></html>");
+    let base = super::memory::private_bytes().expect("the process reports its memory");
+    heavy.set_memory_limit(base + (192 << 20));
+    light.set_memory_limit(base + (192 << 20));
+    light.run_script("console.log('light before')", "light-before.js").unwrap();
+    let stopped = heavy.run_script("var keep = []; while (true) { keep.push({ a: 1, b: [2, 3] }); }", "heavy.js");
+    assert!(stopped.is_err(), "the heavy page's endless allocation must be stopped");
+    assert!(heavy.take_memory_stop());
+    light.run_script("console.log('light after')", "light-after.js").expect("the light page keeps running");
+    assert!(heavy.run_script("console.log('heavy again')", "heavy-after.js").is_err());
+    let lines = logs(&light_rx);
+    assert!(lines.iter().any(|line| line.contains("light before")), "{lines:?}");
+    assert!(lines.iter().any(|line| line.contains("light after")), "{lines:?}");
 }
 
 #[test]
@@ -1461,9 +1481,8 @@ fn a_page_that_grows_the_dom_forever_is_stopped() {
         "dom-forever.js",
     );
     assert!(stopped.is_err(), "endless DOM growth must be stopped");
-    engine.set_memory_limit(0);
-    engine.run_script("console.log('dom alive')", "dom-after.js").unwrap();
-    assert!(logs(&rx).iter().any(|line| line.contains("dom alive")));
+    assert!(engine.run_script("console.log('dom stopped')", "dom-after.js").is_err());
+    assert!(!logs(&rx).iter().any(|line| line.contains("dom stopped")));
 }
 
 #[test]

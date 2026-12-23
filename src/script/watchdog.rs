@@ -3,6 +3,10 @@
 //! at its next checkpoint. A page's own stop (the embedder's flag) cancels
 //! the same way. One helper thread per engine watches the running task; it
 //! holds only a `Weak` reference and exits with the engine.
+//!
+//! Memory is limited per page. When the process as a whole is over the page
+//! limit, only the heaviest live page is stopped for memory: it runs no more
+//! script until it is reloaded, and the other pages keep running.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -13,6 +17,10 @@ const DEFAULT_HARD_LIMIT_SECS: u64 = if cfg!(test) { 10 } else { 60 };
 /// Times into one task at which a warning is logged, once each.
 const WARN_AT: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(5)];
 const POLL: Duration = Duration::from_millis(50);
+
+/// Every page's watch, weakly: the memory check looks across the live pages.
+static PAGES: Mutex<Vec<Weak<Watch>>> = Mutex::new(Vec::new());
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// How long one task may run before it is cancelled: `CELERIS_TASK_LIMIT_SECS` seconds
 /// when set to a positive number, else 60 seconds. Browsers do not kill a script at a
@@ -43,10 +51,22 @@ pub struct Watch {
     depth: AtomicU64,
     /// Whether a memory refusal was already reported (see `first_refusal`).
     refusal_reported: AtomicBool,
-    /// The most private bytes the process may commit before the page's scripts are stopped; 0 for none.
+    /// The most private bytes the process may commit beyond the stopped pages' memory before a page is stopped; 0 for none.
     memory_limit: AtomicU64,
+    /// Identifies the page among the live pages.
+    id: u64,
+    /// The page's allocated bytes as of its last finished run.
+    bytes: AtomicU64,
+    /// Whether the page was stopped for memory. A stopped page runs no more script; reloading it makes a new one.
+    memory_stopped: AtomicBool,
+    /// Set when the page was stopped for memory and `take_memory_stop` has not reported it yet.
+    memory_stop_pending: AtomicBool,
+    /// Set when the page was stopped while running: its bytes are not known until its run ends.
+    unsettled: AtomicBool,
     /// Bit i is set once the warning at `WARN_AT[i]` has been logged for the running task.
     warned: AtomicU64,
+    /// The process's private bytes when the running task began (0 when unknown).
+    run_base: AtomicU64,
     epoch: Instant,
 }
 
@@ -58,15 +78,31 @@ impl Default for Watch {
             running_since: AtomicU64::new(0),
             spawned: AtomicBool::new(false),
             depth: AtomicU64::new(0),
-            memory_limit: AtomicU64::new(super::memory::default_limit()),
             refusal_reported: AtomicBool::new(false),
+            // Tests share one process whose committed memory grows across them, so they set their own limits.
+            memory_limit: AtomicU64::new(if cfg!(test) { 0 } else { super::memory::default_limit() }),
+            id: NEXT_ID.fetch_add(1, Ordering::SeqCst),
+            bytes: AtomicU64::new(0),
+            memory_stopped: AtomicBool::new(false),
+            memory_stop_pending: AtomicBool::new(false),
+            unsettled: AtomicBool::new(false),
             warned: AtomicU64::new(0),
+            run_base: AtomicU64::new(0),
             epoch: Instant::now(),
         }
     }
 }
 
 impl Watch {
+    /// A page's watch, registered so the memory check can see every live page.
+    pub fn new_page() -> Arc<Self> {
+        let watch = Arc::new(Self::default());
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        pages.retain(|page| page.strong_count() > 0);
+        pages.push(Arc::downgrade(&watch));
+        watch
+    }
+
     pub fn set_embedder(&self, flag: Option<Arc<AtomicBool>>) {
         *self.embedder.lock().unwrap_or_else(|e| e.into_inner()) = flag;
     }
@@ -76,18 +112,79 @@ impl Watch {
         self.memory_limit.store(bytes, Ordering::SeqCst);
     }
 
-    /// Whether the process has committed more memory than the page may use. Scripts do not start then.
-    pub fn over_memory_limit(&self) -> bool {
-        let limit = self.memory_limit.load(Ordering::SeqCst);
-        let over = limit > 0 && super::memory::private_bytes().is_some_and(|used| used > limit);
-        if !over {
-            self.refusal_reported.store(false, Ordering::SeqCst);
-        }
-        over
+    /// Records the page's allocated bytes after one of its runs; the page is settled from then on.
+    pub fn publish_bytes(&self, bytes: u64) {
+        self.bytes.store(bytes, Ordering::SeqCst);
+        self.unsettled.store(false, Ordering::SeqCst);
     }
 
-    /// Whether the memory refusal was already reported since memory last fell under the limit, so a
-    /// page's timers do not flood the console; the first call per episode returns true.
+    /// Whether the page was stopped for memory.
+    pub fn memory_stopped(&self) -> bool {
+        self.memory_stopped.load(Ordering::SeqCst)
+    }
+
+    /// Whether the page was stopped for memory and that has not been reported yet; the first call returns true.
+    pub fn take_memory_stop(&self) -> bool {
+        self.memory_stop_pending.swap(false, Ordering::SeqCst)
+    }
+
+    /// Stops the heaviest live page for memory when the process is over this page's limit, after the
+    /// memory of pages already stopped is set aside. Returns whether this page is stopped.
+    pub fn enforce_memory_limit(&self) -> bool {
+        if self.memory_stopped() {
+            return true;
+        }
+        let limit = self.memory_limit.load(Ordering::SeqCst);
+        if limit == 0 {
+            return false;
+        }
+        let Some(used) = super::memory::private_bytes() else { return false };
+        let pages: Vec<Arc<Watch>> = {
+            let mut registry = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+            registry.retain(|page| page.strong_count() > 0);
+            registry.iter().filter_map(Weak::upgrade).collect()
+        };
+        let bytes_of = |p: &Arc<Watch>| p.bytes.load(Ordering::SeqCst);
+        let stopped: u64 = pages.iter().filter(|p| p.memory_stopped()).map(bytes_of).sum();
+        if used.saturating_sub(stopped) <= limit {
+            return false;
+        }
+        // A page stopped while running is waited for: its bytes are known only once its run ends.
+        if pages.iter().any(|p| p.unsettled.load(Ordering::SeqCst)) {
+            return false;
+        }
+        // Only one page runs at a time, and its bytes grow during the run. A running page is sized as its
+        // bytes at its last run plus the process growth since its run began, so the growing page is the heaviest.
+        let size = |p: &Arc<Watch>| if p.running() { bytes_of(p) + used.saturating_sub(p.run_base.load(Ordering::SeqCst)) } else { bytes_of(p) };
+        let heaviest = pages
+            .iter()
+            .filter(|p| !p.memory_stopped() && p.memory_limit.load(Ordering::SeqCst) > 0)
+            .max_by_key(|p| (size(p), p.id));
+        // Stopping the heaviest page helps only if the process comes back under the limit without it; otherwise
+        // the excess is not this page's to give up, and no page is stopped for it.
+        if let Some(heaviest) = heaviest {
+            if used.saturating_sub(stopped + size(heaviest)) <= limit {
+                heaviest.stop_for_memory();
+            }
+        }
+        self.memory_stopped()
+    }
+
+    /// Whether a task of this page is running.
+    fn running(&self) -> bool {
+        self.running_since.load(Ordering::SeqCst) != 0
+    }
+
+    fn stop_for_memory(&self) {
+        if !self.memory_stopped.swap(true, Ordering::SeqCst) {
+            self.memory_stop_pending.store(true, Ordering::SeqCst);
+            self.unsettled.store(self.running(), Ordering::SeqCst);
+            self.flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether the memory refusal was already reported, so a page's timers do not flood the console;
+    /// the first call returns true.
     pub fn first_refusal(&self) -> bool {
         !self.refusal_reported.swap(true, Ordering::SeqCst)
     }
@@ -109,6 +206,7 @@ impl Watch {
     pub fn begin(self: &Arc<Self>) {
         if self.depth.fetch_add(1, Ordering::SeqCst) == 0 {
             self.warned.store(0, Ordering::SeqCst);
+            self.run_base.store(super::memory::private_bytes().unwrap_or(0), Ordering::SeqCst);
             self.running_since.store(self.now(), Ordering::SeqCst);
         }
         if !self.spawned.swap(true, Ordering::SeqCst) {
@@ -122,7 +220,7 @@ impl Watch {
     pub fn end(&self) {
         if self.depth.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.running_since.store(0, Ordering::SeqCst);
-            if !self.stopped() {
+            if !self.stopped() && !self.memory_stopped() {
                 self.flag.store(false, Ordering::SeqCst);
             }
         }
@@ -139,7 +237,7 @@ fn run(weak: Weak<Watch>) {
     loop {
         std::thread::sleep(POLL);
         let Some(watch) = weak.upgrade() else { return };
-        if watch.stopped() {
+        if watch.stopped() || watch.memory_stopped() {
             watch.flag.store(true, Ordering::SeqCst);
             continue;
         }
@@ -150,8 +248,8 @@ fn run(weak: Weak<Watch>) {
                 log::warn!(target: "javascript", "a page task has run for over {} s", at.as_secs());
             }
         }
-        if watch.over_memory_limit() && !watch.flag.swap(true, Ordering::SeqCst) {
-            log::warn!(target: "javascript", "page memory is over its limit; the running script is being stopped");
+        if watch.enforce_memory_limit() && !watch.flag.swap(true, Ordering::SeqCst) {
+            log::warn!(target: "javascript", "page memory is over its limit; the page was stopped");
         }
         let limit = hard_limit();
         if elapsed > limit && !watch.flag.swap(true, Ordering::SeqCst) {

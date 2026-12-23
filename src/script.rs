@@ -90,6 +90,11 @@ pub trait ScriptEngine {
     /// stopped. Defaults to 4 GB, or half of the free memory at first use.
     fn set_memory_limit(&mut self, _bytes: u64) {}
 
+    /// Whether the page was stopped for memory since this was last asked; the first call after a stop returns true.
+    fn take_memory_stop(&mut self) -> bool {
+        false
+    }
+
     /// Forgets the previous page's scripts; called before a page's first one.
     fn begin_page(&mut self) {}
 
@@ -331,7 +336,7 @@ mod liora_engine {
                 imports: Rc::new(RefCell::new(Vec::new())),
                 viewport: (1280, 800),
                 web: Rc::new(WebHost::default()),
-                watch: std::sync::Arc::new(super::watchdog::Watch::default()),
+                watch: super::watchdog::Watch::new_page(),
             }
         }
     }
@@ -641,7 +646,7 @@ mod liora_engine {
     impl LioraEngine {
     fn run_script_on_stack(&mut self, source: &str, origin: &str) -> Result<(), String> {
         // A page over its memory limit runs no more script; the console says why once per call.
-        if self.watch.over_memory_limit() {
+        if self.watch.enforce_memory_limit() {
             let message = format!("{origin}: {MEMORY_REFUSAL}");
             if self.watch.first_refusal() {
                 log::warn!(target: "javascript", "{message}");
@@ -676,6 +681,9 @@ mod liora_engine {
             }
         }
         self.watch.end();
+        // The page's memory is now known; a page over the limit may be the one stopped.
+        self.watch.publish_bytes(self.realm.allocated_bytes() as u64);
+        self.watch.enforce_memory_limit();
         let took = started.elapsed();
         if super::profile::enabled() {
             super::profile::record(super::profile::RUN, took);
@@ -699,6 +707,10 @@ mod liora_engine {
 impl ScriptEngine for LioraEngine {
         fn set_memory_limit(&mut self, bytes: u64) {
             self.watch.set_memory_limit(bytes);
+        }
+
+        fn take_memory_stop(&mut self) -> bool {
+            self.watch.take_memory_stop()
         }
 
         fn set_interrupt_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
