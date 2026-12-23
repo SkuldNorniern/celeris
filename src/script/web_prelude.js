@@ -705,9 +705,13 @@
     if (element && property === 'display' && element.tagName && /^(div|p|section|article|header|footer|nav|main|ul|ol|li|h[1-6]|table|form|body|html)$/i.test(element.tagName)) return 'block';
     return COMPUTED_INITIAL[property] !== undefined ? COMPUTED_INITIAL[property] : '';
   }
-  window.getComputedStyle = function (element) {
-    var style = {
+  // One prototype holds the property getters and getPropertyValue; each call only records its element.
+  var computedStyleProto = null;
+  function computedStyleOf() {
+    if (computedStyleProto) return computedStyleProto;
+    var proto = {
       getPropertyValue: function (name) {
+        var element = this.__element;
         name = String(name);
         if (name.indexOf('--') === 0) {
           var custom = declaredValue(element, name);
@@ -718,15 +722,20 @@
         return computedValue(element, name);
       }
     };
-    // Each property is read when the page asks for it: building every value up front cost a
-    // walk up the ancestors per property on each getComputedStyle call.
+    // Each property is read when the page asks for it.
     COMPUTED_KEYS.forEach(function (dashed) {
-      Object.defineProperty(style, camel(dashed), {
-        get: function () { return style.getPropertyValue(dashed); },
+      Object.defineProperty(proto, camel(dashed), {
+        get: function () { return this.getPropertyValue(dashed); },
         enumerable: true,
         configurable: true
       });
     });
+    computedStyleProto = proto;
+    return proto;
+  }
+  window.getComputedStyle = function (element) {
+    var style = Object.create(computedStyleOf());
+    Object.defineProperty(style, '__element', { value: element });
     return style;
   };
 
