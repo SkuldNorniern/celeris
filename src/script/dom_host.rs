@@ -5,6 +5,7 @@
 //!
 //! Events live in JavaScript (`dom_prelude.js`): listeners are plain JS
 //! functions and the host fires an event by running one line of script.
+use liora::runtime::JsStr;
 
 use super::dom_tree::{self, FRAGMENT, Forest};
 use crate::dom::{Attribute, Node, NodeType};
@@ -307,7 +308,7 @@ fn interface(realm: &mut Realm, name: &str, proto: usize) -> usize {
     let constructor = heap.alloc_object();
     heap.set_prop(constructor, "prototype", Value::Object(proto));
     heap.set_prop(proto, "constructor", Value::Object(constructor));
-    heap.set_prop(constructor, "name", Value::String(name.to_string()));
+    heap.set_prop(constructor, "name", Value::String(JsStr::from(name.to_string())));
     realm.set_global(name, Value::Object(constructor));
     constructor
 }
@@ -778,7 +779,7 @@ impl DocumentHost {
             // A document has no owner document, parent or siblings.
             OWNER_DOCUMENT | PARENT_NODE | PARENT_ELEMENT | NEXT_SIBLING | PREVIOUS_SIBLING | DATA_GET => Ok(Value::Null),
             NODE_TYPE => Ok(Value::Int(9)),
-            NODE_NAME => Ok(Value::String("#document".to_string())),
+            NODE_NAME => Ok(Value::String(JsStr::from("#document".to_string()))),
             IS_CONNECTED => Ok(Value::Bool(true)),
             WRAP_NODE => {
                 let node = match args.first() {
@@ -820,11 +821,11 @@ impl DocumentHost {
                     _ => {}
                 }
                 let (x, y) = layout.scroll();
-                Ok(Value::String(format!("{x},{y}")))
+                Ok(Value::String(JsStr::from(format!("{x},{y}"))))
             }
             PARSE_CSS => {
                 let text = string_argument(args, 0)?;
-                Ok(Value::String(crate::css::rules::rules_json(&crate::rendering::parse_css(&text))))
+                Ok(Value::String(JsStr::from(crate::css::rules::rules_json(&crate::rendering::parse_css(&text)))))
             }
             SET_ADOPTED_CSS => {
                 let text = string_argument(args, 0)?;
@@ -853,7 +854,7 @@ impl DocumentHost {
             }
             TITLE_GET => {
                 let title = self.first_tag(root_id, "title").map(|id| self.text_of(id)).unwrap_or_default();
-                Ok(Value::String(title.split_whitespace().collect::<Vec<_>>().join(" ")))
+                Ok(Value::String(JsStr::from(title.split_whitespace().collect::<Vec<_>>().join(" "))))
             }
             TITLE_SET => {
                 let text = string_argument(args, 0)?;
@@ -1048,12 +1049,12 @@ impl DocumentHost {
             DECLARED => {
                 let property = string_argument(args, 0)?;
                 Ok(match self.layout.as_ref().and_then(|layout| layout.computed_text(id, &property)) {
-                    Some(text) => Value::String(text),
+                    Some(text) => Value::String(JsStr::from(text)),
                     None => Value::Undefined,
                 })
             }
             INVALID => Ok(Value::Bool(self.layout.as_ref().is_some_and(|layout| layout.is_invalid(id)))),
-            VALIDATION_MESSAGE => Ok(Value::String(self.layout.as_ref().map(|layout| layout.validation_message(id)).unwrap_or_default())),
+            VALIDATION_MESSAGE => Ok(Value::String(JsStr::from(self.layout.as_ref().map(|layout| layout.validation_message(id)).unwrap_or_default()))),
             RECT => {
                 let [x, y, width, height] = self.layout.as_ref().and_then(|layout| layout.element_box(id)).unwrap_or([0.0; 4]);
                 let rect = heap.alloc_object();
@@ -1083,7 +1084,7 @@ impl DocumentHost {
                 if is_comment {
                     return self.node_accessor(id, DATA_GET, args, heap);
                 }
-                Ok(Value::String(self.text_of(id)))
+                Ok(Value::String(JsStr::from(self.text_of(id))))
             }
             TEXT_SET => {
                 let text = string_argument(args, 0)?;
@@ -1099,7 +1100,7 @@ impl DocumentHost {
                 });
                 Ok(Value::Undefined)
             }
-            HTML_GET | OUTER_HTML => Ok(Value::String(self.with_forest(|forest| {
+            HTML_GET | OUTER_HTML => Ok(Value::String(JsStr::from(self.with_forest(|forest| {
                 let mut out = String::new();
                 if let Some(node) = forest.get_ref(id) {
                     if binding == OUTER_HTML {
@@ -1109,7 +1110,7 @@ impl DocumentHost {
                     }
                 }
                 out
-            }))),
+            })))),
             HTML_SET => {
                 let html = string_argument(args, 0)?;
                 let children = dom_tree::parse_fragment(&html);
@@ -1122,7 +1123,7 @@ impl DocumentHost {
             }
             TAG_NAME | NODE_NAME => Ok(self.with_forest(|forest| match forest.get_ref(id).map(Node::node_type) {
                 Some(NodeType::Element { tag_name, .. }) if tag_name == FRAGMENT => Value::String(FRAGMENT.into()),
-                Some(NodeType::Element { tag_name, .. }) => Value::String(tag_name.to_ascii_uppercase()),
+                Some(NodeType::Element { tag_name, .. }) => Value::String(JsStr::from(tag_name.to_ascii_uppercase())),
                 Some(NodeType::Text(_)) if binding == NODE_NAME => Value::String("#text".into()),
                 Some(NodeType::Comment(_)) if binding == NODE_NAME => Value::String("#comment".into()),
                 _ => Value::Undefined,
@@ -1201,7 +1202,7 @@ impl DocumentHost {
             STYLE => Ok(self.companion(id, heap, &self.style_of, &self.styles, self.style_proto)),
             CLASS_LIST => Ok(self.companion(id, heap, &self.class_list_of, &self.class_lists, self.class_proto)),
             DATA_GET => Ok(self.with_forest(|forest| match forest.get_ref(id).map(Node::node_type) {
-                Some(NodeType::Text(text) | NodeType::Comment(text)) => Value::String(text.clone()),
+                Some(NodeType::Text(text) | NodeType::Comment(text)) => Value::String(JsStr::from(text.clone())),
                 _ => Value::Null,
             })),
             DATA_SET => {
@@ -1222,7 +1223,7 @@ impl DocumentHost {
                 let attribute = REFLECTED[(b - REFLECT_GET) as usize].1;
                 // A textarea's value is its text, which is what layout paints.
                 if attribute == "value" && self.is_textarea(id) {
-                    return Ok(Value::String(self.text_of(id)));
+                    return Ok(Value::String(JsStr::from(self.text_of(id))));
                 }
                 let value = self.attribute(id, attribute);
                 // URL-valued attributes reflect as absolute URLs.
@@ -1230,9 +1231,9 @@ impl DocumentHost {
                     && let Some(value) = &value
                     && let Ok(url) = crate::url::Url::parse_with_base(value, self.base.as_ref())
                 {
-                    return Ok(Value::String(url.to_string()));
+                    return Ok(Value::String(JsStr::from(url.to_string())));
                 }
-                Ok(Value::String(value.unwrap_or_default()))
+                Ok(Value::String(JsStr::from(value.unwrap_or_default())))
             }
             b if (REFLECT_SET..REFLECT_SET + REFLECTED.len() as u32).contains(&b) => {
                 let attribute = REFLECTED[(b - REFLECT_SET) as usize].1;
@@ -1244,7 +1245,7 @@ impl DocumentHost {
             }
             SELECT_VALUE_GET => {
                 let options = self.options_of(id);
-                Ok(Value::String(self.selected_index(id).map(|i| self.option_value(options[i])).unwrap_or_default()))
+                Ok(Value::String(JsStr::from(self.selected_index(id).map(|i| self.option_value(options[i])).unwrap_or_default())))
             }
             SELECT_VALUE_SET => {
                 let value = string_argument(args, 0)?;
@@ -1272,14 +1273,14 @@ impl DocumentHost {
                 Ok(self.list(selected, heap))
             }
             SELECT_LENGTH => Ok(Value::Number(self.options_of(id).len() as f64)),
-            OPTION_VALUE_GET => Ok(Value::String(self.option_value(id))),
+            OPTION_VALUE_GET => Ok(Value::String(JsStr::from(self.option_value(id)))),
             OPTION_VALUE_SET => {
                 let value = string_argument(args, 0)?;
                 self.set_attribute(id, "value", Some(value));
                 Ok(Value::Undefined)
             }
-            OPTION_TEXT => Ok(Value::String(self.option_text(id))),
-            OPTION_LABEL => Ok(Value::String(self.attribute(id, "label").unwrap_or_else(|| self.option_text(id)))),
+            OPTION_TEXT => Ok(Value::String(JsStr::from(self.option_text(id)))),
+            OPTION_LABEL => Ok(Value::String(JsStr::from(self.attribute(id, "label").unwrap_or_else(|| self.option_text(id))))),
             OPTION_SELECTED_GET => {
                 let owner = self.owning_select(id);
                 let selected = owner.and_then(|select| self.selected_index(select).map(|i| self.options_of(select)[i] == id));
@@ -1423,7 +1424,7 @@ impl DocumentHost {
             Ok(true) => {}
         }
         match binding {
-            GET_ATTRIBUTE => Ok(self.attribute(id, &name).map(Value::String).unwrap_or(Value::Null)),
+            GET_ATTRIBUTE => Ok(self.attribute(id, &name).map(|s| Value::String(s.into())).unwrap_or(Value::Null)),
             HAS_ATTRIBUTE => Ok(Value::Bool(self.attribute(id, &name).is_some())),
             SET_ATTRIBUTE => {
                 let value = string_argument(args, 1)?;
@@ -1451,7 +1452,7 @@ impl DocumentHost {
         })?;
         let array = heap.alloc_array();
         for name in names {
-            heap.array_push(array, Value::String(name));
+            heap.array_push(array, Value::String(JsStr::from(name)));
         }
         Ok(Value::Array(array))
     }
@@ -1498,7 +1499,7 @@ impl DocumentHost {
             }
         };
         match binding {
-            CSS_TEXT_GET => Ok(Value::String(dom_tree::serialize_inline_style(&declarations))),
+            CSS_TEXT_GET => Ok(Value::String(JsStr::from(dom_tree::serialize_inline_style(&declarations)))),
             CSS_TEXT_SET => {
                 write(&dom_tree::parse_inline_style(&string_argument(args, 0)?));
                 Ok(Value::Undefined)
@@ -1517,11 +1518,11 @@ impl DocumentHost {
                     declarations.retain(|(n, _)| *n != name);
                     write(&declarations);
                 }
-                Ok(Value::String(old))
+                Ok(Value::String(JsStr::from(old)))
             }
             b if (STYLE_GET..STYLE_GET + STYLE_PROPERTIES.len() as u32).contains(&b) => {
                 let name = dom_tree::css_name(STYLE_PROPERTIES[(b - STYLE_GET) as usize]);
-                Ok(Value::String(declarations.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()).unwrap_or_default()))
+                Ok(Value::String(JsStr::from(declarations.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()).unwrap_or_default())))
             }
             b if (STYLE_SET..STYLE_SET + STYLE_PROPERTIES.len() as u32).contains(&b) => {
                 let name = dom_tree::css_name(STYLE_PROPERTIES[(b - STYLE_SET) as usize]);
@@ -1586,7 +1587,7 @@ fn truthy(value: &Value) -> bool {
 }
 
 fn type_error(message: &str) -> Value {
-    Value::String(format!("TypeError: {message}"))
+    Value::String(JsStr::from(format!("TypeError: {message}")))
 }
 
 fn dom_exception(heap: &mut Heap, name: &str, message: &str, code: i32) -> Value {

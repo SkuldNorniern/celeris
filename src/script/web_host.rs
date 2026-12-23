@@ -4,6 +4,7 @@
 //! history), `document.cookie`, UTF-8 for `TextEncoder`/`TextDecoder`, and
 //! OS randomness for `crypto`, and the microtask queue. Bindings live above [`FIRST`], apart from
 //! the DOM's.
+use liora::runtime::JsStr;
 
 use super::{CookieAccess, PageRequest};
 use super::worker_host::{Fetches, Hub, Report, WorkerLink, fetch_text};
@@ -173,7 +174,7 @@ impl WebHost {
 }
 
 fn type_error(message: &str) -> Value {
-    Value::String(format!("TypeError: {message}"))
+    Value::String(JsStr::from(format!("TypeError: {message}")))
 }
 
 /// The bytes behind a typed array, `DataView` or `ArrayBuffer`.
@@ -304,7 +305,7 @@ pub(super) fn install(realm: &mut Realm) {
 
 pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
     let text = |index: usize| match args.get(index) {
-        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::String(text)) => Some(text.to_string()),
         Some(Value::Undefined) | None => None,
         Some(other) => Some(other.to_string()),
     };
@@ -328,10 +329,10 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             });
             let black = crate::rendering::Color::new(0, 0, 0, 255);
             Ok(match parsed.and_then(|value| crate::rendering::computed::color(&value, black)).map(|c| c.rgba()) {
-                Some((r, g, b, 255)) => Value::String(format!("#{r:02x}{g:02x}{b:02x}")),
+                Some((r, g, b, 255)) => Value::String(JsStr::from(format!("#{r:02x}{g:02x}{b:02x}"))),
                 Some((r, g, b, a)) => {
                     let alpha = (f32::from(a) / 255.0 * 1000.0).round() / 1000.0;
-                    Value::String(format!("rgba({r}, {g}, {b}, {alpha})"))
+                    Value::String(JsStr::from(format!("rgba({r}, {g}, {b}, {alpha})")))
                 }
                 None => Value::Null,
             })
@@ -373,10 +374,10 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             let state = host.sockets.borrow().get(&id).map(|s| s.ready_state()).unwrap_or(3);
             Ok(Value::Int(i32::from(state)))
         }
-        WS_POLL => Ok(Value::String(poll_sockets_json(host))),
+        WS_POLL => Ok(Value::String(JsStr::from(poll_sockets_json(host)))),
         IDB => {
             let db = host.indexed_db.borrow().clone();
-            Ok(Value::String(super::indexed_db_host::call(&db, args)))
+            Ok(Value::String(JsStr::from(super::indexed_db_host::call(&db, args))))
         }
         WORKER_START => Ok(Value::Int(host.workers.borrow_mut().start(text(0).unwrap_or_default()) as i32)),
         WORKER_POST => {
@@ -387,7 +388,7 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             host.workers.borrow_mut().terminate(int_arg(args, 0));
             Ok(Value::Undefined)
         }
-        WORKER_POLL => Ok(Value::String(host.workers.borrow().poll_json())),
+        WORKER_POLL => Ok(Value::String(JsStr::from(host.workers.borrow().poll_json()))),
         WORKER_SELF_POST => {
             if let Some(link) = host.worker_link.borrow().as_ref() {
                 let _ = link.outbox.send(Report::Message(text(0).unwrap_or_default()));
@@ -396,7 +397,7 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
         }
         WORKER_FETCH => {
             let network = host.worker_link.borrow().as_ref().and_then(|link| link.network.clone());
-            fetch_text(&text(0).unwrap_or_default(), network.as_deref()).map(Value::String).map_err(Value::String)
+            fetch_text(&text(0).unwrap_or_default(), network.as_deref()).map(|s| Value::String(s.into())).map_err(|s| Value::String(s.into()))
         }
         DIGEST => {
             let algorithm: &ring::digest::Algorithm = match text(0).unwrap_or_default().as_str() {
@@ -404,17 +405,17 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
                 "SHA-256" => &ring::digest::SHA256,
                 "SHA-384" => &ring::digest::SHA384,
                 "SHA-512" => &ring::digest::SHA512,
-                _ => return Err(Value::String("NotSupportedError: unsupported digest algorithm".to_string())),
+                _ => return Err(Value::String(JsStr::from("NotSupportedError: unsupported digest algorithm".to_string()))),
             };
             let data = bytes_of(args.get(1), heap).unwrap_or_default();
             let digest = ring::digest::digest(algorithm, &data);
             Ok(uint8_array(digest.as_ref().to_vec(), heap))
         }
-        ZLIB_CREATE => Ok(Value::Int(host.zlib.borrow_mut().create(&text(0).unwrap_or_default(), &text(1).unwrap_or_default()).map_err(Value::String)? as i32)),
+        ZLIB_CREATE => Ok(Value::Int(host.zlib.borrow_mut().create(&text(0).unwrap_or_default(), &text(1).unwrap_or_default()).map_err(|s| Value::String(s.into()))? as i32)),
         ZLIB_WRITE => {
             let input = bytes_of(args.get(1), heap).unwrap_or_default();
             let finish = matches!(args.get(2), Some(Value::Bool(true)));
-            let output = host.zlib.borrow_mut().write(int_arg(args, 0), &input, finish).map_err(Value::String)?;
+            let output = host.zlib.borrow_mut().write(int_arg(args, 0), &input, finish).map_err(|s| Value::String(s.into()))?;
             Ok(uint8_array(output, heap))
         }
         FETCH_START => {
@@ -443,7 +444,7 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             host.fetches.borrow_mut().send(int_arg(args, 0));
             Ok(Value::Undefined)
         }
-        FETCH_POLL => Ok(Value::String(host.fetches.borrow().poll_json())),
+        FETCH_POLL => Ok(Value::String(JsStr::from(host.fetches.borrow().poll_json()))),
         FETCH_TAKE_BODY => {
             let bytes = host.fetches.borrow().take_body(int_arg(args, 0));
             Ok(uint8_array(bytes, heap))
@@ -484,7 +485,7 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             match text(1).as_deref() {
                 Some("href") => {
                     if url.set_href(&value).is_err() {
-                        return Err(Value::String(format!("TypeError: Failed to set the 'href' property on 'URL': Invalid URL '{value}'")));
+                        return Err(Value::String(JsStr::from(format!("TypeError: Failed to set the 'href' property on 'URL': Invalid URL '{value}'"))));
                     }
                 }
                 Some("protocol") => url.set_protocol(&value),
@@ -497,7 +498,7 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
                 Some("search") => url.set_search(&value),
                 Some("query") => url.set_query_raw((!value.is_empty()).then_some(value)),
                 Some("hash") => url.set_hash(&value),
-                _ => return Err(Value::String("TypeError: unknown URL component".to_string())),
+                _ => return Err(Value::String(JsStr::from("TypeError: unknown URL component".to_string()))),
             }
             Ok(record(&url, heap))
         }
@@ -530,7 +531,7 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
         }
         COOKIE_GET => {
             let cookies = host.cookies.borrow().clone();
-            Ok(Value::String(cookies.map(|jar| jar.document_cookie(&text(0).unwrap_or_default())).unwrap_or_default()))
+            Ok(Value::String(JsStr::from(cookies.map(|jar| jar.document_cookie(&text(0).unwrap_or_default())).unwrap_or_default())))
         }
         COOKIE_SET => {
             if let Some(jar) = host.cookies.borrow().clone() {
@@ -560,8 +561,8 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             Ok(Value::Undefined)
         }
         MODULE_REQUESTS => match liora::realm::Realm::module_requests(&text(0).unwrap_or_default()) {
-            Ok(requests) => Ok(Value::String(requests.join("\n"))),
-            Err(error) => Err(Value::String(format!("SyntaxError: {}", error.to_string()))),
+            Ok(requests) => Ok(Value::String(JsStr::from(requests.join("\n")))),
+            Err(error) => Err(Value::String(JsStr::from(format!("SyntaxError: {}", error.to_string())))),
         },
         LINK_SHEET => {
             host.link_sheets.borrow_mut().push_back((int_arg(args, 0) as usize, text(1).unwrap_or_default()));
@@ -570,7 +571,7 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
         HEX_ENCODE => {
             let bytes = bytes_of(args.first(), heap).unwrap_or_default();
             let text: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            Ok(Value::String(text))
+            Ok(Value::String(JsStr::from(text)))
         }
         LATIN1_DECODE => {
             let text = text(0).unwrap_or_default();
@@ -579,11 +580,11 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
         }
         LATIN1_ENCODE => {
             let bytes = bytes_of(args.first(), heap).unwrap_or_default();
-            Ok(Value::String(bytes.iter().map(|&b| b as char).collect()))
+            Ok(Value::String(bytes.iter().map(|&b| b as char).collect::<String>().into()))
         }
         BASE64_ENCODE => {
             let bytes = bytes_of(args.first(), heap).unwrap_or_default();
-            Ok(Value::String(base64_encode(&bytes)))
+            Ok(Value::String(JsStr::from(base64_encode(&bytes))))
         }
         BASE64_DECODE => {
             let text = text(0).unwrap_or_default();
@@ -605,9 +606,9 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
                 bytes.drain(..3);
             }
             match String::from_utf8(bytes) {
-                Ok(decoded) => Ok(Value::String(decoded)),
+                Ok(decoded) => Ok(Value::String(JsStr::from(decoded))),
                 Err(_) if fatal => Err(type_error("The encoded data was not valid utf-8")),
-                Err(invalid) => Ok(Value::String(String::from_utf8_lossy(invalid.as_bytes()).into_owned())),
+                Err(invalid) => Ok(Value::String(JsStr::from(String::from_utf8_lossy(invalid.as_bytes()).into_owned()))),
             }
         }
         RANDOM_FILL => {
@@ -616,17 +617,17 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
                 _ => None,
             };
             let Some(view) = view.filter(|v| !matches!(v.kind, ElementKind::Float32 | ElementKind::Float64)) else {
-                return Err(Value::String("TypeMismatchError: The provided ArrayBufferView is not an integer array".to_string()));
+                return Err(Value::String(JsStr::from("TypeMismatchError: The provided ArrayBufferView is not an integer array".to_string())));
             };
             let length = view.length * view.kind.size();
             if length > 65_536 {
-                return Err(Value::String(format!(
+                return Err(Value::String(JsStr::from(format!(
                     "QuotaExceededError: The ArrayBufferView's byte length ({length}) exceeds the number of bytes of entropy available via this API (65536)"
-                )));
+                ))));
             }
             let mut random = vec![0u8; length];
             ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
-                .map_err(|_| Value::String("OperationError: no randomness available".to_string()))?;
+                .map_err(|_| Value::String(JsStr::from("OperationError: no randomness available".to_string())))?;
             if let Some(target) = heap.array_buffer_bytes_mut(view.buffer).and_then(|b| b.get_mut(view.offset..view.offset + length)) {
                 target.copy_from_slice(&random);
             }
@@ -640,14 +641,14 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             };
             let origin = text(2).unwrap_or_default();
             if origin == "null" {
-                return Err(Value::String("SecurityError: Storage is disabled inside 'data:' URLs and opaque origins".to_string()));
+                return Err(Value::String(JsStr::from("SecurityError: Storage is disabled inside 'data:' URLs and opaque origins".to_string())));
             }
             let key = text(3).unwrap_or_default();
             Ok(match text(1).as_deref() {
-                Some("get") => area.get(&origin, &key).map(Value::String).unwrap_or(Value::Null),
+                Some("get") => area.get(&origin, &key).map(|s| Value::String(s.into())).unwrap_or(Value::Null),
                 Some("set") => {
                     area.set(&origin, &key, &text(4).unwrap_or_default()).map_err(|_| {
-                        Value::String("QuotaExceededError: Failed to execute 'setItem' on 'Storage': the quota has been exceeded".to_string())
+                        Value::String(JsStr::from("QuotaExceededError: Failed to execute 'setItem' on 'Storage': the quota has been exceeded".to_string()))
                     })?;
                     Value::Undefined
                 }
@@ -659,12 +660,12 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
                     area.clear(&origin);
                     Value::Undefined
                 }
-                Some("key") => area.key(&origin, key.parse().unwrap_or(usize::MAX)).map(Value::String).unwrap_or(Value::Null),
+                Some("key") => area.key(&origin, key.parse().unwrap_or(usize::MAX)).map(|s| Value::String(s.into())).unwrap_or(Value::Null),
                 Some("length") => Value::Int(area.len(&origin) as i32),
                 _ => return Err(type_error("unknown storage operation")),
             })
         }
-        _ => Err(Value::String("TypeError: unknown host function".to_string())),
+        _ => Err(Value::String(JsStr::from("TypeError: unknown host function".to_string()))),
     }
 }
 
@@ -686,7 +687,7 @@ fn record(url: &Url, heap: &mut Heap) -> Value {
         ("query", url.query().unwrap_or_default().to_string()),
         ("hash", url.hash()),
     ] {
-        heap.set_prop(object, key, Value::String(value));
+        heap.set_prop(object, key, Value::String(JsStr::from(value)));
     }
     Value::Object(object)
 }

@@ -399,7 +399,7 @@ mod liora_engine {
     fn pointer_outcome(realm: &Realm) -> super::PointerOutcome {
         let prevented = realm.get_global("__celeris_click_prevented") == Value::Bool(true);
         let navigate = match realm.get_global("__celeris_click_navigate") {
-            Value::String(url) if !url.is_empty() => Some(url),
+            Value::String(url) if !url.is_empty() => Some(url.to_string()),
             _ => None,
         };
         let target = match realm.get_global("__celeris_click_target") {
@@ -408,7 +408,7 @@ mod liora_engine {
             _ => 0,
         };
         let open_tab = match realm.get_global("__celeris_click_open") {
-            Value::String(url) if !url.is_empty() => Some(url),
+            Value::String(url) if !url.is_empty() => Some(url.to_string()),
             _ => None,
         };
         super::PointerOutcome { prevented, navigate, target, open_tab }
@@ -549,7 +549,7 @@ mod liora_engine {
                 .unwrap_or_default();
             let task = match self.realm.get_global("__celeris_last_task") {
                 Value::String(text) => text,
-                _ => String::new(),
+                _ => String::new().into(),
             };
             log::warn!(target: "javascript", "cancelled a {origin} task at {point}; registered at {task}");
         }
@@ -564,7 +564,7 @@ mod liora_engine {
             if took > LONG_TASK {
                 let last = match self.realm.get_global("__celeris_last_task") {
                     Value::String(text) => text,
-                    _ => String::new(),
+                    _ => String::new().into(),
                 };
                 log::warn!(target: "javascript", "a {origin} task ran for {} ms: {}", took.as_millis(), last);
             }
@@ -771,7 +771,7 @@ impl ScriptEngine for LioraEngine {
 
         fn host_text(&self, name: &str) -> String {
             match self.realm.get_global(name) {
-                Value::String(text) => text,
+                Value::String(text) => text.to_string(),
                 _ => String::new(),
             }
         }
@@ -803,7 +803,7 @@ impl ScriptEngine for LioraEngine {
             }
             let prevented = self.realm.get_global("__celeris_context_prevented") == Value::Bool(true);
             let link = match self.realm.get_global("__celeris_context_link") {
-                Value::String(url) if !url.is_empty() => Some(url),
+                Value::String(url) if !url.is_empty() => Some(url.to_string()),
                 _ => None,
             };
             (prevented, link)
@@ -893,11 +893,11 @@ impl ScriptEngine for LioraEngine {
                 ("__celeris_viewport_width", Value::Int(self.viewport.0 as i32)),
                 ("__celeris_viewport_height", Value::Int(self.viewport.1 as i32)),
                 ("__celeris_hint_platform", Value::String(hints.platform.into())),
-                ("__celeris_hint_platform_version", Value::String(hints.platform_version.clone())),
+                ("__celeris_hint_platform_version", Value::String(liora::runtime::JsStr::from(hints.platform_version.clone()))),
                 ("__celeris_hint_architecture", Value::String(hints.architecture.into())),
                 ("__celeris_hint_bitness", Value::String(hints.bitness.into())),
                 ("__celeris_hint_mobile", Value::Bool(hints.mobile)),
-                ("__celeris_languages", Value::String(crate::networking::languages().join(","))),
+                ("__celeris_languages", Value::String(liora::runtime::JsStr::from(crate::networking::languages().join(",")))),
                 (
                     "__celeris_hardware_concurrency",
                     Value::Int(std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(1)),

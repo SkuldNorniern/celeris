@@ -21,7 +21,7 @@ fn type_error(message: &str) -> Failure {
 
 fn text(args: &[Value], index: usize) -> Option<String> {
     match args.get(index) {
-        Some(Value::String(text)) => Some(text.clone()),
+        Some(Value::String(text)) => Some(text.clone().to_string()),
         _ => None,
     }
 }
