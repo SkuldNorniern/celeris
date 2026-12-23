@@ -1267,6 +1267,12 @@ impl Browser {
         page.layout.element_box(node)
     }
 
+    /// Whether a text field or text area holds the caret: keys typed then go to the field,
+    /// and the arrows and Space do not scroll the page.
+    pub fn text_field_focused(&self) -> bool {
+        self.caret_position().is_some()
+    }
+
     /// The caret position (text node or field, and character offset) when the selection is collapsed.
     pub fn caret_position(&self) -> Option<(usize, usize)> {
         let text = self.script.host_number("__celeris_caret_node");
