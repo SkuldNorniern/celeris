@@ -302,6 +302,10 @@ pub enum DisplayItem {
     PushTransform { matrix: [f32; 6] },
     /// Ends the innermost transformed group started by `PushTransform`.
     PopTransform,
+    /// Items up to the matching `PopOpacity` show at `opacity` (0 to 1), times that of the groups
+    /// around this one. At 0 none of them paint, but links and controls still work.
+    PushOpacity { opacity: f32 },
+    PopOpacity,
     /// Where a link's text is; clicking there follows `href`, which is as
     /// written in the page (relative URLs are the embedder's to resolve).
     Link {
@@ -1263,7 +1267,7 @@ impl DisplayList {
                     }
                 }
                 DisplayItem::PushTransform { matrix } => *matrix = transform::scaled(*matrix, factor),
-                DisplayItem::Unclip | DisplayItem::PopTransform => {}
+                DisplayItem::Unclip | DisplayItem::PopTransform | DisplayItem::PushOpacity { .. } | DisplayItem::PopOpacity => {}
             }
         }
         let hits = self.hits.iter().map(|h| HitRegion { node: h.node, x: h.x * factor, y: h.y * factor, width: h.width * factor, height: h.height * factor, transform: h.transform.map(|m| transform::scaled(m, factor)) }).collect();

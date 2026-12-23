@@ -479,6 +479,8 @@ struct Frag {
     /// `overflow` other than visible: content shows only in this rectangle
     /// (the padding box), relative to this box.
     clip: Option<[f32; 4]>,
+    /// The `opacity` of the box with all its content, when below 1.
+    fade: Option<f32>,
     /// The `clip-path` everything of this box shows in, relative to it.
     shape: Option<DisplayItem>,
     /// The widths of the borders, then of the padding, when there are any.
@@ -597,7 +599,7 @@ pub(super) fn shift(item: &mut DisplayItem, dx: f32, dy: f32) {
             *y += dy;
         }
         DisplayItem::ClipPath { points } => *points = points.iter().map(|(x, y)| (x + dx, y + dy)).collect(),
-        DisplayItem::Unclip | DisplayItem::PushTransform { .. } | DisplayItem::PopTransform => {}
+        DisplayItem::Unclip | DisplayItem::PushTransform { .. } | DisplayItem::PopTransform | DisplayItem::PushOpacity { .. } | DisplayItem::PopOpacity => {}
     }
 }
 
@@ -627,6 +629,9 @@ fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     if let Some(m) = frag.transform {
         let matrix = crate::rendering::transform::mul(crate::rendering::transform::translation(x, y), crate::rendering::transform::mul(m, crate::rendering::transform::translation(-x, -y)));
         list.add_item(DisplayItem::PushTransform { matrix });
+    }
+    if let Some(opacity) = frag.fade {
+        list.add_item(DisplayItem::PushOpacity { opacity });
     }
     if let Some(shape) = &frag.shape {
         let mut shape = shape.clone();
@@ -724,6 +729,9 @@ fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     if frag.shape.is_some() {
         list.add_item(DisplayItem::Unclip);
     }
+    if frag.fade.is_some() {
+        list.add_item(DisplayItem::PopOpacity);
+    }
     if transformed {
         list.add_item(DisplayItem::PopTransform);
     }
@@ -760,7 +768,7 @@ fn part(frag: &mut Frag, at: f32) -> Option<Frag> {
     for child in &mut rest {
         child.y -= top;
     }
-    let below = Frag { element: frag.element, node: frag.node, href: frag.href.clone(), x: frag.x, w: frag.w, h: (frag.h - top).max(0.0), children: rest, ..Frag::default() };
+    let below = Frag { element: frag.element, node: frag.node, href: frag.href.clone(), fade: frag.fade, x: frag.x, w: frag.w, h: (frag.h - top).max(0.0), children: rest, ..Frag::default() };
     frag.h = frag.children.last().map_or(0.0, |child| child.y + child.h);
     Some(below)
 }
@@ -1110,6 +1118,10 @@ impl<'a> Context<'a> {
             let h = sizing.height.or_else(|| definite(style.height, self.cb_height.get()).map(|h| if style.border_box { h } else { h + frame_h })).unwrap_or(rh + frame_h);
             let mut frag = Frag { w, h, ..Frag::default() };
             self.decorate(&mut frag, style);
+            if !style.visible {
+                paint.clear();
+                field_runs.clear();
+            }
             let origin = (border[3] + padding[3], border[0] + padding[0]);
             for mut item in paint {
                 shift(&mut item, origin.0, origin.1);
@@ -1278,6 +1290,7 @@ impl<'a> Context<'a> {
             let down = (frag.children[at].h - border[0]).max(0.0) / 2.0;
             let mut outline = Frag { w: frag.w, h: frag.h - down, ..Frag::default() };
             self.decorate(&mut outline, style);
+            frag.fade = outline.fade;
             for mut item in outline.decoration {
                 shift(&mut item, 0.0, down);
                 match item {
@@ -1429,15 +1442,20 @@ impl<'a> Context<'a> {
         })
     }
 
-    /// Background and borders of a box, unless it is hidden.
+    /// Background and borders of a box, unless it is hidden, and its opacity.
     fn decorate(&self, frag: &mut Frag, style: &Style) {
-        if !style.visible || style.opacity <= 0.01 {
+        frag.fade = (style.opacity < 1.0).then_some(style.opacity);
+        self.decorate_faded(frag, style, 1.0);
+    }
+
+    fn decorate_faded(&self, frag: &mut Frag, style: &Style, opacity: f32) {
+        if !style.visible {
             frag.items.clear();
             return;
         }
         let fade = |c: Color| {
             let (r, g, b, a) = c.rgba();
-            Color::new(r, g, b, (a as f32 * style.opacity) as u8)
+            Color::new(r, g, b, (a as f32 * opacity) as u8)
         };
         // A mask shows its image's shape in the background colour instead of a box.
         let masked = style.mask_image.as_ref().filter(|_| style.background.is_some());
@@ -1482,11 +1500,11 @@ impl<'a> Context<'a> {
         // An icon with no background colour: its background image, shaped by the mask.
         if let (None, Some(_), Some(url)) = (style.background, style.mask_image.as_ref(), style.background_image.as_ref()) {
             let data = self.images.get(url).map(|image| Arc::clone(&image.data));
-            let fill = super::BackgroundFill::Image { url: url.clone(), data, opacity: style.opacity };
+            let fill = super::BackgroundFill::Image { url: url.clone(), data, opacity };
             out.push(DisplayItem::Background { x: 0.0, y: 0.0, width: w, height: h, radii, tile: [0.0, 0.0, w, h], repeat: [false; 2], fill });
         } else if let (Some(layers), None) = (style.layers.as_deref(), &style.mask_image) {
             let image = |url: &str| self.images.get(url).map(|i| (i.width, i.height, Arc::clone(&i.data)));
-            background::paint(layers, [0.0, 0.0, w, h], radii, [l, t, w - l - r, h - t - b], style.opacity, &image, out);
+            background::paint(layers, [0.0, 0.0, w, h], radii, [l, t, w - l - r, h - t - b], opacity, &image, out);
         }
         out.extend(style.shadows.iter().rev().filter(|s| s.inset).map(shadow));
         if ring {
@@ -1764,8 +1782,8 @@ impl<'a> Context<'a> {
 
     fn offset_relative(&self, frag: &mut Frag, style: &Style, cb: f32) {
         translate(frag, style);
-        frag.stacked = style.position != Position::Static && style.z_index.is_some();
-        frag.z_index = style.z_index.unwrap_or(0);
+        frag.stacked = style.position != Position::Static && style.z_index.is_some() || style.opacity < 1.0;
+        frag.z_index = style.z_index.filter(|_| style.position != Position::Static).unwrap_or(0);
         if style.position == Position::Sticky {
             let height = self.viewport.height;
             let insets = Insets { top: definite(style.inset[0], height), bottom: definite(style.inset[2], height) };
@@ -2251,6 +2269,8 @@ impl<'a> Context<'a> {
             let mut frag = Frag { x: shift_x, y, w: line.width, h: height, ..Frag::default() };
             // Inline box backgrounds and borders, per line.
             let mut spans: HashMap<usize, (f32, f32)> = HashMap::new();
+            // The opacity of inline boxes with their enclosing ones, where not 1.
+            let mut fades: HashMap<usize, f32> = HashMap::new();
             for &(i, x) in &line.placed {
                 let (owners, w) = match &atoms[i] {
                     Atom::Word { owners, width, .. } | Atom::Space { owners, width, .. } => (owners, *width),
@@ -2258,7 +2278,12 @@ impl<'a> Context<'a> {
                     Atom::Edge { owners, width, .. } => (owners, *width),
                     _ => continue,
                 };
+                let mut opacity = 1.0;
                 for &owner in owners {
+                    opacity *= boxes[owner].style.opacity;
+                    if opacity < 1.0 {
+                        fades.insert(owner, opacity);
+                    }
                     let e = spans.entry(owner).or_insert((x, x + w));
                     e.0 = e.0.min(x);
                     e.1 = e.1.max(x + w);
@@ -2274,13 +2299,14 @@ impl<'a> Context<'a> {
                     if !style.visible {
                         continue;
                     }
+                    let opacity = fades.get(id).copied().unwrap_or(1.0);
                     let baseline = baseline - style.rise;
                     let top = baseline - style.font_size * 0.9 - decor.padding[0] - style.border[0];
                     let bottom = baseline + style.font_size * 0.25 + decor.padding[2] + style.border[2];
                     let (x0, x1) = (start + decor.margin_left_if(start == line.start_of(*id, &atoms)), end);
                     let h = bottom - top;
                     let mut span = Frag { w: (x1 - x0).max(0.0), h, ..Frag::default() };
-                    self.decorate(&mut span, style);
+                    self.decorate_faded(&mut span, style, opacity);
                     for mut item in span.decoration {
                         shift(&mut item, x0, top);
                         frag.decoration.push(item);
@@ -2288,7 +2314,7 @@ impl<'a> Context<'a> {
                 }
             }
             if !measure {
-                self.paint_line(&atoms, &line, baseline - y, &mut frag, parent);
+                self.paint_line(&atoms, &line, baseline - y, &mut frag, parent, &fades);
             }
             out.push(frag);
             y += height;
@@ -2349,7 +2375,9 @@ impl<'a> Context<'a> {
     }
 
     /// Text, boxes and links of one line, relative to the line.
-    fn paint_line(&self, atoms: &[Atom], line: &Line, baseline: f32, frag: &mut Frag, parent: &Style) {
+    fn paint_line(&self, atoms: &[Atom], line: &Line, baseline: f32, frag: &mut Frag, parent: &Style, fades: &HashMap<usize, f32>) {
+        let opacity_in = |owners: &[usize]| owners.last().and_then(|owner| fades.get(owner)).copied().unwrap_or(1.0);
+        let run_opacity = Cell::new(1.0);
         let mut run: Option<(String, f32, f32, Rc<Style>, Option<String>)> = None;
         let flush = |run: &mut Option<(String, f32, f32, Rc<Style>, Option<String>)>, frag: &mut Frag| {
             if let Some((text, x, w, style, href)) = run.take() {
@@ -2360,12 +2388,21 @@ impl<'a> Context<'a> {
                 let text_style = style.text_style();
                 let baseline = baseline - style.rise;
                 let y = baseline - style.font_size * 0.8;
+                let painted = frag.items.len();
                 frag.items.push(DisplayItem::Text { content: trimmed.to_string(), x, y, color: style.color, style: Arc::new(text_style) });
                 if style.underline {
                     self.text_line(x, baseline + style.font_size * 0.12, w, &style, frag);
                 }
                 if style.strike {
                     self.text_line(x, baseline - style.font_size * 0.3, w, &style, frag);
+                }
+                if run_opacity.get() < 1.0 {
+                    for item in &mut frag.items[painted..] {
+                        if let DisplayItem::Text { color, .. } | DisplayItem::Rectangle { color, .. } = item {
+                            let (r, g, b, a) = color.rgba();
+                            *color = Color::new(r, g, b, (a as f32 * run_opacity.get()) as u8);
+                        }
+                    }
                 }
                 if let Some(href) = href {
                     frag.items.push(DisplayItem::Link { href, x, y: baseline - style.font_line.ascent, width: w, height: style.font_line.ascent + style.font_line.descent });
@@ -2374,7 +2411,7 @@ impl<'a> Context<'a> {
         };
         for &(i, x) in &line.placed {
             match &atoms[i] {
-                Atom::Word { text, style, href, width, owner, source, .. } => {
+                Atom::Word { text, style, href, width, owners, owner, source, .. } => {
                     let baseline = baseline - style.rise;
                     if *owner != usize::MAX && style.visible && !style.no_pointer {
                         frag.regions.push((*owner, [x, baseline - style.font_line.ascent, *width, style.font_line.ascent + style.font_line.descent]));
@@ -2397,10 +2434,11 @@ impl<'a> Context<'a> {
                         }
                     } else {
                         flush(&mut run, frag);
+                        run_opacity.set(opacity_in(owners));
                         run = Some((text.clone(), x, *width, Rc::clone(style), href.clone()));
                     }
                 }
-                Atom::Space { style, width, href, owner, source, .. } => {
+                Atom::Space { style, width, href, owners, owner, source, .. } => {
                     let baseline = baseline - style.rise;
                     if *owner != usize::MAX && style.visible && !style.no_pointer {
                         frag.regions.push((*owner, [x, baseline - style.font_line.ascent, *width, style.font_line.ascent + style.font_line.descent]));
@@ -2421,13 +2459,16 @@ impl<'a> Context<'a> {
                         // Underlines run under the spaces between words too.
                         flush(&mut run, frag);
                         if !Rc::ptr_eq(style, &Rc::new(parent.clone())) {
+                            run_opacity.set(opacity_in(owners));
                             run = Some((" ".into(), x, *width, Rc::clone(style), href.clone()));
                         }
                     }
                 }
-                Atom::Box { laid, href, style, .. } => {
+                Atom::Box { laid, href, style, owners } => {
                     flush(&mut run, frag);
                     let mut child = laid.frag.clone();
+                    let opacity = opacity_in(owners) * child.fade.unwrap_or(1.0);
+                    child.fade = (opacity < 1.0).then_some(opacity);
                     child.x += x + laid.margin[3];
                     let h = laid.frag.h + laid.margin[0] + laid.margin[2];
                     child.y += laid.margin[0] + match style.line_align {
@@ -2497,7 +2538,7 @@ impl<'a> Context<'a> {
                 }
                 let padding = resolve_edges(&style.padding, width);
                 let margin = resolve_edges(&style.margin, width);
-                let decorated = style.background.is_some() || style.border.iter().any(|b| *b > 0.0);
+                let decorated = style.background.is_some() || style.border.iter().any(|b| *b > 0.0) || style.opacity < 1.0;
                 let mut inner: Vec<usize> = owners.to_vec();
                 let id = boxes.len();
                 boxes.push(InlineBox { style: Rc::clone(&style), padding, margin_left: margin[3] });
@@ -4081,6 +4122,19 @@ mod tests {
         let rect = |id: &str| list.hits().iter().find(|h| h.node == ids[id]).map(|h| (h.x, h.y, h.width, h.height));
         assert_eq!(rect("notice").map(|r| r.3), Some(0.0));
         assert!(rect("start").unwrap().0 < 16.0, "{:?}", rect("start"));
+    }
+
+    #[test]
+    fn opacity_and_visibility_cover_the_content() {
+        let html = "<div style='opacity:.5'><p style='background:#000'>a</p><img src='a.png' width='9' height='9'></div><img src='b.png' width='9' height='9' style='visibility:hidden'><p>x <b style='opacity:.5;color:#000'>half</b></p>";
+        let items = render(html, "", 400.0);
+        let at = |found: &dyn Fn(&DisplayItem) -> bool| items.iter().position(found);
+        let start = at(&|i| matches!(i, DisplayItem::PushOpacity { opacity } if *opacity == 0.5)).expect("a group");
+        let end = at(&|i| matches!(i, DisplayItem::PopOpacity)).expect("its end");
+        let image = at(&|i| matches!(i, DisplayItem::Image { url, .. } if url == "a.png")).expect("the picture");
+        assert!(start < image && image < end, "{items:?}");
+        assert!(at(&|i| matches!(i, DisplayItem::Image { url, .. } if url == "b.png")).is_none(), "{items:?}");
+        assert!(at(&|i| matches!(i, DisplayItem::Text { content, color, .. } if content == "half" && color.rgba().3 == 127)).is_some(), "{items:?}");
     }
 
     #[test]

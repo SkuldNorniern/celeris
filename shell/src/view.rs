@@ -90,7 +90,7 @@ pub fn content_height(list: &DisplayList) -> f32 {
             | DisplayItem::Vector { y, height, .. }
             | DisplayItem::Mask { y, height, .. }
             | DisplayItem::Control { y, height, .. } => *y + *height,
-            DisplayItem::Clip { .. } | DisplayItem::Unclip | DisplayItem::PushTransform { .. } | DisplayItem::PopTransform => 0.0,
+            DisplayItem::Clip { .. } | DisplayItem::Unclip | DisplayItem::PushTransform { .. } | DisplayItem::PopTransform | DisplayItem::PushOpacity { .. } | DisplayItem::PopOpacity => 0.0,
         };
         max.max(bottom)
     })
@@ -312,6 +312,11 @@ fn paint_item(
             draw::outline(ctx, area, 1.0, color::BORDER)?;
             draw::text(ctx, value, area.x + 4.0, area.y + 4.0, small, color::TEXT)
         }
+        DisplayItem::PushOpacity { opacity } => {
+            ctx.save()?;
+            ctx.set_alpha(*opacity)
+        }
+        DisplayItem::PopOpacity => ctx.restore(),
         // The reference shell does not decode masks; the engine paints them in the embedder.
         // Transforms are not drawn by the reference shell (its items are untransformed).
         DisplayItem::Mask { .. } | DisplayItem::Vector { .. } | DisplayItem::Clip { .. } | DisplayItem::Unclip | DisplayItem::PushTransform { .. } | DisplayItem::PopTransform => Ok(()),
