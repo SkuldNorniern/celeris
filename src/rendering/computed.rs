@@ -320,6 +320,8 @@ pub struct Style {
     /// `overflow: auto` or `scroll` (on either axis): the box scrolls its content with the wheel.
     pub overflow_scroll: bool,
     pub clip_shape: Option<Rc<ClipShape>>,
+    /// The properties that make the box hold its absolute and fixed descendants, a bit each.
+    pub holds: u8,
     /// `column-count` and `column-width` of a multi-column block.
     pub columns: Option<usize>,
     pub column_width: Len,
@@ -508,6 +510,7 @@ impl Style {
             line_color: None,
             line_dots: LineDots::Solid,
             clip_shape: None,
+            holds: 0,
             columns: None,
             column_width: Len::Auto,
             table_fixed: false,
@@ -670,6 +673,10 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
     }
     if node.get_attribute("hidden").is_some() && !own.iter().any(|d| d.property.eq_ignore_ascii_case("display")) {
         style.display = Display::None;
+    }
+    // An inline box is not transformed.
+    if style.display == Display::Inline && !parent.display.is_flex() && !parent.display.is_grid() && !style.float && !style.is_out_of_flow() {
+        style.holds = 0;
     }
     // A clamped box shows its first lines, whatever flexible box it was declared as.
     if style.line_clamp.is_some() && style.column {
@@ -2168,7 +2175,27 @@ fn items(k: &str) -> Option<Items> {
     })
 }
 
+/// The bit of `Style::holds` for a property, and whether its value sets it.
+fn holds(property: &str, value: &Value) -> Option<(u8, bool)> {
+    let text = || value.css_text().to_ascii_lowercase();
+    let set = || !matches!(text().as_str(), "" | "none" | "initial" | "unset" | "inherit" | "revert");
+    let names = |words: &[&str]| text().split([' ', ',']).any(|word| words.contains(&word));
+    Some(match property {
+        "transform" => (1, set()),
+        "translate" | "rotate" | "scale" => (2, set()),
+        "filter" => (4, set()),
+        "backdrop-filter" => (8, set()),
+        "perspective" => (16, set()),
+        "will-change" => (32, names(&["transform", "translate", "rotate", "scale", "filter", "backdrop-filter", "perspective"])),
+        "contain" => (64, names(&["paint", "layout", "strict", "content"])),
+        _ => return None,
+    })
+}
+
 fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewport: Viewport) {
+    if let Some((bit, on)) = holds(property, value) {
+        style.holds = if on { style.holds | bit } else { style.holds & !bit };
+    }
     if matches!(value, Value::None) {
         return;
     }

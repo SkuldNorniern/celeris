@@ -1308,10 +1308,10 @@ impl<'a> Context<'a> {
                 shift_contents(&mut frag, -offset);
             }
         }
-        if !sizing.measure && style.position != Position::Static {
+        if !sizing.measure && (style.position != Position::Static || style.holds != 0) {
             // Absolutely positioned descendants with insets belong to this box.
             let (pw, ph) = (frag.w - border[1] - border[3], frag.h - border[0] - border[2]);
-            for (child, s) in self.escaped(node, false, false) {
+            for (child, s) in self.escaped(node, style.holds != 0, false) {
                 let mut placed = self.layout_absolute(child, &s, pw, ph, 0.0, 0.0);
                 placed.x += border[3];
                 placed.y += border[0];
@@ -1393,7 +1393,7 @@ impl<'a> Context<'a> {
                     continue;
                 }
                 let positioned = s.position != Position::Static;
-                if positioned && !fixed {
+                if s.holds != 0 || positioned && !fixed {
                     continue;
                 }
                 walk(child, styles, fixed, positioned_above || positioned, out);
@@ -4633,6 +4633,30 @@ mod tests {
         let (cell, text) = (boxes("c"), boxes("s"));
         assert_eq!(cell[0] + cell[2], 398.0);
         assert_eq!(text[0] + text[2], 394.0);
+    }
+
+    #[test]
+    fn transformed_boxes_hold_positioned_ones() {
+        let (list, ids) = laid_out(
+            "<body><div style='height:50px'></div><div style='transform:translateY(1px);height:40px;margin-left:20px'><i id='a' style='position:absolute;top:0;left:0;width:5px;height:5px'></i></div><div style='will-change:transform;height:40px'><i id='f' style='position:fixed;top:2px;left:3px;width:5px;height:5px'></i></div><span style='transform:scale(2)'><i id='s' style='position:absolute;top:0;left:0;width:5px;height:5px'></i></span></body>",
+            "body { margin: 0 }",
+            400.0,
+        );
+        let at = |id: &str| list.boxes.iter().find(|(node, _)| *node == ids[id]).map(|(_, b)| (b[0], b[1]));
+        assert_eq!(at("a"), Some((20.0, 51.0)));
+        assert_eq!(at("f"), Some((3.0, 92.0)));
+        assert_eq!(at("s"), Some((0.0, 0.0)), "an inline box is not transformed");
+    }
+
+    #[test]
+    fn background_sizes_may_touch_the_slash() {
+        let shown = |css: &str| {
+            let items = render("<a></a>", &format!("a {{ display: block; width: 36px; height: 36px; background: {css} }}"), 400.0);
+            items.iter().filter(|i| matches!(i, DisplayItem::Background { .. })).map(|i| format!("{i:?}")).collect::<Vec<_>>()
+        };
+        let spaced = shown("no-repeat center / auto 36px url('/a.svg'), linear-gradient(red, blue)");
+        assert_eq!(spaced.len(), 2, "{spaced:?}");
+        assert_eq!(shown("no-repeat center/auto 36px url('/a.svg'), linear-gradient(red, blue)"), spaced);
     }
 
     #[test]
