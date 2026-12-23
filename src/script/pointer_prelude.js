@@ -276,6 +276,13 @@
       publishSelection();
       return true;
     }
+    if (ctrl && (key === 'z' || key === 'Z' || key === 'y' || key === 'Y') && isFieldElement(target)) {
+      var redoing = key === 'y' || key === 'Y' || shift;
+      if (stepFieldHistory(target, redoing)) {
+        publishSelection();
+        return true;
+      }
+    }
     if (ctrl && (key === 'c' || key === 'C' || key === 'x' || key === 'X')) {
       var kind = (key === 'c' || key === 'C') ? 'copy' : 'cut';
       var selected = isFieldElement(target) ? valueOf(target).slice(caretOf(target).start, caretOf(target).end) : (window.__celeris_selection_range && window.__celeris_selection_range() ? selectedBlockText(window.__celeris_selection_range()) : '');
@@ -287,6 +294,7 @@
         if (kind === 'cut' && selected && isTextField(target)) {
           var cut = caretOf(target);
           if (cut.start !== cut.end) {
+            recordFieldEdit(target, 'deleteByCut');
             var value = valueOf(target);
             if (beforeInput(target, 'deleteByCut', null)) {
               setValue(target, value.slice(0, cut.start) + value.slice(cut.end));
@@ -729,8 +737,39 @@
     return window.__celeris_selection_range();
   }
 
+  // Undo and redo for page fields: each edit keeps the field's state before it. Typing one run
+  // of text is one step, as in a browser.
+  var fieldHistory = new WeakMap();
+  function recordFieldEdit(target, inputType) {
+    var entry = fieldHistory.get(target) || { undo: [], redo: [], lastType: '' };
+    fieldHistory.set(target, entry);
+    entry.redo = [];
+    if (!(inputType === 'insertText' && entry.lastType === 'insertText')) {
+      var caret = caretOf(target);
+      entry.undo.push({ value: valueOf(target), start: caret.start, end: caret.end });
+      if (entry.undo.length > 200) entry.undo.shift();
+    }
+    entry.lastType = inputType;
+  }
+  function stepFieldHistory(target, redo) {
+    var entry = fieldHistory.get(target);
+    if (!entry) return false;
+    var from = redo ? entry.redo : entry.undo;
+    var to = redo ? entry.undo : entry.redo;
+    var state = from.pop();
+    if (!state) return false;
+    var caret = caretOf(target);
+    to.push({ value: valueOf(target), start: caret.start, end: caret.end });
+    entry.lastType = '';
+    setValue(target, state.value);
+    setCaret(target, state.start, state.end);
+    fireInput(target, null, redo ? 'historyRedo' : 'historyUndo', false);
+    return true;
+  }
+
   function insertIntoField(target, text, inputType) {
     if (!beforeInput(target, inputType, text)) return;
+    recordFieldEdit(target, inputType);
     var value = valueOf(target);
     var caret = caretOf(target);
     setValue(target, value.slice(0, caret.start) + text + value.slice(caret.end));
@@ -772,6 +811,7 @@
     var from = caret.start === caret.end ? Math.max(0, caret.start - 1) : caret.start;
     if (from === caret.end) return;
     if (!beforeInput(target, 'deleteContentBackward', null)) return;
+    recordFieldEdit(target, 'deleteContentBackward');
     setValue(target, value.slice(0, from) + value.slice(caret.end));
     setCaret(target, from, from);
     fireInput(target, null, 'deleteContentBackward', false);
