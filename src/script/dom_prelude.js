@@ -718,6 +718,16 @@
       get: function () { return String(this.tagName).toLowerCase(); }
     });
   }
+  // CharacterData.length: the number of UTF-16 units in the data (Text and Comment nodes).
+  ['CharacterData', 'Text', 'Comment'].forEach(function (name) {
+    var proto = typeof window[name] === 'function' && window[name].prototype;
+    if (proto && !Object.prototype.hasOwnProperty.call(proto, 'length')) {
+      Object.defineProperty(proto, 'length', {
+        configurable: true,
+        get: function () { return String(this.data).length; }
+      });
+    }
+  });
   // Element.hasAttributes(): whether the element has any attribute (Polymer's template parser checks it
   // before reading ids, so a missing method leaves a template's `$` map empty).
   if (typeof Element !== 'undefined' && typeof Element.prototype.hasAttributes !== 'function') {
