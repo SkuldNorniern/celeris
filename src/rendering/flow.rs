@@ -1207,7 +1207,7 @@ impl<'a> Context<'a> {
         let shrink = sizing.measure || in_line || style.float || tag == "legend" || matches!(style.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::TableCell) || style.is_out_of_flow();
 
         // Replaced elements have their own content size.
-        if let Some((rw, rh, mut paint)) = self.replaced(node, &tag, style, cb, width.map(|w| w - frame_w)) {
+        if let Some((rw, rh, mut paint)) = self.replaced(node, &tag, style, cb, width.map(|w| w - frame_w), sizing.height) {
             let mut field_runs = Vec::new();
             if let Some(kind) = control_kind(node, &tag) {
                 let value = match kind {
@@ -1225,7 +1225,7 @@ impl<'a> Context<'a> {
                         self.textarea_runs(node.id(), &value, style, rw, rh)
                     } else {
                         let scroll = self.field_scroll(node.id(), &shown, &style.text_style(), rw);
-                        self.field_text_runs(node.id(), &shown, style, false, scroll)
+                        self.field_text_runs(node.id(), &shown, style, false, scroll - definite(style.text_indent, cb).unwrap_or(0.0))
                     };
                 }
                 paint.push(DisplayItem::Control { node: node.id(), kind, value, x: 0.0, y: 0.0, width: rw, height: rh });
@@ -1955,10 +1955,15 @@ impl<'a> Context<'a> {
     }
 
     /// Size and paint of a replaced element's content box.
-    fn replaced(&self, node: &Node, tag: &str, style: &Style, cb: f32, width: Option<f32>) -> Option<(f32, f32, Vec<DisplayItem>)> {
+    fn replaced(&self, node: &Node, tag: &str, style: &Style, cb: f32, width: Option<f32>, height: Option<f32>) -> Option<(f32, f32, Vec<DisplayItem>)> {
         let attr = |name: &str| node.get_attribute(name).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
         let css_w = width.or_else(|| definite(style.width, cb).map(|w| if style.border_box { (w - style.border[1] - style.border[3]).max(0.0) } else { w }));
-        let css_h = definite(style.height, self.cb_height.get());
+        let padding = resolve_edges(&style.padding, cb);
+        let frame_h = padding[0] + padding[2] + style.border[0] + style.border[2];
+        let css_h = definite(style.height, self.cb_height.get()).map(|h| if style.border_box { (h - frame_h).max(0.0) } else { h });
+        // A control's text goes by the height the box is given.
+        let css_h = height.filter(|_| matches!(tag, "input" | "select" | "textarea")).map(|h| (h - frame_h).max(0.0)).or(css_h);
+        let indent = definite(style.text_indent, cb).unwrap_or(0.0);
         let text_style = style.text_style();
         let line = style.line_px();
         match tag {
@@ -2098,13 +2103,18 @@ impl<'a> Context<'a> {
                         let text_w = self.text_width(&label, &text_style);
                         let w = css_w.unwrap_or(text_w);
                         let h = css_h.unwrap_or(line);
-                        let paint = vec![DisplayItem::Text {
+                        let mut paint = vec![DisplayItem::Text {
                             content: label,
-                            x: (w - text_w) / 2.0,
+                            x: (w - text_w) / 2.0 + indent,
                             y: (h - style.font_size) / 2.0,
                             color: style.color,
                             style: Arc::new(text_style),
                         }];
+                        // A label moved out of the button, for a picture in its place, does not show.
+                        if indent != 0.0 {
+                            paint.insert(0, DisplayItem::Clip { x: 0.0, y: 0.0, width: w, height: h });
+                            paint.push(DisplayItem::Unclip);
+                        }
                         Some((w, h, paint))
                     }
                     "range" => {
@@ -2141,13 +2151,13 @@ impl<'a> Context<'a> {
                         let paint = if text.is_empty() {
                             Vec::new()
                         } else if color == PLACEHOLDER {
-                            vec![DisplayItem::Text { content: self.clip_text(&text, w, &text_style), x: 0.0, y, color, style: Arc::new(text_style) }]
+                            vec![DisplayItem::Text { content: self.clip_text(&text, w - indent, &text_style), x: indent, y, color, style: Arc::new(text_style) }]
                         } else {
                             // The value keeps its full width; the field shows it from its scroll, clipped.
                             let scroll = self.field_scroll(node.id(), &text, &text_style, w);
                             vec![
                                 DisplayItem::Clip { x: 0.0, y: 0.0, width: w, height: h },
-                                DisplayItem::Text { content: text, x: -scroll, y, color, style: Arc::new(text_style) },
+                                DisplayItem::Text { content: text, x: indent - scroll, y, color, style: Arc::new(text_style) },
                                 DisplayItem::Unclip,
                             ]
                         };
@@ -4205,6 +4215,21 @@ mod tests {
         assert_eq!(width(css, 1000.0), Some(200.0));
         assert_eq!(width(css, 500.0), Some(100.0));
         assert_eq!(width("div{font-size:30px} p{width:1em}", 500.0), Some(30.0), "a parent's change reaches the child");
+    }
+
+    #[test]
+    fn a_field_text_follows_padding_and_indent() {
+        let (list, _) = laid_out(
+            "<html><body style='margin:0'><input placeholder='find'><input type='submit' value='Go'></body></html>",
+            "input{display:block;box-sizing:border-box;border:0;width:100px;height:40px;padding:5px 0 15px;font-size:10px;text-indent:8px}",
+            300.0,
+        );
+        let at = |word: &str| list.items().iter().find_map(|item| match item {
+            DisplayItem::Text { content, x, y, .. } if content == word => Some((*x, *y)),
+            _ => None,
+        });
+        assert_eq!(at("find"), Some((8.0, 10.0)));
+        assert_eq!(at("Go"), Some((53.0, 50.0)));
     }
 
     #[test]
