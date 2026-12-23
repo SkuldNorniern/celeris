@@ -4860,6 +4860,26 @@ window.__log = log;
     }
 
     #[tokio::test]
+    async fn many_timers_run_in_order_and_cleared_ones_do_not() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let html = r##"<html><body><script>
+            var ran = [], ids = [];
+            for (var i = 0; i < 300; i++) (function (n) { ids.push(setTimeout(function () { ran.push(n); }, (n * 7) % 50)); })(i);
+            for (var k = 0; k < 300; k += 3) clearTimeout(k % 2 ? String(ids[k]) : ids[k]);
+            var ticks = 0, every = setInterval(function () { ticks++; clearInterval(every); }, 60);
+            setTimeout(function () {
+                var sorted = ran.every(function (n, i) { return !i || (ran[i - 1] * 7) % 50 < (n * 7) % 50 || ((ran[i - 1] * 7) % 50 === (n * 7) % 50 && ran[i - 1] < n); });
+                console.log('RAN ' + ran.length + ' ' + sorted + ' ' + ran.some(function (n) { return n % 3 === 0; }) + ' ' + ticks);
+            }, 70);
+        </script></body></html>"##;
+        browser.load_html(html, "https://example.test/timers").await.unwrap();
+        let seen: Vec<String> = rx.try_iter().map(|line| format!("{line:?}")).filter(|line| line.contains("RAN ")).collect();
+        assert!(seen.len() == 1 && seen[0].contains("RAN 200 true false 1"), "{seen:?}");
+    }
+
+    #[tokio::test]
     async fn a_clipboard_request_is_taken_once() {
         let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         browser.load_html("<html><body><input id=\"f\" value=\"abc\"></body></html>", "https://example.test/once").await.unwrap();

@@ -4,7 +4,70 @@
 (function () {
   // target -> { type: [entry] }
   var listeners = new WeakMap();
-  var timers = [];
+  // Pending timers by id, and in two orders: the earliest due, and the shortest delay. A timer that
+  // ran or was cleared is marked `gone` and leaves the orders when it comes to their top.
+  var timersById = new Map();
+  function TimerOrder(key) { this.key = key; this.heap = []; }
+  TimerOrder.prototype.before = function (a, b) {
+    var x = a[this.key], y = b[this.key];
+    return x < y || (x === y && a.order < b.order);
+  };
+  TimerOrder.prototype.add = function (timer) {
+    var heap = this.heap;
+    // Most entries gone: keep the rest only. A sorted list is a valid heap.
+    if (heap.length > 64 && heap.length > timersById.size * 2) {
+      var self = this;
+      heap = this.heap = heap.filter(function (t) { return !t.gone; }).sort(function (a, b) { return self.before(a, b) ? -1 : 1; });
+    }
+    var at = heap.length;
+    heap.push(timer);
+    while (at > 0) {
+      var up = (at - 1) >> 1;
+      if (!this.before(timer, heap[up])) break;
+      heap[at] = heap[up];
+      at = up;
+    }
+    heap[at] = timer;
+  };
+  TimerOrder.prototype.removeTop = function () {
+    var heap = this.heap;
+    var last = heap.pop();
+    var length = heap.length;
+    if (!length) return;
+    var at = 0;
+    for (;;) {
+      var down = at * 2 + 1;
+      if (down >= length) break;
+      if (down + 1 < length && this.before(heap[down + 1], heap[down])) down++;
+      if (!this.before(heap[down], last)) break;
+      heap[at] = heap[down];
+      at = down;
+    }
+    heap[at] = last;
+  };
+  TimerOrder.prototype.first = function () {
+    while (this.heap.length && this.heap[0].gone) this.removeTop();
+    return this.heap[0];
+  };
+  var byDue = new TimerOrder('due');
+  var byDelay = new TimerOrder('delay');
+  // Posted messages, first posted first.
+  var messages = [];
+  var messagesTaken = 0;
+  function firstMessage() {
+    while (messagesTaken < messages.length && messages[messagesTaken].gone) messagesTaken++;
+    if (messagesTaken === messages.length) { messages = []; messagesTaken = 0; }
+    return messages[messagesTaken];
+  }
+  function keepTimer(timer) {
+    timersById.set(timer.id, timer);
+    byDue.add(timer);
+    byDelay.add(timer);
+  }
+  function dropTimer(timer) {
+    timer.gone = true;
+    timersById.delete(timer.id);
+  }
   var nextTimer = 1;
 
   if (!console.error) console.error = console.log;
@@ -295,7 +358,7 @@
     var id = nextTimer++;
     if (typeof callback === 'function') {
       var wait = Number(delay) || 0;
-      timers.push({ id: id, callback: callback, delay: wait, period: wait, due: Date.now() + wait, args: args, repeat: repeat, order: id, site: callSite() });
+      keepTimer({ id: id, callback: callback, delay: wait, period: wait, due: Date.now() + wait, args: args, repeat: repeat, order: id, site: callSite(), gone: false });
     }
     return id;
   }
@@ -318,11 +381,13 @@
   };
   window.__celeris_post_message_task = function (callback) {
     var id = addTimer(callback, 0, [], false);
-    for (var i = 0; i < timers.length; i++) if (timers[i].id === id) timers[i].message = true;
+    if (timersById.has(id)) messages.push(timersById.get(id));
     return id;
   };
   function clearTimer(id) {
-    for (var i = timers.length - 1; i >= 0; i--) if (timers[i].id === id) timers.splice(i, 1);
+    // A number, or text that reads as one.
+    var timer = timersById.get(typeof id === 'number' ? id : Number(id));
+    if (timer) dropTimer(timer);
   }
   function rest(args, from) {
     var out = [];
@@ -355,37 +420,27 @@
   // Runs the earliest timer whose time has come (by the clock), one task.
   window.__celeris_run_due = function () {
     var now = Date.now();
-    var best = -1;
-    for (var i = 0; i < timers.length; i++) {
-      var timer = timers[i];
-      if (timer.due > now) continue;
-      if (best < 0 || timer.due < timers[best].due || (timer.due === timers[best].due && timer.order < timers[best].order)) best = i;
-    }
-    if (best < 0) return false;
-    var next = timers.splice(best, 1)[0];
-    // An interval runs again one period later, under the same id, until cleared.
-    if (next.repeat) timers.push({ id: next.id, callback: next.callback, delay: Infinity, period: next.period, due: now + next.period, args: next.args, repeat: true, order: nextTimer++, site: next.site });
-    window.__celeris_last_task = 'timer ' + next.site + ' :: ' + (next.callback.name || 'anonymous');
-    try { next.callback.apply(window, next.args); } catch (error) { report(error); }
-    return true;
+    var next = byDue.first();
+    if (!next || next.due > now) return false;
+    return runTimer(next, now);
   };
 
   window.__celeris_run_timer = function (maxDelay, messagesOnly) {
-    var best = -1;
-    for (var i = 0; i < timers.length; i++) {
-      var timer = timers[i];
-      if (timer.delay > maxDelay) continue;
-      if (messagesOnly && !timer.message) continue;
-      if (best < 0 || timer.delay < timers[best].delay || (timer.delay === timers[best].delay && timer.order < timers[best].order)) best = i;
+    var next = messagesOnly ? firstMessage() : byDelay.first();
+    if (!next || next.delay > maxDelay) return false;
+    return runTimer(next, Date.now());
+  };
+  function runTimer(next, now) {
+    dropTimer(next);
+    // An interval runs again one period later, under the same id, until cleared. Load-time drains see
+    // it once (no delay fits); its later runs come by the clock.
+    if (next.repeat) {
+      keepTimer({ id: next.id, callback: next.callback, delay: Infinity, period: next.period, due: now + next.period, args: next.args, repeat: true, order: nextTimer++, site: next.site, gone: false });
     }
-    if (best < 0) return false;
-    var next = timers.splice(best, 1)[0];
-    // Load-time drains see an interval once; its later runs come by the clock.
-    if (next.repeat) timers.push({ id: next.id, callback: next.callback, delay: Infinity, period: next.period, due: Date.now() + next.period, args: next.args, repeat: true, order: nextTimer++, site: next.site });
     window.__celeris_last_task = 'timer ' + next.site + ' :: ' + (next.callback.name || 'anonymous');
     try { next.callback.apply(window, next.args); } catch (error) { report(error); }
     return true;
-  };
+  }
 
   // DOMImplementation. A created document is a detached html/head/body
   // tree with the Document members libraries use to parse markup into it

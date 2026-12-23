@@ -73,7 +73,7 @@ pub fn report_if_due(name: impl Fn(u32) -> String) {
         let mut rows: Vec<(u32, u64, Duration)> = stats.borrow().iter().map(|(k, (n, t))| (*k, *n, *t)).collect();
         rows.sort_by(|a, b| b.2.cmp(&a.2));
         for (key, calls, total) in rows.iter().take(12) {
-            log::info!(target: "profile", "{} calls={} total={} ms", name(*key), calls, total.as_millis());
+            eprintln!("[profile] {} calls={} total={} ms", name(*key), calls, total.as_millis());
         }
         stats.borrow_mut().clear();
     });

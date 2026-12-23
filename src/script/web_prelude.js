@@ -1232,10 +1232,12 @@
   // The DOM methods, wrapped once: each keeps its own behaviour and reports what changed.
   var nodeProto = window.Node && window.Node.prototype;
   var elementProto = window.Element && window.Element.prototype;
+  // Nothing is described while no observer watches and no range is alive.
   function wrapDomMethod(proto, name, describe) {
     if (!proto || typeof proto[name] !== 'function') return;
     var original = proto[name];
     proto[name] = function () {
+      if (!moLive && !(describe.ranges && window.__celeris_ranges)) return original.apply(this, arguments);
       var before = describe.before ? describe.before(this, arguments) : null;
       var result = original.apply(this, arguments);
       describe.after(this, arguments, result, before);
@@ -1244,22 +1246,26 @@
   }
   if (nodeProto) {
     // Each change also moves the live ranges' boundary points (see range_prelude).
-    function childIndex(parent, child) { return Array.prototype.indexOf.call(parent.childNodes, child); }
+    // Only a live range needs the place of a change.
+    function childIndex(parent, child) { return !window.__celeris_ranges ? 0 : !child ? parent.childNodes.length : Array.prototype.indexOf.call(parent.childNodes, child); }
     wrapDomMethod(nodeProto, 'appendChild', {
-      before: function (self, args) { return { added: moNodes(args), index: self.childNodes.length }; },
+      ranges: true,
+      before: function (self, args) { return { added: moNodes(args), index: childIndex(self, null) }; },
       after: function (self, args, result, before) {
         if (window.__celeris_range_inserted) window.__celeris_range_inserted(self, before.index, before.added.length);
         moChildList(self, before.added, [], null, null);
       }
     });
     wrapDomMethod(nodeProto, 'insertBefore', {
-      before: function (self, args) { return { added: moNodes(args), index: args[1] ? childIndex(self, args[1]) : self.childNodes.length }; },
+      ranges: true,
+      before: function (self, args) { return { added: moNodes(args), index: childIndex(self, args[1]) }; },
       after: function (self, args, result, before) {
         if (window.__celeris_range_inserted) window.__celeris_range_inserted(self, before.index, before.added.length);
         moChildList(self, before.added, [], args[1] || null, args[1] || null);
       }
     });
     wrapDomMethod(nodeProto, 'removeChild', {
+      ranges: true,
       before: function (self, args) { return childIndex(self, args[0]); },
       after: function (self, args, result, index) {
         if (window.__celeris_range_removed) window.__celeris_range_removed(self, index, args[0]);
@@ -1267,6 +1273,7 @@
       }
     });
     wrapDomMethod(nodeProto, 'replaceChild', {
+      ranges: true,
       before: function (self, args) { return { added: moNodes([args[0]]), index: childIndex(self, args[1]) }; },
       after: function (self, args, result, before) {
         if (window.__celeris_range_removed) window.__celeris_range_removed(self, before.index, args[1]);
@@ -1300,6 +1307,7 @@
       enumerable: descriptor.enumerable,
       get: descriptor.get,
       set: function (value) {
+        if (!moLive && !window.__celeris_ranges) { descriptor.set.call(this, value); return; }
         var before = onSet.before(this);
         descriptor.set.call(this, value);
         onSet.after(this, before);

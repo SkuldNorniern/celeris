@@ -69,6 +69,7 @@
     this.__start = point(document, 0);
     this.__end = point(document, 0);
     live.push(this);
+    window.__celeris_ranges = live.length;
   }
   window.Range = Range;
   Range.START_TO_START = 0;
