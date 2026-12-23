@@ -415,6 +415,8 @@ pub struct LayoutService {
     zoom: std::cell::Cell<f32>,
     /// The rules adopted sheets add, after the page's own.
     adopted: std::cell::RefCell<Vec<crate::css::rules::Rule>>,
+    /// The border box of each element in the current layout (the union of its fragments).
+    element_index: std::cell::RefCell<HashMap<usize, [f32; 4]>>,
 }
 
 /// One of the page's own stylesheets: the `<style>` or `<link>` element it
@@ -493,6 +495,7 @@ impl LayoutService {
             scroll: std::cell::Cell::new((0.0, 0.0)),
             zoom: std::cell::Cell::new(1.0),
             adopted: std::cell::RefCell::new(Vec::new()),
+            element_index: std::cell::RefCell::new(HashMap::new()),
         })
     }
 
@@ -745,6 +748,7 @@ impl LayoutService {
             list.without_hits_where(|node| pointer_events_none(&root, &cascade, node))
         };
         self.dirty.set(false);
+        *self.element_index.borrow_mut() = element_union_boxes(list.element_boxes());
         *self.current.borrow_mut() = Some(list.clone());
         *self.cascade.borrow_mut() = cascade;
         list
@@ -817,23 +821,27 @@ impl LayoutService {
         if self.dirty.get() || self.current.borrow().is_none() {
             self.relayout();
         }
-        let current = self.current.borrow();
-        let mut found: Option<[f32; 4]> = None;
-        for (element, [x, y, width, height]) in current.as_ref()?.element_boxes() {
-            if *element != node {
-                continue;
-            }
-            found = Some(match found {
-                None => [*x, *y, *width, *height],
-                Some([ex, ey, ew, eh]) => {
-                    let (left, top) = (ex.min(*x), ey.min(*y));
-                    let (right, bottom) = ((ex + ew).max(x + width), (ey + eh).max(y + height));
-                    [left, top, right - left, bottom - top]
-                }
-            });
-        }
-        found
+        self.element_index.borrow().get(&node).copied()
     }
+}
+
+/// The border box of each element that has boxes: the union of its fragments' rectangles.
+fn element_union_boxes(boxes: &[(usize, [f32; 4])]) -> HashMap<usize, [f32; 4]> {
+    let mut union: HashMap<usize, [f32; 4]> = HashMap::with_capacity(boxes.len());
+    for (element, [x, y, width, height]) in boxes {
+        union
+            .entry(*element)
+            .and_modify(|[ex, ey, ew, eh]| {
+                let (left, top) = (ex.min(*x), ey.min(*y));
+                let (right, bottom) = ((*ex + *ew).max(x + width), (*ey + *eh).max(y + height));
+                *ex = left;
+                *ey = top;
+                *ew = right - left;
+                *eh = bottom - top;
+            })
+            .or_insert([*x, *y, *width, *height]);
+    }
+    union
 }
 
 impl Painter {
