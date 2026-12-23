@@ -105,10 +105,14 @@
     return button === 1 ? 4 : button === 2 ? 2 : 1;
   }
 
+  // The host gives points of the page in window pixels; events carry CSS pixels.
+  function inPage(value) { return value / (window.devicePixelRatio || 1); }
+
   function pointerEvent(type, target, x, y, buttons, detail, bubbles, button) {
     var event = new PointerEvent(type, {
       bubbles: bubbles, cancelable: bubbles,
-      clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y,
+      clientX: inPage(x) - window.scrollX, clientY: inPage(y) - window.scrollY, pageX: inPage(x), pageY: inPage(y),
+      screenX: inPage(x) - window.scrollX, screenY: inPage(y) - window.scrollY,
       button: button || 0, buttons: buttons, detail: detail, view: window,
       pointerId: 1, pointerType: 'mouse', isPrimary: true,
     });
@@ -119,7 +123,8 @@
   function mouseEvent(type, target, x, y, buttons, detail, bubbles, button) {
     var event = new MouseEvent(type, {
       bubbles: bubbles, cancelable: bubbles,
-      clientX: x, clientY: y, pageX: x, pageY: y, screenX: x, screenY: y,
+      clientX: inPage(x) - window.scrollX, clientY: inPage(y) - window.scrollY, pageX: inPage(x), pageY: inPage(y),
+      screenX: inPage(x) - window.scrollX, screenY: inPage(y) - window.scrollY,
       button: button || 0, buttons: buttons, detail: detail, view: window,
     });
     target.dispatchEvent(event);
@@ -534,7 +539,7 @@
     var target = node ? document.__celeris_wrap(node) : null;
     if (!target) return;
     var wheel = new WheelEvent('wheel', {
-      bubbles: true, cancelable: true, clientX: x, clientY: y,
+      bubbles: true, cancelable: true, clientX: inPage(x) - window.scrollX, clientY: inPage(y) - window.scrollY,
       deltaX: dx, deltaY: dy, deltaMode: 0, view: window,
     });
     target.dispatchEvent(wheel);

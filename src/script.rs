@@ -371,6 +371,8 @@ mod liora_engine {
     const RANGE_PRELUDE: &str = include_str!("script/range_prelude.js");
     const POINTER_PRELUDE: &str = include_str!("script/pointer_prelude.js");
     const SCROLL_PRELUDE: &str = include_str!("script/scroll_prelude.js");
+    /// Element geometry, the scroll and resize events, and the observers that follow the layout.
+    const LAYOUT_PRELUDE: &str = include_str!("script/layout_prelude.js");
 
     /// The document finished parsing and its scripts ran: the load events
     /// fire as separate tasks, so microtasks queued by one run before the next.
@@ -929,9 +931,9 @@ impl ScriptEngine for LioraEngine {
             for (name, value) in environment {
                 self.realm.set_global(name, value);
             }
-            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (RANGE_PRELUDE, "range prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude"), (FRAMES_PRELUDE, "frames prelude"), (POINTER_PRELUDE, "pointer prelude"), (SCROLL_PRELUDE, "scroll prelude")] {
+            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (RANGE_PRELUDE, "range prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude"), (FRAMES_PRELUDE, "frames prelude"), (POINTER_PRELUDE, "pointer prelude"), (SCROLL_PRELUDE, "scroll prelude"), (LAYOUT_PRELUDE, "layout prelude")] {
                 if let Err(e) = self.run_native_script(source, origin) {
-                    log::error!(target: "javascript", "{} failed: {}", origin, e);
+                    log::error!(target: "javascript", "{} failed: {}", origin, e);eprintln!("PRELUDE {origin}: {e}");
                     if let Some(console) = &self.console {
                         let _ = console.send(("error".to_string(), e));
                     }

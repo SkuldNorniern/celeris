@@ -9,6 +9,7 @@ pub mod computed;
 pub mod flow;
 pub mod layout;
 pub mod painter;
+mod pins;
 pub mod shadow;
 
 
@@ -105,6 +106,18 @@ pub struct DisplayList {
     run_transforms: Vec<Option<[f32; 6]>>,
     /// The composed transforms of the open `PushTransform` groups, innermost last.
     transforms: Vec<[f32; 6]>,
+    /// The boxes that keep their place on screen while the document scrolls.
+    pins: Vec<pins::Pin>,
+    /// Whether a pinned box is being added, and whether it is a fixed one.
+    pinning: bool,
+    in_fixed: bool,
+    /// The border widths and the padding (top, right, bottom, left) of the elements that have any.
+    edges: HashMap<usize, [f32; 8]>,
+    /// How far down the page's boxes reach.
+    extent: f32,
+    /// The top and bottom of the box around the one being added, and of the overflow container it scrolls in.
+    within: (f32, f32),
+    port: Option<(f32, f32)>,
 }
 
 /// A run of text of one DOM text node (or one text field's value): the page position of its
@@ -482,6 +495,12 @@ pub struct LayoutService {
     link_texts: std::cell::RefCell<std::collections::HashMap<usize, String>>,
     /// The document's scroll offset, in page pixels, kept within the page.
     scroll: std::cell::Cell<(f32, f32)>,
+    /// The overflow containers scrolled since the page was last told.
+    pub(crate) scrolled: std::cell::RefCell<Vec<usize>>,
+    /// The border widths and the padding of the elements that have any, in the current layout.
+    edges: std::cell::RefCell<HashMap<usize, [f32; 8]>>,
+    /// How many layouts there have been.
+    layouts: std::cell::Cell<u64>,
     /// The page zoom: layout runs at the viewport divided by this, and the display list is scaled by it.
     zoom: std::cell::Cell<f32>,
     /// Whether the page prefers a dark colour scheme.
@@ -571,6 +590,9 @@ impl LayoutService {
             link_texts: std::cell::RefCell::new(std::collections::HashMap::new()),
             image_changes: std::cell::RefCell::new(Vec::new()),
             scroll: std::cell::Cell::new((0.0, 0.0)),
+            scrolled: std::cell::RefCell::new(Vec::new()),
+            edges: std::cell::RefCell::new(HashMap::new()),
+            layouts: std::cell::Cell::new(0),
             zoom: std::cell::Cell::new(1.0),
             dark: std::cell::Cell::new(false),
             adopted: std::cell::RefCell::new(Vec::new()),
@@ -691,8 +713,11 @@ impl LayoutService {
 
     /// Scrolls an overflow container's content to `y`; the page lays out again on the next read.
     pub fn set_container_scroll(&self, node: usize, y: f32) {
-        self.scrolls.borrow_mut().insert(node, y.max(0.0));
-        self.mark_dirty();
+        let y = y.max(0.0);
+        if self.scrolls.borrow_mut().insert(node, y).unwrap_or(0.0) != y {
+            self.scrolled.borrow_mut().push(node);
+            self.mark_dirty();
+        }
     }
 
     /// The text position under `point` (page content coordinates): the DOM node and the character
@@ -772,6 +797,41 @@ impl LayoutService {
         }
     }
 
+    /// A number that changes with each layout, or None when the page changed since the last one.
+    pub fn layout_number(&self) -> Option<u64> {
+        (!self.dirty.get()).then(|| self.layouts.get())
+    }
+
+    /// The overflow container an element is in the current layout, if it is one.
+    pub fn container(&self, node: usize) -> Option<ScrollContainer> {
+        self.ensure_layout();
+        self.current.borrow().as_ref()?.containers.iter().find(|c| c.node == node).copied()
+    }
+
+    /// The border widths and the padding (top, right, bottom, left) of an element.
+    pub fn edges(&self, node: usize) -> [f32; 8] {
+        self.ensure_layout();
+        self.edges.borrow().get(&node).copied().unwrap_or_default()
+    }
+
+    /// The elements that are overflow containers in the current layout.
+    pub fn containers(&self) -> Vec<usize> {
+        self.ensure_layout();
+        self.current.borrow().as_ref().map(|list| list.containers.iter().map(|c| c.node).collect()).unwrap_or_default()
+    }
+
+    /// The height of the document in page pixels.
+    pub fn page_height(&self) -> f32 {
+        self.ensure_layout();
+        self.current.borrow().as_ref().map_or(0.0, DisplayList::height)
+    }
+
+    fn ensure_layout(&self) {
+        if self.dirty.get() || self.current.borrow().is_none() {
+            self.relayout();
+        }
+    }
+
     /// The document's scroll offset (x, y) in page pixels.
     pub fn scroll(&self) -> (f32, f32) {
         self.scroll.get()
@@ -784,15 +844,13 @@ impl LayoutService {
             self.relayout();
         }
         let (width, height) = self.viewport.get();
-        let content = self
-            .current
-            .borrow()
-            .as_ref()
-            .map(|list| list.element_boxes().iter().map(|(_, [_, top, _, h])| top + h).fold(0.0f32, f32::max))
-            .unwrap_or(0.0);
-        let max_y = (content - height as f32).max(0.0);
+        let mut current = self.current.borrow_mut();
+        let max_y = (current.as_ref().map_or(0.0, DisplayList::height) - height as f32).max(0.0);
         let max_x = (width as f32).max(0.0);
         self.scroll.set((x.clamp(0.0, max_x), y.clamp(0.0, max_y)));
+        if let Some(list) = current.as_mut() {
+            list.place_pins(self.scroll.get(), height as f32, &mut self.element_index.borrow_mut());
+        }
     }
 
     /// Sets the page zoom. Layout runs at the viewport divided by `factor` and the result is
@@ -873,15 +931,22 @@ impl LayoutService {
                 (list, cascade) = layout_with(&sizes);
             }
         }
-        let list = if zoom == 1.0 { list } else { list.scaled(zoom) };
-        let list = {
-            let ignored = pointer_ignored(&self.root.borrow(), &cascade);
-            if ignored.is_empty() { list } else { list.without_hits_where(|node| ignored.contains(&node)) }
-        };
+        let mut list = if zoom == 1.0 { list } else { list.scaled(zoom) };
+        let ignored = pointer_ignored(&self.root.borrow(), &cascade);
+        if !ignored.is_empty() {
+            list.drop_hits(|node| ignored.contains(&node));
+        }
         self.dirty.set(false);
         self.style_fresh.set(true);
         *self.container_sizes.borrow_mut() = sizes;
-        *self.element_index.borrow_mut() = element_union_boxes(list.element_boxes());
+        let mut index = element_union_boxes(list.element_boxes());
+        // A page that got shorter scrolls back to its end.
+        let (x, y) = self.scroll.get();
+        self.scroll.set((x, y.min((list.height() - height as f32).max(0.0))));
+        list.place_pins(self.scroll.get(), height as f32, &mut index);
+        *self.element_index.borrow_mut() = index;
+        *self.edges.borrow_mut() = std::mem::take(&mut list.edges);
+        self.layouts.set(self.layouts.get() + 1);
         *self.current.borrow_mut() = Some(list.clone());
         *self.cascade.borrow_mut() = cascade;
         list
@@ -1029,6 +1094,13 @@ impl DisplayList {
             text_runs: Vec::new(),
             run_transforms: Vec::new(),
             transforms: Vec::new(),
+            pins: Vec::new(),
+            pinning: false,
+            in_fixed: false,
+            edges: HashMap::new(),
+            extent: 0.0,
+            within: (0.0, 0.0),
+            port: None,
         }
     }
 
@@ -1109,7 +1181,7 @@ impl DisplayList {
                 boundaries: run.boundaries.iter().map(|b| b * factor).collect(),
             })
             .collect();
-        Self { items, hits, hit_clip, boxes, containers, text_runs, run_transforms, transforms: Vec::new() }
+        Self { items, hits, hit_clip, boxes, containers, text_runs, run_transforms, transforms: Vec::new(), pins: self.scaled_pins(factor), pinning: false, in_fixed: false, edges: self.edges.iter().map(|(node, edges)| (*node, edges.map(|v| v * factor))).collect(), extent: self.extent * factor, within: (0.0, 0.0), port: None }
     }
 
     /// Records an overflow container's border box and how far its content reaches.
@@ -1194,12 +1266,6 @@ impl DisplayList {
     /// The element boxes laid out, in paint order.
     pub fn element_boxes(&self) -> &[(usize, [f32; 4])] {
         &self.boxes
-    }
-
-    /// Removes the hit regions of nodes for which `keep` is false.
-    pub(crate) fn without_hits_where(mut self, mut drop_node: impl FnMut(usize) -> bool) -> Self {
-        self.hits.retain(|hit| !drop_node(hit.node));
-        self
     }
 
     /// The DOM node under `point` (page content coordinates), if any.

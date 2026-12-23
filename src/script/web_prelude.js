@@ -667,7 +667,10 @@
     window.innerHeight = height;
     window.outerWidth = width;
     window.outerHeight = height;
+    window.visualViewport.width = width;
+    window.visualViewport.height = height;
     reevaluateMediaLists();
+    window.dispatchEvent(new Event('resize'));
   };
   // The host tells the page whether it prefers a dark colour scheme; lists follow.
   window.__celeris_set_prefers_dark = function (dark) {
@@ -1342,53 +1345,6 @@
   window.MutationObserver = MutationObserver;
   window.WebKitMutationObserver = MutationObserver;
 
-  // Sizes are not laid out for scripts yet: every element reports zero, and
-  // each observed element gets its initial entry once, as a browser does.
-  function ResizeObserver(callback) {
-    if (typeof callback !== 'function') {
-      throw new TypeError("Failed to construct 'ResizeObserver': The callback provided as parameter 1 is not a function.");
-    }
-    Observer.call(this, callback);
-  }
-  ResizeObserver.prototype = Object.create(Observer.prototype);
-  ResizeObserver.prototype.constructor = ResizeObserver;
-  ResizeObserver.prototype.observe = function (target) {
-    if (!target || typeof target !== 'object' || target.nodeType !== 1) {
-      throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
-    }
-    var self = this;
-    if (this.__targets.indexOf(target) < 0) this.__targets.push(target);
-    setTimeout(function () {
-      if (self.__targets.indexOf(target) < 0) return;
-      var box = function () { return [{ inlineSize: 0, blockSize: 0 }]; };
-      var rect = { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 };
-      self.__callback([{ target: target, contentRect: rect, borderBoxSize: box(), contentBoxSize: box(), devicePixelContentBoxSize: box() }], self);
-    }, 0);
-  };
-  ResizeObserver.prototype.unobserve = function (target) {
-    this.__targets = this.__targets.filter(function (t) { return t !== target; });
-  };
-  window.ResizeObserver = ResizeObserver;
-
-  // Everything is treated as on screen, so lazy content loads.
-  function IntersectionObserver(callback, options) {
-    Observer.call(this, callback);
-    this.root = (options && options.root) || null;
-    this.rootMargin = (options && options.rootMargin) || '0px';
-    this.thresholds = [0];
-  }
-  IntersectionObserver.prototype = Object.create(Observer.prototype);
-  IntersectionObserver.prototype.constructor = IntersectionObserver;
-  IntersectionObserver.prototype.observe = function (target) {
-    var self = this;
-    this.__targets.push(target);
-    setTimeout(function () {
-      if (self.__targets.indexOf(target) < 0) return;
-      var rect = { x: 0, y: 0, top: 0, left: 0, right: viewportWidth, bottom: viewportHeight, width: viewportWidth, height: viewportHeight };
-      self.__callback([{ target: target, isIntersecting: true, intersectionRatio: 1, boundingClientRect: rect, intersectionRect: rect, rootBounds: rect, time: 0 }], self);
-    }, 0);
-  };
-  window.IntersectionObserver = IntersectionObserver;
   window.PerformanceObserver = function () { this.observe = function () {}; this.disconnect = function () {}; };
   window.PerformanceObserver.supportedEntryTypes = [];
 
@@ -2108,55 +2064,9 @@
     return null;
   }
   // ---- Layout metrics -----------------------------------------------------
-  // Read from the last layout pass (the engine updates it after each layout).
-  // Scrolling does not move the page, so scrollTop and scrollLeft keep what
-  // the page sets, and elementFromPoint takes the last element in document
-  // order that contains the point.
+  // elementFromPoint takes the last element in document order that contains the point.
   (function () {
-    var proto = window.Element.prototype;
-    function metric(name, read) {
-      Object.defineProperty(proto, name, { get: read, configurable: true, enumerable: true });
-    }
     function box(element) { return element.getBoundingClientRect(); }
-    function parentBox(element) {
-      var parent = element.parentElement || document.body;
-      return parent ? box(parent) : { left: 0, top: 0 };
-    }
-    metric('offsetWidth', function () { return box(this).width; });
-    metric('offsetHeight', function () { return box(this).height; });
-    metric('offsetLeft', function () { return box(this).left - parentBox(this).left; });
-    metric('offsetTop', function () { return box(this).top - parentBox(this).top; });
-    metric('offsetParent', function () { return this.parentElement || null; });
-    metric('clientWidth', function () { return this.offsetWidth; });
-    metric('clientHeight', function () { return this.offsetHeight; });
-    metric('clientLeft', function () { return 0; });
-    metric('clientTop', function () { return 0; });
-    function extent(element, axis) {
-      var rect = box(element);
-      var own = axis === 'x' ? rect.width : rect.height;
-      var start = axis === 'x' ? rect.left : rect.top;
-      var end = start + own;
-      var descendants = element.querySelectorAll('*');
-      for (var i = 0; i < descendants.length; i++) {
-        var d = box(descendants[i]);
-        var dEnd = axis === 'x' ? d.left + d.width : d.top + d.height;
-        if (dEnd > end) end = dEnd;
-      }
-      return Math.max(own, end - start);
-    }
-    metric('scrollWidth', function () { return extent(this, 'x'); });
-    metric('scrollHeight', function () { return extent(this, 'y'); });
-    Object.defineProperty(proto, 'scrollTop', {
-      get: function () { return this.__scrollTop || 0; },
-      set: function (value) { this.__scrollTop = Number(value) || 0; },
-      configurable: true, enumerable: true
-    });
-    Object.defineProperty(proto, 'scrollLeft', {
-      get: function () { return this.__scrollLeft || 0; },
-      set: function (value) { this.__scrollLeft = Number(value) || 0; },
-      configurable: true, enumerable: true
-    });
-    proto.getClientRects = function () { return [box(this)]; };
     document.elementFromPoint = function (x, y) {
       var all = document.querySelectorAll('*');
       for (var i = all.length - 1; i >= 0; i--) {

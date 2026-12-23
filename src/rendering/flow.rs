@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::pins::{Insets, PinKind, sticky_shift};
 use super::background;
 use super::computed::{self, Align, ClipShape, Display, GridPlacement, Items, Justify, Len, LineAlign, LineDots, ListStyle, Position, Style, Track, Viewport};
 use super::{Color, ControlKind, DisplayItem, DisplayList, TextMeasure, TextStyle};
@@ -359,6 +360,7 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         let mut placed = context.layout_absolute(node, &s, viewport.width, if s.position == Position::Fixed { viewport.height } else { page_h }, 0.0, 0.0);
         placed.x -= frag.x;
         placed.y -= frag.y;
+        placed.fixed = s.position == Position::Fixed;
         frag.overlays.push(placed);
     }
     flatten(&frag, 0.0, 0.0, &mut list);
@@ -377,7 +379,7 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
             let image = |url: &str| images.get(url).map(|i| (i.width, i.height, Arc::clone(&i.data)));
             background::paint(layers, [0.0, 0.0, viewport.width, bottom], [0.0; 4], [frag.x, frag.y, frag.w, frag.h], 1.0, &image, &mut under);
         }
-        list.items.splice(0..0, under);
+        list.insert_under(under);
     }
     list
 }
@@ -461,6 +463,14 @@ struct Frag {
     clip: Option<[f32; 4]>,
     /// The `clip-path` everything of this box shows in, relative to it.
     shape: Option<DisplayItem>,
+    /// The widths of the borders, then of the padding, when there are any.
+    edges: Option<Box<[f32; 8]>>,
+    /// `position: fixed`: the box stays on screen while the document scrolls.
+    fixed: bool,
+    /// `position: sticky`, with the insets it keeps.
+    sticky: Option<Insets>,
+    /// The root's or the body's `overflow`, which is the document's unless the box scrolls itself.
+    viewport_clip: bool,
     /// The corner radii of `clip`.
     clip_radii: [f32; 4],
     /// The `href` of an `<a>` this box is, so the whole box is a link.
@@ -539,7 +549,7 @@ fn control_kind(node: &Node, tag: &str) -> Option<ControlKind> {
     }
 }
 
-fn shift(item: &mut DisplayItem, dx: f32, dy: f32) {
+pub(super) fn shift(item: &mut DisplayItem, dx: f32, dy: f32) {
     match item {
         DisplayItem::Text { x, y, .. }
         | DisplayItem::Rectangle { x, y, .. }
@@ -567,7 +577,21 @@ fn flatten(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
 }
 
 fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
-    let (x, y) = (ox + frag.x, oy + frag.y);
+    let (x, mut y) = (ox + frag.x, oy + frag.y);
+    let (within, port) = (list.within, list.port);
+    let mut pin = None;
+    if frag.fixed {
+        pin = list.start_pin(PinKind::Fixed);
+    } else if let Some(insets) = frag.sticky {
+        match port {
+            // Inside an overflow container the layout knows how far that is scrolled.
+            Some(port) => y += sticky_shift(insets, y, frag.h, within, port),
+            None => pin = list.start_pin(PinKind::Sticky { insets, y, height: frag.h, within }),
+        }
+    }
+    if frag.element.is_some() {
+        list.reach(x, y, frag.w, frag.h);
+    }
     // The box's transform, moved from its own corner to the layout's origin, opens a group that
     // holds the box, its content and its positioned descendants.
     let transformed = frag.transform.is_some();
@@ -588,11 +612,10 @@ fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     let saved_hit_clip = list.hit_clip;
     if let Some([cx, cy, cw, ch]) = frag.clip {
         list.set_hit_clip(x + cx, y + cy, cw, ch);
-        list.add_item(if frag.clip_radii == [0.0; 4] {
-            DisplayItem::Clip { x: x + cx, y: y + cy, width: cw, height: ch }
-        } else {
-            DisplayItem::ClipRound { x: x + cx, y: y + cy, width: cw, height: ch, radii: frag.clip_radii }
-        });
+        if !frag.viewport_clip {
+            list.port = Some((y + cy, y + cy + ch));
+        }
+        list.add_item(clip_box(x + cx, y + cy, cw, ch, frag.clip_radii));
     }
     for item in &frag.items {
         let mut item = item.clone();
@@ -613,6 +636,9 @@ fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     }
     if let Some(element) = frag.element {
         list.add_box(element, x, y, frag.w, frag.h);
+        if let Some(edges) = &frag.edges {
+            list.edges.insert(element, **edges);
+        }
     }
     if let Some(node) = frag.node {
         list.add_hit(node, x, y, frag.w, frag.h);
@@ -623,26 +649,47 @@ fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     for (node, [rx, ry, rw, rh]) in &frag.regions {
         list.add_hit(*node, x + rx, y + ry, *rw, *rh);
     }
+    let reach = match frag.scroll_extent {
+        Some(_) => frag.children.iter().map(|c| c.y + c.h).fold(frag.h, f32::max),
+        None => frag.h,
+    };
+    let mut add = |child: &Frag, list: &mut DisplayList| {
+        list.within = (y, y + reach);
+        flatten(child, x, y, list);
+    };
     // Positioned boxes with a negative z-index paint behind the in-flow content.
     let mut behind: Vec<&Frag> = frag.children.iter().filter(|child| child.stacked && child.z_index < 0).collect();
     behind.extend(frag.overlays.iter().filter(|overlay| overlay.z_index < 0));
     behind.sort_by_key(|overlay| overlay.z_index);
     for child in behind {
-        flatten(child, x, y, list);
+        add(child, list);
     }
     for child in frag.children.iter().filter(|child| !child.stacked) {
-        flatten(child, x, y, list);
+        add(child, list);
     }
     if frag.clip.is_some() {
         list.add_item(DisplayItem::Unclip);
     }
+    let inner = (list.hit_clip, list.port);
     list.hit_clip = saved_hit_clip;
+    list.port = port;
     // Positioned boxes paint in z-index order, after the in-flow content; equal ones in tree order.
-    let mut late: Vec<&Frag> = frag.children.iter().filter(|child| child.stacked && child.z_index >= 0).collect();
-    late.extend(frag.overlays.iter().filter(|overlay| overlay.z_index >= 0));
-    late.sort_by_key(|overlay| overlay.z_index);
-    for child in late {
-        flatten(child, x, y, list);
+    let mut late: Vec<(&Frag, bool)> = frag.children.iter().filter(|child| child.stacked && child.z_index >= 0).map(|child| (child, true)).collect();
+    late.extend(frag.overlays.iter().filter(|overlay| overlay.z_index >= 0).map(|overlay| (overlay, false)));
+    late.sort_by_key(|(child, _)| child.z_index);
+    for (child, in_flow) in late {
+        // A child in the flow stays inside this box's overflow.
+        let clip = frag.clip.filter(|_| in_flow);
+        if let Some([cx, cy, cw, ch]) = clip {
+            list.add_item(clip_box(x + cx, y + cy, cw, ch, frag.clip_radii));
+            (list.hit_clip, list.port) = inner;
+        }
+        add(child, list);
+        if clip.is_some() {
+            list.add_item(DisplayItem::Unclip);
+            list.hit_clip = saved_hit_clip;
+            list.port = port;
+        }
     }
     if frag.shape.is_some() {
         list.add_item(DisplayItem::Unclip);
@@ -650,6 +697,13 @@ fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     if transformed {
         list.add_item(DisplayItem::PopTransform);
     }
+    if let Some(pin) = pin {
+        list.end_pin(pin);
+    }
+}
+
+fn clip_box(x: f32, y: f32, width: f32, height: f32, radii: [f32; 4]) -> DisplayItem {
+    if radii == [0.0; 4] { DisplayItem::Clip { x, y, width, height } } else { DisplayItem::ClipRound { x, y, width, height, radii } }
 }
 
 /// The part of a box below `at` as a box of its own, when its content is a plain stack of boxes
@@ -1148,6 +1202,12 @@ impl<'a> Context<'a> {
         }
         frag.w = w;
         frag.h = h + frame_h;
+        if !sizing.measure && border.iter().chain(&padding).any(|width| *width != 0.0) {
+            let mut edges = [0.0; 8];
+            edges[..4].copy_from_slice(&border);
+            edges[4..].copy_from_slice(&padding);
+            frag.edges = Some(Box::new(edges));
+        }
         self.lead.take();
         if !style.list_inside && !sizing.measure
             && let Some((text, marker)) = self.marker(node, style, number)
@@ -1184,12 +1244,14 @@ impl<'a> Context<'a> {
         frag.shape = style.clip_shape.as_ref().map(|shape| clip_item(shape, frag.w, frag.h));
         if style.overflow_hidden && !sizing.measure {
             frag.clip = Some([border[3], border[0], (frag.w - border[1] - border[3]).max(0.0), (frag.h - border[0] - border[2]).max(0.0)]);
+            frag.viewport_clip = node.is_element("html") || node.is_element("body");
             frag.clip_radii = background::inner_radii(background::radii(&style.radii, frag.w, frag.h), border.iter().copied().fold(0.0, f32::max));
         }
         if style.overflow_scroll && !sizing.measure {
             let extent = frag.children.iter().map(|c| c.y + c.h).fold(0.0f32, f32::max);
             frag.scroll_extent = Some(extent);
             let reach = (extent - frag.h).max(0.0);
+            frag.viewport_clip &= reach == 0.0;
             let offset = self.scrolls.get(&node.id()).copied().unwrap_or(0.0).clamp(0.0, reach);
             if offset > 0.0 {
                 shift_contents(&mut frag, -offset);
@@ -1650,6 +1712,15 @@ impl<'a> Context<'a> {
         translate(frag, style);
         frag.stacked = style.position != Position::Static && style.z_index.is_some();
         frag.z_index = style.z_index.unwrap_or(0);
+        if style.position == Position::Sticky {
+            let height = self.viewport.height;
+            let insets = Insets { top: definite(style.inset[0], height), bottom: definite(style.inset[2], height) };
+            if insets.top.is_some() || insets.bottom.is_some() {
+                frag.sticky = Some(insets);
+                // It paints over the content it passes.
+                frag.stacked = true;
+            }
+        }
         if style.position != Position::Relative {
             return;
         }

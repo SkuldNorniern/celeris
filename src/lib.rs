@@ -274,6 +274,8 @@ struct Page {
     /// What relative URLs in the page resolve against.
     base_url: String,
     images: images::Images,
+    /// The layout and the scroll offset the page's scripts were last told of.
+    told: (u64, (f32, f32)),
 }
 
 #[derive(Clone)]
@@ -341,10 +343,11 @@ impl Browser {
         self.viewport = (width, height);
         self.renderer.set_viewport_size(width, height);
         let (css_width, css_height) = self.css_viewport();
-        self.script.set_viewport(css_width, css_height);
+        // First the layout, so a resize listener that measures sees the new sizes.
         if let Some(page) = self.page.as_ref() {
             page.layout.set_viewport(width, height);
         }
+        self.script.set_viewport(css_width, css_height);
     }
 
     /// The viewport in CSS pixels: the window size divided by the page zoom.
@@ -700,6 +703,7 @@ impl Browser {
         if let Some(pumping) = pumping {
             crate::script::profile::record(crate::script::profile::PUMP, pumping.elapsed());
         }
+        ran |= self.tell_layout();
         self.take_script_form_requests();
         if self.page.as_ref().is_some_and(|page| page.images.scan_due || !page.layout.image_changes.borrow().is_empty()) {
             self.scan_images(false);
@@ -736,6 +740,23 @@ impl Browser {
         }
         ran |= !repainted.is_empty();
         ran
+    }
+
+    /// Tells the page's scripts of a new layout or scroll offset: scroll events fire and the
+    /// observers look again. Returns whether that changed the page.
+    fn tell_layout(&mut self) -> bool {
+        let Some(page) = self.page.as_mut() else { return false };
+        let scroll = page.layout.scroll();
+        let moved = scroll != page.told.1;
+        let boxes = std::mem::take(&mut *page.layout.scrolled.borrow_mut());
+        let number = page.layout.layout_number();
+        if !moved && boxes.is_empty() && number.is_none_or(|number| number == page.told.0) {
+            return false;
+        }
+        page.told = (number.unwrap_or(page.told.0), scroll);
+        let layout = std::rc::Rc::clone(&page.layout);
+        self.script.run_host_call(&format!("__celeris_layout_changed({moved}, {boxes:?});"));
+        layout.layout_number() != number || layout.scroll() != scroll
     }
 
     /// Starts the fetch of one `import()` request: the specifier resolves against its referrer, or
@@ -1525,6 +1546,7 @@ impl Browser {
             root: std::rc::Rc::clone(&shared_dom_root),
             base_url: url.to_string(),
             images: Default::default(),
+            told: (0, (0.0, 0.0)),
             requests: Vec::new(),
             layout,
             child_frames: std::collections::HashMap::new(),
@@ -3009,12 +3031,63 @@ mod tests {
                 console.log('entry', entries.length, e.target === p, typeof e.contentRect.width, e.borderBoxSize[0].inlineSize, obs === ro);
             });
             console.log('observe-returns', ro.observe(p));
-            
         "#, "ro.js").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         browser.pump();
         let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
-        assert_eq!(logs, ["ctor TypeError", "observe TypeError", "observe-returns undefined", "entry 1 true number 0 true"], "{logs:?}");
+        assert_eq!(logs, ["ctor TypeError", "observe TypeError", "observe-returns undefined", "entry 1 true number 1904 true"], "{logs:?}");
+    }
+
+    #[tokio::test]
+    async fn the_page_follows_scrolling_and_sizes() {
+        let html = r##"<html><head><style>
+body { margin: 0 }
+#top { position: sticky; top: 0; height: 40px; z-index: 1 }
+#pinned { position: fixed; bottom: 0; left: 0; width: 100px; height: 20px }
+#list { height: 100px; overflow: auto } #far { height: 20px }
+</style></head><body><div id="top">head</div><div style="height:1000px"></div>
+<div id="list"><div id="in" style="height:500px"></div><div id="far">far</div></div>
+<div id="wide" style="width:100px;padding:5px;border:1px solid red;height:30px">w</div>
+<div style="height:2000px"></div><div id="pinned">p</div>
+<script>
+function id(name) { return document.getElementById(name); }
+var seen = new IntersectionObserver(function (entries) { entries.forEach(function (e) { console.log('see ' + e.target.id + ' ' + e.isIntersecting + ' ' + e.boundingClientRect.top); }); });
+seen.observe(id('list')); seen.observe(id('far'));
+new ResizeObserver(function (entries) { console.log('size ' + entries[0].contentRect.width + ' ' + entries[0].borderBoxSize[0].inlineSize); }).observe(id('wide'));
+window.addEventListener('scroll', function () { console.log('scroll ' + scrollY + ' ' + id('top').getBoundingClientRect().top + ' ' + id('pinned').getBoundingClientRect().top); });
+id('list').addEventListener('scroll', function () { console.log('list ' + this.scrollTop + ' ' + this.scrollHeight + ' ' + this.clientHeight); });
+window.addEventListener('resize', function () { console.log('resize ' + innerHeight + ' ' + document.documentElement.clientHeight); });
+window.addEventListener('mousemove', function (e) { console.log('mouse ' + e.clientY + ' ' + e.pageY + ' ' + e.target.id); });
+</script></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.set_viewport_size(800, 600);
+        browser.load_html(html, "https://example.test/page").await.unwrap();
+        let mut after = |browser: &mut super::Browser| {
+            browser.reflow();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            browser.pump();
+            browser.pump();
+            rx.try_iter().map(|(_, m)| m).collect::<Vec<_>>()
+        };
+        assert_eq!(after(&mut browser), ["size 100 112", "see list false 1040", "see far false 1540"]);
+        assert_eq!(after(&mut browser), [""; 0], "nothing changed");
+
+        browser.scroll_to(0.0, 600.0);
+        assert_eq!(after(&mut browser), ["scroll 600 0 580", "see list true 440"], "sticky and fixed boxes keep their place");
+        browser.pointer_move(10.0, 610.0);
+        assert_eq!(after(&mut browser), ["mouse 10 610 top"]);
+
+        browser.wheel(10.0, 1100.0, 0.0, 9999.0);
+        assert_eq!(after(&mut browser), ["list 420 520 100", "see far true 520"]);
+
+        browser.evaluate_script("id('wide').style.width = '60px';", "probe").unwrap();
+        assert_eq!(after(&mut browser), ["size 60 72"]);
+        browser.set_viewport_size(800, 700);
+        assert_eq!(after(&mut browser), ["resize 700 700"]);
+        browser.evaluate_script("id('wide').scrollIntoView(); console.log(id('wide').offsetTop, scrollY);", "probe").unwrap();
+        assert_eq!(after(&mut browser)[0], "1140 1140");
     }
 
     #[tokio::test]

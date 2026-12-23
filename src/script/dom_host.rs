@@ -112,8 +112,17 @@ const SET_ADOPTED_CSS: u32 = 7003;
 /// `document.__celerisParseCss(text)`: the rules of CSS text as JSON, for the CSSOM.
 const PARSE_CSS: u32 = 7004;
 /// `document.__celerisScroll(mode, x, y)`: mode 0 reads the offset as "x,y"; 1 sets it;
-/// 2 scrolls it by (x, y). Returns the offset after the call.
+/// 2 scrolls it by (x, y); 3 adds the page's height to the result. Returns the offset after the call.
 const SCROLL_POS: u32 = 7005;
+/// `element.__celerisHasBox()`: whether the layout has a box for the element.
+const HAS_BOX: u32 = 7030;
+/// `element.__celerisEdges()`: its border widths, then its padding (top, right, bottom, left).
+const EDGES: u32 = 7033;
+/// `element.__celerisScrollBox([y])`: "scrollTop,content height,height" of an overflow container
+/// after scrolling it to `y`, or null for another element.
+const SCROLL_BOX: u32 = 7031;
+/// `document.__celerisContainers()`: the ids of the overflow containers, outer ones first.
+const CONTAINERS: u32 = 7032;
 /// `document.__celerisSetState(hover, active, focus, focusVisible)`: the elements (node ids, 0 for
 /// none) the pointer hovers, the page is pressing and the focus is on, for `:hover`, `:active` and `:focus`.
 const SET_STATE: u32 = 7006;
@@ -430,6 +439,9 @@ impl DocumentHost {
             (NOTHING, "blur", 0),
             (NOTHING, "scrollIntoView", 0),
             (RECT, "getBoundingClientRect", 0),
+            (HAS_BOX, "__celerisHasBox", 0),
+            (EDGES, "__celerisEdges", 0),
+            (SCROLL_BOX, "__celerisScrollBox", 1),
             (IMAGE_SIZE, "__celerisImageSize", 0),
             (DECLARED, "__celerisDeclared", 1),
             (INVALID, "__celerisIsInvalid", 0),
@@ -479,6 +491,7 @@ impl DocumentHost {
             (SET_ADOPTED_CSS, "__celerisSetAdoptedCss", 1),
             (PARSE_CSS, "__celerisParseCss", 1),
             (SCROLL_POS, "__celerisScroll", 3),
+            (CONTAINERS, "__celerisContainers", 0),
             (SET_STATE, "__celerisSetState", 4),
             (ATTR_VERSION, "__celerisAttrVersion", 0),
             (GET_BY_ID, "getElementById", 1),
@@ -823,14 +836,19 @@ impl DocumentHost {
                     _ => 0.0,
                 };
                 let layout = self.layout.as_ref().ok_or_else(|| type_error("No layout for scrolling"))?;
-                let (x, y) = layout.scroll();
+                let ((x, y), zoom) = (layout.scroll(), layout.zoom());
                 match number(0) as i32 {
-                    1 => layout.set_scroll(number(1), number(2)),
-                    2 => layout.set_scroll(x + number(1), y + number(2)),
+                    1 => layout.set_scroll(number(1) * zoom, number(2) * zoom),
+                    2 => layout.set_scroll(x + number(1) * zoom, y + number(2) * zoom),
+                    3 => return Ok(Value::String(JsStr::from(format!("{},{},{}", x / zoom, y / zoom, layout.page_height() / zoom)))),
                     _ => {}
                 }
                 let (x, y) = layout.scroll();
-                Ok(Value::String(JsStr::from(format!("{x},{y}"))))
+                Ok(Value::String(JsStr::from(format!("{},{}", x / zoom, y / zoom))))
+            }
+            CONTAINERS => {
+                let ids = self.layout.as_ref().map(|layout| layout.containers()).unwrap_or_default();
+                Ok(Value::String(JsStr::from(ids.iter().map(usize::to_string).collect::<Vec<_>>().join(","))))
             }
             PARSE_CSS => {
                 let text = string_argument(args, 0)?;
@@ -1077,8 +1095,33 @@ impl DocumentHost {
                 heap.set_prop(object, "height", Value::Number(f64::from(height)));
                 Ok(Value::Object(object))
             }
+            HAS_BOX => Ok(Value::Bool(self.layout.as_ref().is_some_and(|layout| layout.element_box(id).is_some()))),
+            EDGES => {
+                let edges = self.layout.as_ref().map(|layout| layout.edges(id).map(|v| v / layout.zoom())).unwrap_or_default();
+                Ok(Value::String(JsStr::from(edges.map(|v| v.to_string()).join(","))))
+            }
+            SCROLL_BOX => {
+                let Some((layout, container)) = self.layout.as_ref().and_then(|layout| Some((layout, layout.container(id)?))) else { return Ok(Value::Null) };
+                let zoom = layout.zoom();
+                let (content, height) = (container.content_height / zoom, container.height / zoom);
+                let to = match args.first() {
+                    Some(Value::Number(n)) => Some(*n as f32),
+                    Some(Value::Int(n)) => Some(*n as f32),
+                    _ => None,
+                };
+                if let Some(y) = to {
+                    layout.set_container_scroll(id, y.clamp(0.0, (content - height).max(0.0)));
+                }
+                Ok(Value::String(JsStr::from(format!("{},{content},{height}", layout.container_scroll(id)))))
+            }
             RECT => {
-                let [x, y, width, height] = self.layout.as_ref().and_then(|layout| layout.element_box(id)).unwrap_or([0.0; 4]);
+                // Relative to the viewport, in CSS pixels.
+                let place = |layout: &Rc<crate::rendering::LayoutService>| {
+                    let [x, y, width, height] = layout.element_box(id)?;
+                    let ((left, top), zoom) = (layout.scroll(), layout.zoom());
+                    Some([(x - left) / zoom, (y - top) / zoom, width / zoom, height / zoom])
+                };
+                let [x, y, width, height] = self.layout.as_ref().and_then(place).unwrap_or([0.0; 4]);
                 let rect = heap.alloc_object();
                 let values = [
                     ("x", x), ("y", y), ("top", y), ("left", x),
