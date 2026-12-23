@@ -224,6 +224,52 @@ fn listeners_and_timers_run_when_the_page_loads() {
 }
 
 #[test]
+fn events_capture_down_then_bubble_up() {
+    let (mut engine, _root, rx) = page("<html><body><div id='outer'><button id='b'>go</button></div></body></html>");
+    engine.run_script(r#"
+        var outer = document.getElementById('outer'), button = document.getElementById('b');
+        function say(name) { return function (e) { console.log(name, e.eventPhase); }; }
+        window.addEventListener('x', say('window capture'), true);
+        outer.addEventListener('x', say('outer capture'), { capture: true });
+        outer.addEventListener('x', say('outer bubble'));
+        button.addEventListener('x', say('button'));
+        button.dispatchEvent(new Event('x', { bubbles: true }));
+        console.log('--');
+        button.dispatchEvent(new Event('x'));
+        console.log('--');
+        var same = say('same');
+        button.addEventListener('y', same); button.addEventListener('y', same); button.addEventListener('y', same, true);
+        button.removeEventListener('y', same, true);
+        var second = function () { console.log('second'); };
+        button.addEventListener('y', function () { button.removeEventListener('y', second); });
+        button.addEventListener('y', second);
+        button.dispatchEvent(new Event('y'));
+    "#, "phases.js").unwrap();
+    assert_eq!(logs(&rx), [
+        "window capture 1", "outer capture 1", "button 2", "outer bubble 3", "--",
+        "window capture 1", "outer capture 1", "button 2", "--",
+        "same 2",
+    ]);
+}
+
+#[test]
+fn many_listeners_add_and_fire_in_linear_time() {
+    let (mut engine, _root, rx) = page("<html><body></body></html>");
+    let started = std::time::Instant::now();
+    engine.run_script(r#"
+        var hits = 0;
+        for (var i = 0; i < 20000; i++) {
+            var el = document.createElement('i');
+            el.addEventListener('x', function () { hits++; });
+            el.dispatchEvent(new Event('x'));
+        }
+        console.log(hits);
+    "#, "many.js").unwrap();
+    assert_eq!(logs(&rx), ["20000"]);
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+#[test]
 fn children_removed_by_text_or_html_assignment_can_be_reinserted() {
     let (mut engine, _root, rx) = page("<html><body></body></html>");
     engine.run_script(r#"

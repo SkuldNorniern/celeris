@@ -190,7 +190,9 @@ pub(super) struct DocumentHost {
     root: Rc<RefCell<Node>>,
     /// What URL-valued attributes (`src`, `href`, `action`) resolve against.
     base: Option<crate::url::Url>,
-    detached: RefCell<Vec<Node>>,
+    detached: RefCell<dom_tree::Detached>,
+    /// Where nodes were last seen, so finding one does not search the page.
+    node_hints: dom_tree::Hints,
     document: usize,
     protos: Prototypes,
     style_proto: usize,
@@ -597,7 +599,8 @@ impl DocumentHost {
         Self {
             root,
             base: crate::url::Url::parse(base_url).ok(),
-            detached: RefCell::new(Vec::new()),
+            detached: RefCell::default(),
+            node_hints: dom_tree::Hints::default(),
             document,
             protos: Prototypes {
                 text: text_proto,
@@ -628,7 +631,7 @@ impl DocumentHost {
     fn with_forest<R>(&self, work: impl FnOnce(&mut Forest<'_>) -> R) -> R {
         let mut root = self.root.borrow_mut();
         let mut detached = self.detached.borrow_mut();
-        let mut forest = Forest { root: &mut root, detached: &mut detached, mutated: false };
+        let mut forest = Forest { root: &mut root, detached: &mut detached, hints: &self.node_hints, mutated: false };
         let result = work(&mut forest);
         // Only a forest that handed out a node for mutation can change the layout;
         // queries leave a clean layout alone.
@@ -744,7 +747,7 @@ impl DocumentHost {
                 let text = string_value(other)?;
                 let node = Node::new(NodeType::Text(text));
                 let id = node.id();
-                self.detached.borrow_mut().push(node);
+                self.with_forest(|forest| forest.detach(node));
                 Ok(id)
             }
         }
@@ -865,7 +868,7 @@ impl DocumentHost {
             }
             CONTAINS => {
                 let other = self.node_argument(args, 0)?;
-                Ok(Value::Bool(dom_tree::find_ref(&self.root.borrow(), other).is_some()))
+                Ok(Value::Bool(self.with_forest(|forest| forest.is_connected(other))))
             }
             QUERY_SELECTOR | QUERY_SELECTOR_ALL | BY_TAG | BY_CLASS => {
                 // The document's own element is a match candidate too.
@@ -888,7 +891,7 @@ impl DocumentHost {
 
     fn create(&self, node: Node, heap: &mut Heap) -> Value {
         let id = node.id();
-        self.detached.borrow_mut().push(node);
+        self.with_forest(|forest| forest.detach(node));
         self.wrapper(id, heap)
     }
 
@@ -1012,7 +1015,7 @@ impl DocumentHost {
                     _ => return Ok(Value::Bool(false)),
                 };
                 Ok(Value::Bool(self.with_forest(|forest| {
-                    forest.get_ref(id).is_some_and(|node| dom_tree::find_ref(node, other).is_some())
+                    forest.contains(id, other)
                 })))
             }
             CLONE_NODE => {
@@ -1218,7 +1221,7 @@ impl DocumentHost {
                 Ok(Value::Undefined)
             }
             OWNER_DOCUMENT => Ok(Value::Object(self.document)),
-            IS_CONNECTED => Ok(Value::Bool(dom_tree::find_ref(&self.root.borrow(), id).is_some())),
+            IS_CONNECTED => Ok(Value::Bool(self.with_forest(|forest| forest.is_connected(id)))),
             b if (REFLECT_GET..REFLECT_GET + REFLECTED.len() as u32).contains(&b) => {
                 let attribute = REFLECTED[(b - REFLECT_GET) as usize].1;
                 // A textarea's value is its text, which is what layout paints.
