@@ -611,6 +611,11 @@ impl LayoutService {
         self.rebuild_styles();
     }
 
+    /// The page's own sheets as they are now.
+    pub(crate) fn sheets(&self) -> Vec<SheetEntry> {
+        self.sheets.borrow().clone()
+    }
+
     /// Replaces the rules adopted sheets add (the CSS text of every adopted
     /// sheet, in order). Returns how many rules the adopted CSS has.
     pub fn set_adopted_css(&self, text: &str) -> usize {

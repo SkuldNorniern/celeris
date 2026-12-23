@@ -1494,6 +1494,9 @@ impl Browser {
         layout.set_zoom(self.zoom);
         layout.set_dark(self.dark);
         self.script.set_layout_service(std::rc::Rc::clone(&layout));
+        // Scripts see the styled page, as they wait for the sheets before them in a browser.
+        let sheets = self.load_stylesheets(&shared_dom_root.borrow(), base_uri.as_ref(), &mut prefetch, &[]).await;
+        layout.set_sheets(sheets);
         if self.config.enable_javascript {
             self.script.begin_page();
             self.script.set_page(url, self.css_viewport());
@@ -1536,8 +1539,8 @@ impl Browser {
 
         debug!(target: "browser", "Found root node with {} children", root.children().len());
 
-        // Parse CSS
-        let sheets = self.load_stylesheets(&*root, base_uri.as_ref(), &mut prefetch).await;
+        // The sheets that scripts added or changed.
+        let sheets = self.load_stylesheets(&root, base_uri.as_ref(), &mut prefetch, &layout.sheets()).await;
         drop(prefetch);
         log::info!(target: "browser", "Loaded stylesheets with {} rules", sheets.iter().map(|s| s.rules.len()).sum::<usize>());
         drop(root);
@@ -2244,6 +2247,7 @@ impl Browser {
         root: &dom::Node,
         base_uri: Option<&crate::networking::Uri>,
         prefetch: &mut prefetch::Prefetch,
+        known: &[rendering::SheetEntry],
     ) -> Vec<rendering::SheetEntry> {
         const CSS_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -2256,6 +2260,13 @@ impl Browser {
         log::info!(target: "browser", "Found {} CSS sources", css_sources.len());
 
         for source in css_sources {
+            // Rules read before stay as they are; those of a shadow tree depend on the whole page.
+            let (CssSource::Inline(key, _, owner) | CssSource::External(key, _, owner)) = &source;
+            let same = |entry: &&rendering::SheetEntry| entry.owner == *owner && entry.key == *key && !entry.rules.is_empty();
+            if !page_has_shadow && let Some(entry) = known.iter().find(same) {
+                entries.push(entry.clone());
+                continue;
+            }
             match source {
                 CssSource::Inline(css, scope, owner) => {
                     entries.push(rendering::SheetEntry { owner, key: css.clone(), rules: Vec::new() });
@@ -3040,6 +3051,18 @@ mod tests {
         browser.pump();
         let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
         assert_eq!(logs, ["ctor TypeError", "observe TypeError", "observe-returns undefined", "entry 1 true number 1904 true"], "{logs:?}");
+    }
+
+    #[tokio::test]
+    async fn scripts_measure_the_styled_page_while_it_loads() {
+        let html = r##"<html><head><style>#a { width: 77px }</style></head><body><div id="a">a</div>
+<script>console.log(document.getElementById('a').offsetWidth); var s = document.createElement('style'); s.textContent = '#a { width: 55px }'; document.head.appendChild(s);</script></body></html>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(html, "https://example.test/page").await.unwrap();
+        browser.evaluate_script("console.log(document.getElementById('a').offsetWidth)", "p").unwrap();
+        assert_eq!(rx.try_iter().map(|(_, m)| m).collect::<Vec<_>>(), ["77", "55"]);
     }
 
     #[tokio::test]
