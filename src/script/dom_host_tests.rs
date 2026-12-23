@@ -1482,6 +1482,27 @@ fn only_the_heaviest_page_is_stopped_and_the_other_keeps_running() {
 }
 
 #[test]
+fn inline_styles_take_every_property_and_keep_priorities() {
+    let (mut engine, _root, rx) = page("<html><body><div id='a' style=\"background:url(data:image/png;base64,AA==);color:red\"></div></body></html>");
+    engine
+        .run_script(
+            "var s = document.getElementById('a').style; console.log(s.length + ' ' + s.color + ' ' + s.background);
+             s.cssText = ''; s.gridTemplateColumns = '1fr 2fr'; s.webkitTransform = 'none'; s['border-top-width'] = '2px'; s.opacity = '.5';
+             s.setProperty('width', '3px', 'important'); s.webkitLineClamp = '2';
+             console.log(s.cssText); console.log(s.item(1) + ' ' + s.transform + ' ' + s.width + ' ' + s.getPropertyPriority('width') + ' [' + s.getPropertyPriority('opacity') + '] ' + s.borderTopWidth);
+             console.log(('ontouchstart' in window) + ' ' + typeof document.createElementNS('http://www.w3.org/2000/svg', 'svg').createSVGRect);",
+            "style.js",
+        )
+        .unwrap();
+    assert_eq!(logs(&rx), [
+        "2 red url(data:image/png;base64,AA==)",
+        "grid-template-columns: 1fr 2fr; transform: none; border-top-width: 2px; opacity: 0.5; width: 3px !important; -webkit-line-clamp: 2;",
+        "transform none 3px important [] 2px",
+        "false function",
+    ]);
+}
+
+#[test]
 fn far_over_the_limit_a_page_is_stopped_even_when_that_is_not_enough() {
     let _alone = memory_tests_alone();
     let (mut engine, _root, rx) = page("<html><body></body></html>");

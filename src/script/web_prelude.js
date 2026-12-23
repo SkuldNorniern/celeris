@@ -235,8 +235,8 @@
       'playing', 'pointercancel', 'pointerdown', 'pointerenter', 'pointerleave', 'pointermove', 'pointerout',
       'pointerover', 'pointerup', 'progress', 'ratechange', 'reset', 'resize', 'scroll', 'scrollend',
       'securitypolicyviolation', 'seeked', 'seeking', 'select', 'selectionchange', 'selectstart', 'slotchange',
-      'stalled', 'submit', 'suspend', 'timeupdate', 'toggle', 'touchcancel', 'touchend', 'touchmove',
-      'touchstart', 'transitioncancel', 'transitionend', 'transitionrun', 'transitionstart', 'volumechange',
+      'stalled', 'submit', 'suspend', 'timeupdate', 'toggle',
+      'transitioncancel', 'transitionend', 'transitionrun', 'transitionstart', 'volumechange',
       'waiting', 'webkitanimationend', 'webkitanimationiteration', 'webkitanimationstart', 'webkittransitionend',
       'wheel', 'message', 'messageerror', 'hashchange', 'popstate', 'pagehide', 'pageshow', 'beforeunload',
       'unload', 'online', 'offline', 'storage', 'readystatechange', 'visibilitychange'
@@ -2402,6 +2402,15 @@
     define(window, name, Sub);
   });
 
+  if (window.SVGSVGElement && SVGSVGElement.prototype) {
+    SVGSVGElement.prototype.createSVGRect = function () { return { x: 0, y: 0, width: 0, height: 0 }; };
+    SVGSVGElement.prototype.createSVGPoint = function () {
+      return {
+        x: 0, y: 0,
+        matrixTransform: function (m) { return { x: m.a * this.x + m.c * this.y + m.e, y: m.b * this.x + m.d * this.y + m.f }; }
+      };
+    };
+  }
   document.visibilityState = 'visible';
   document.hidden = false;
   document.hasFocus = function () { return true; };

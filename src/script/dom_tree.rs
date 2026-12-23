@@ -406,7 +406,19 @@ pub(super) fn descendants<'a>(
 
 /// `color: red; font-size: 2px` as ordered pairs.
 pub(super) fn parse_inline_style(text: &str) -> Vec<(String, String)> {
-    text.split(';')
+    // A `;` in quotes or brackets (`url(data:image/png;base64,...)`) does not end a declaration.
+    let (mut depth, mut quote) = (0u32, None);
+    let ends = |c: char| {
+        match (quote, c) {
+            (Some(open), _) if c == open => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        c == ';' && depth == 0 && quote.is_none()
+    };
+    text.split(ends)
         .filter_map(|declaration| {
             let (name, value) = declaration.split_once(':')?;
             let name = name.trim().to_ascii_lowercase();
@@ -424,8 +436,14 @@ pub(super) fn serialize_inline_style(declarations: &[(String, String)]) -> Strin
         .join(" ")
 }
 
-/// `backgroundColor` -> `background-color`; `cssFloat` -> `float`.
+/// `backgroundColor` -> `background-color`; `cssFloat` -> `float`; `webkitTransform` -> `transform`.
 pub(super) fn css_name(property: &str) -> String {
+    /// The `-webkit-` properties that are no other name for a standard one.
+    const OWN: [&str; 10] = ["BoxOrient", "FontSmoothing", "LineClamp", "OverflowScrolling", "TapHighlightColor", "TextFillColor", "TextSizeAdjust", "TextStroke", "UserDrag", "MaskComposite"];
+    if let Some(rest) = property.strip_prefix("webkit") {
+        let name = css_name(rest);
+        return if OWN.contains(&rest) { format!("-webkit{name}") } else { name[1..].to_string() };
+    }
     if property == "cssFloat" {
         return "float".into();
     }

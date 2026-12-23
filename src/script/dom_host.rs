@@ -85,6 +85,9 @@ const CSS_TEXT_GET: u32 = 300;
 const CSS_TEXT_SET: u32 = 301;
 const STYLE_SET_PROPERTY: u32 = 302;
 const STYLE_GET_PROPERTY: u32 = 303;
+const STYLE_LENGTH: u32 = 305;
+const STYLE_ITEM: u32 = 306;
+const STYLE_PRIORITY: u32 = 307;
 const STYLE_REMOVE_PROPERTY: u32 = 304;
 const CLASS_ADD: u32 = 310;
 const CLASS_REMOVE: u32 = 311;
@@ -188,16 +191,47 @@ const FLAGS: &[(&str, &str)] = &[
 
 /// `element.style.<name>`; each writes the inline `style` attribute.
 const STYLE_PROPERTIES: &[&str] = &[
-    "color", "background", "backgroundColor", "backgroundImage", "border", "borderColor",
-    "borderWidth", "borderStyle", "borderRadius", "borderTop", "borderRight", "borderBottom",
-    "borderLeft", "display", "visibility", "opacity", "width", "height", "minWidth", "minHeight",
-    "maxWidth", "maxHeight", "margin", "marginTop", "marginRight", "marginBottom", "marginLeft",
-    "padding", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "font", "fontSize",
-    "fontWeight", "fontStyle", "fontFamily", "lineHeight", "textAlign", "textDecoration",
-    "textTransform", "whiteSpace", "position", "top", "right", "bottom", "left", "zIndex",
-    "overflow", "overflowX", "overflowY", "cursor", "cssFloat", "clear", "flex", "flexDirection",
-    "flexWrap", "justifyContent", "alignItems", "gap", "transform", "transition", "boxShadow",
-    "verticalAlign", "listStyle", "pointerEvents", "boxSizing", "letterSpacing", "wordBreak",
+    "accentColor", "alignContent", "alignItems", "alignSelf", "animation", "animationDelay", "animationDirection", "animationDuration",
+    "animationFillMode", "animationIterationCount", "animationName", "animationPlayState", "animationTimingFunction", "appearance",
+    "aspectRatio", "backdropFilter", "backfaceVisibility", "background", "backgroundAttachment", "backgroundBlendMode", "backgroundClip",
+    "backgroundColor", "backgroundImage", "backgroundOrigin", "backgroundPosition", "backgroundPositionX", "backgroundPositionY",
+    "backgroundRepeat", "backgroundSize", "blockSize", "border", "borderBlock", "borderBottom", "borderBottomColor",
+    "borderBottomLeftRadius", "borderBottomRightRadius", "borderBottomStyle", "borderBottomWidth", "borderCollapse", "borderColor",
+    "borderImage", "borderInline", "borderLeft", "borderLeftColor", "borderLeftStyle", "borderLeftWidth", "borderRadius", "borderRight",
+    "borderRightColor", "borderRightStyle", "borderRightWidth", "borderSpacing", "borderStyle", "borderTop", "borderTopColor",
+    "borderTopLeftRadius", "borderTopRightRadius", "borderTopStyle", "borderTopWidth", "borderWidth", "bottom", "boxShadow", "boxSizing",
+    "captionSide", "caretColor", "clear", "clip", "clipPath", "color", "colorScheme", "columnCount", "columnGap", "columnRule",
+    "columnSpan", "columnWidth", "columns", "contain", "contentVisibility", "content", "counterIncrement", "counterReset", "cssFloat",
+    "cursor", "direction", "display", "emptyCells", "fill", "fillOpacity", "filter", "flex", "flexBasis", "flexDirection", "flexFlow",
+    "flexGrow", "flexShrink", "flexWrap", "float", "font", "fontFamily", "fontFeatureSettings", "fontKerning", "fontSize", "fontStretch",
+    "fontStyle", "fontVariant", "fontVariationSettings", "fontWeight", "gap", "grid", "gridArea", "gridAutoColumns", "gridAutoFlow",
+    "gridAutoRows", "gridColumn", "gridColumnEnd", "gridColumnGap", "gridColumnStart", "gridGap", "gridRow", "gridRowEnd", "gridRowGap",
+    "gridRowStart", "gridTemplate", "gridTemplateAreas", "gridTemplateColumns", "gridTemplateRows", "height", "hyphens", "imageRendering",
+    "inlineSize", "inset", "insetBlock", "insetInline", "insetInlineEnd", "insetInlineStart", "isolation", "justifyContent", "justifyItems",
+    "justifySelf", "left", "letterSpacing", "lineBreak", "lineHeight", "listStyle", "listStyleImage", "listStylePosition", "listStyleType",
+    "margin", "marginBlock", "marginBlockEnd", "marginBlockStart", "marginBottom", "marginInline", "marginInlineEnd", "marginInlineStart",
+    "marginLeft", "marginRight", "marginTop", "mask", "maskImage", "maskPosition", "maskRepeat", "maskSize", "maxBlockSize", "maxHeight",
+    "maxInlineSize", "maxWidth", "minBlockSize", "minHeight", "minInlineSize", "minWidth", "mixBlendMode", "objectFit", "objectPosition",
+    "opacity", "order", "orphans", "outline", "outlineColor", "outlineOffset", "outlineStyle", "outlineWidth", "overflow", "overflowAnchor",
+    "overflowWrap", "overflowX", "overflowY", "overscrollBehavior", "overscrollBehaviorX", "overscrollBehaviorY", "padding", "paddingBlock",
+    "paddingBlockEnd", "paddingBlockStart", "paddingBottom", "paddingInline", "paddingInlineEnd", "paddingInlineStart", "paddingLeft",
+    "paddingRight", "paddingTop", "placeContent", "placeItems", "placeSelf", "pointerEvents", "position", "quotes", "resize", "right",
+    "rotate", "rowGap", "scale", "scrollBehavior", "scrollMargin", "scrollMarginTop", "scrollPadding", "scrollPaddingTop",
+    "scrollSnapAlign", "scrollSnapType", "scrollbarColor", "scrollbarGutter", "scrollbarWidth", "stroke", "strokeDasharray",
+    "strokeDashoffset", "strokeLinecap", "strokeLinejoin", "strokeOpacity", "strokeWidth", "tabSize", "tableLayout", "textAlign",
+    "textAlignLast", "textAnchor", "textDecoration", "textDecorationColor", "textDecorationLine", "textDecorationStyle",
+    "textDecorationThickness", "textIndent", "textOverflow", "textRendering", "textShadow", "textTransform", "textUnderlineOffset",
+    "textWrap", "top", "touchAction", "transform", "transformBox", "transformOrigin", "transformStyle", "transition", "transitionDelay",
+    "transitionDuration", "transitionProperty", "transitionTimingFunction", "translate", "unicodeBidi", "userSelect", "verticalAlign",
+    "visibility", "whiteSpace", "widows", "width", "willChange", "wordBreak", "wordSpacing", "wordWrap", "writingMode", "zIndex", "zoom",
+    "webkitAlignContent", "webkitAlignItems", "webkitAlignSelf", "webkitAnimation", "webkitAnimationDelay", "webkitAnimationDuration",
+    "webkitAnimationName", "webkitAppearance", "webkitBackfaceVisibility", "webkitBackgroundClip", "webkitBackgroundSize",
+    "webkitBorderRadius", "webkitBoxOrient", "webkitBoxShadow", "webkitBoxSizing", "webkitClipPath", "webkitFilter", "webkitFlex",
+    "webkitFlexDirection", "webkitFlexGrow", "webkitFlexShrink", "webkitFlexWrap", "webkitFontSmoothing", "webkitJustifyContent",
+    "webkitLineClamp", "webkitMask", "webkitMaskImage", "webkitMaskPosition", "webkitMaskRepeat", "webkitMaskSize",
+    "webkitOverflowScrolling", "webkitTapHighlightColor", "webkitTextFillColor", "webkitTextSizeAdjust", "webkitTextStroke",
+    "webkitTransform", "webkitTransformOrigin", "webkitTransition", "webkitTransitionDelay", "webkitTransitionDuration",
+    "webkitTransitionProperty", "webkitTransitionTimingFunction", "webkitUserDrag", "webkitUserSelect",
 ];
 
 pub(super) struct DocumentHost {
@@ -474,13 +508,20 @@ impl DocumentHost {
         for (index, name) in STYLE_PROPERTIES.iter().enumerate() {
             let index = index as u32;
             heap.define_host_accessor(style_proto, name, Some(STYLE_GET + index), Some(STYLE_SET + index));
+            let dashed = dom_tree::css_name(name);
+            if dashed.contains('-') && !name.starts_with("webkit") {
+                heap.define_host_accessor(style_proto, &dashed, Some(STYLE_GET + index), Some(STYLE_SET + index));
+            }
         }
         heap.define_host_accessor(style_proto, "cssText", Some(CSS_TEXT_GET), Some(CSS_TEXT_SET));
         methods(heap, style_proto, &[
             (STYLE_SET_PROPERTY, "setProperty", 2),
             (STYLE_GET_PROPERTY, "getPropertyValue", 1),
             (STYLE_REMOVE_PROPERTY, "removeProperty", 1),
+            (STYLE_PRIORITY, "getPropertyPriority", 1),
+            (STYLE_ITEM, "item", 1),
         ]);
+        heap.define_host_accessor(style_proto, "length", Some(STYLE_LENGTH), None);
 
         let class_proto = heap.alloc_object();
         methods(heap, class_proto, &[
@@ -1630,10 +1671,17 @@ impl DocumentHost {
         };
         let set = |declarations: &mut Vec<(String, String)>, name: String, value: String| {
             declarations.retain(|(n, _)| *n != name);
-            if !value.trim().is_empty() {
-                declarations.push((name, value.trim().to_string()));
+            let value = value.trim();
+            if !value.is_empty() {
+                // A number is written with its leading zero.
+                let bare = value.starts_with('.') && value[1..].bytes().all(|b| b.is_ascii_digit()) && value.len() > 1;
+                declarations.push((name, if bare { format!("0{value}") } else { value.to_string() }));
             }
         };
+        // A value without its `!important`.
+        fn plain(value: &str) -> &str {
+            value.rsplit_once('!').filter(|(_, word)| word.trim().eq_ignore_ascii_case("important")).map_or(value, |(value, _)| value.trim_end())
+        }
         match binding {
             CSS_TEXT_GET => Ok(Value::String(JsStr::from(dom_tree::serialize_inline_style(&declarations)))),
             CSS_TEXT_SET => {
@@ -1642,14 +1690,32 @@ impl DocumentHost {
             }
             STYLE_SET_PROPERTY => {
                 let name = string_argument(args, 0)?.to_ascii_lowercase();
-                let value = args.get(1).map(string_value).transpose()?.unwrap_or_default();
+                let mut value = args.get(1).map(string_value).transpose()?.unwrap_or_default();
+                let priority = args.get(2).map(string_value).transpose()?.unwrap_or_default();
+                if priority.eq_ignore_ascii_case("important") && !value.trim().is_empty() {
+                    value.push_str(" !important");
+                }
                 set(&mut declarations, name, value);
                 write(&declarations);
                 Ok(Value::Undefined)
             }
+            STYLE_LENGTH => Ok(Value::Int(declarations.len() as i32)),
+            STYLE_ITEM => {
+                let index = match args.first() {
+                    Some(Value::Int(n)) => usize::try_from(*n).unwrap_or(usize::MAX),
+                    Some(Value::Number(n)) => *n as usize,
+                    _ => 0,
+                };
+                Ok(Value::String(JsStr::from(declarations.get(index).map(|(n, _)| n.clone()).unwrap_or_default())))
+            }
+            STYLE_PRIORITY => {
+                let name = string_argument(args, 0)?.to_ascii_lowercase();
+                let important = declarations.iter().any(|(n, v)| *n == name && plain(v).len() < v.len());
+                Ok(Value::String(JsStr::from(if important { "important" } else { "" }.to_string())))
+            }
             STYLE_GET_PROPERTY | STYLE_REMOVE_PROPERTY => {
                 let name = string_argument(args, 0)?.to_ascii_lowercase();
-                let old = declarations.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()).unwrap_or_default();
+                let old = declarations.iter().find(|(n, _)| *n == name).map(|(_, v)| plain(v).to_string()).unwrap_or_default();
                 if binding == STYLE_REMOVE_PROPERTY {
                     declarations.retain(|(n, _)| *n != name);
                     write(&declarations);
@@ -1658,7 +1724,7 @@ impl DocumentHost {
             }
             b if (STYLE_GET..STYLE_GET + STYLE_PROPERTIES.len() as u32).contains(&b) => {
                 let name = dom_tree::css_name(STYLE_PROPERTIES[(b - STYLE_GET) as usize]);
-                Ok(Value::String(JsStr::from(declarations.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()).unwrap_or_default())))
+                Ok(Value::String(JsStr::from(declarations.iter().find(|(n, _)| *n == name).map(|(_, v)| plain(v).to_string()).unwrap_or_default())))
             }
             b if (STYLE_SET..STYLE_SET + STYLE_PROPERTIES.len() as u32).contains(&b) => {
                 let name = dom_tree::css_name(STYLE_PROPERTIES[(b - STYLE_SET) as usize]);
