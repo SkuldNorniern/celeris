@@ -2462,6 +2462,10 @@ impl<'a> Context<'a> {
                     if !measure {
                         self.offset_relative(&mut laid.frag, &style, width);
                     }
+                    // A clipping inline-block sits on its bottom edge, not on its text.
+                    if style.display == Display::InlineBlock && style.overflow_hidden && !replaced {
+                        laid.baseline = None;
+                    }
                     out.push(Atom::Box { laid, href: href.map(str::to_string), owners: owners.to_vec(), style });
                     return;
                 }
@@ -3718,8 +3722,9 @@ impl Strut {
     fn of(style: &Style) -> Self {
         let line = style.line_px();
         let font = style.font_line;
-        let half = (line - font.ascent - font.descent) / 2.0;
-        Strut { ascent: half + font.ascent, descent: half + font.descent }
+        // The odd pixel goes below the text, as other browsers place it.
+        let half = ((line - font.ascent - font.descent) / 2.0).floor();
+        Strut { ascent: half + font.ascent, descent: line - half - font.ascent }
     }
 }
 
@@ -4441,6 +4446,17 @@ mod tests {
             _ => None,
         });
         assert_eq!(link, Some(("/next".to_string(), 0.0, 0.0, 200.0, 40.0)));
+    }
+
+    #[test]
+    fn a_clipping_inline_block_sits_on_its_bottom_edge() {
+        let heights = |css: &str| -> Vec<f32> {
+            let (list, _) = laid_out("<div><span>x</span></div>", &format!("body{{margin:0}} div{{font-size:20px;line-height:25px}} span{{display:inline-block}} {css}"), 400.0);
+            list.element_boxes().iter().map(|(_, b)| b[3]).collect()
+        };
+        assert!(!heights("").contains(&32.0));
+        // Text 16 up and 4 down in a 25 px line: 2 px above it and 3 px below.
+        assert!(heights("span{overflow:hidden}").contains(&32.0), "{:?}", heights("span{overflow:hidden}"));
     }
 
     #[test]
