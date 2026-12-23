@@ -1914,7 +1914,12 @@
     var maps = Array.prototype.map.call(document.querySelectorAll('script[type="importmap"]'), function (map) { return map.textContent; }).join('\0');
     var found = Object.create(null);
     function gather(url, text) {
-      var resolved = __celeris_module_requests(text, url, maps, document.baseURI);
+      var resolved;
+      try {
+        resolved = __celeris_module_requests(text, url, maps, document.baseURI);
+      } catch (error) {
+        throw new SyntaxError(url + ': ' + (error && error.message || error));
+      }
       var imports = resolved.split('\n').filter(Boolean).map(function (line) { return line.slice(line.lastIndexOf('\t') + 1); });
       found[url] = { url: url, text: text, resolved: resolved, imports: imports, placed: false };
       return Promise.all(imports.filter(function (target) {
@@ -1938,18 +1943,21 @@
   function insertedModule(element) {
     var src = element.getAttribute('src');
     var entry = { kind: 'module', node: 0, url: '', text: '', modules: [], ready: false, sent: false, async: element.async !== false };
-    var start;
     if (src) {
+      // The engine fetches and reads the whole graph off this thread.
       entry.url = new URL(src, document.baseURI).href;
-      start = moduleFetch(entry.url);
-    } else {
-      entry.url = document.URL || location.href;
-      start = Promise.resolve(element.textContent || '');
+      entry.sent = true;
+      insertedEnqueue(element, entry);
+      import(entry.url).then(function () {
+        window.__celeris_dynamic_done(entry.node, true);
+      }, function (error) {
+        insertedFailed(element, entry, 'Failed to load module ' + entry.url + ': ' + error);
+      });
+      return;
     }
+    entry.url = document.URL || location.href;
     insertedEnqueue(element, entry);
-    start.then(function (text) {
-      return moduleCollect(entry.url, text, entry.modules);
-    }).then(function () {
+    moduleCollect(entry.url, element.textContent || '', entry.modules).then(function () {
       entry.ready = true;
       insertedFlush();
     }, function (error) {

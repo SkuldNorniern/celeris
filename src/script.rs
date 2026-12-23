@@ -189,6 +189,10 @@ pub trait ScriptEngine {
     }
 
     /// Whether the module at `url` already ran in this page.
+    fn linked_modules(&self) -> std::collections::HashSet<String> {
+        Default::default()
+    }
+
     fn has_module(&self, _url: &str) -> bool {
         false
     }
@@ -290,20 +294,7 @@ pub(crate) const COMPLETE: &str = "document.readyState = 'complete'; __celeris_f
 
 /// Drops terminal colour codes from engine error text.
 pub(crate) fn plain(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            for c in chars.by_ref() {
-                if c.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out.trim().to_string()
+    liora::diagnostics::without_colors(text).trim().to_string()
 }
 
 #[cfg(feature = "liora")]
@@ -749,6 +740,10 @@ impl ScriptEngine for LioraEngine {
 
         fn module_requests(&mut self, source: &str) -> Option<Result<Vec<String>, String>> {
             Some(liora::realm::Realm::module_requests(source).map_err(|e| plain(&e.to_string())))
+        }
+
+        fn linked_modules(&self) -> std::collections::HashSet<String> {
+            self.realm.linked_modules().clone()
         }
 
         fn has_module(&self, url: &str) -> bool {

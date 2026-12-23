@@ -134,7 +134,8 @@ impl Fetcher {
 
 /// The module at `entry` and every module it imports, the entry first, each with its resolved
 /// specifiers. Fetched through the engine's own network stack.
-async fn gather_module_graph(manager: std::sync::Arc<networking::NetworkManager>, entry: String, map: import_map::ImportMap) -> Result<Vec<script::ModuleSource>, String> {
+/// Fetches the module at `entry` and those it imports, save the ones in `linked`.
+async fn gather_module_graph(manager: std::sync::Arc<networking::NetworkManager>, entry: String, map: import_map::ImportMap, linked: std::collections::HashSet<String>) -> Result<Vec<script::ModuleSource>, String> {
     const MAX_MODULES: usize = 500;
     type Found = Result<(script::ModuleSource, Vec<String>), String>;
     async fn one(manager: std::sync::Arc<networking::NetworkManager>, map: std::sync::Arc<import_map::ImportMap>, url: String) -> Found {
@@ -143,7 +144,7 @@ async fn gather_module_graph(manager: std::sync::Arc<networking::NetworkManager>
             return Err(format!("{url}: status {}", response.status.code));
         }
         let source = networking::body_text(&response.body).into_owned();
-        let requests = liora::realm::Realm::module_requests(&source).map_err(|e| format!("{url}: {e}"))?;
+        let requests = liora::realm::Realm::module_requests(&source).map_err(|e| format!("{url}: {}", script::plain(&e.to_string())))?;
         let mut resolved = std::collections::HashMap::new();
         let mut targets = Vec::with_capacity(requests.len());
         for specifier in requests {
@@ -158,6 +159,9 @@ async fn gather_module_graph(manager: std::sync::Arc<networking::NetworkManager>
     let map = std::sync::Arc::new(map);
     let mut modules = Vec::new();
     let mut seen = std::collections::HashSet::from([entry.clone()]);
+    if linked.contains(&entry) {
+        return Ok(vec![script::ModuleSource { url: entry, source: String::new(), resolved: Default::default() }]);
+    }
     // Every import found is fetched at once; dropping the set on an error stops the rest.
     let mut fetches = tokio::task::JoinSet::new();
     fetches.spawn(one(std::sync::Arc::clone(&manager), std::sync::Arc::clone(&map), entry));
@@ -165,7 +169,7 @@ async fn gather_module_graph(manager: std::sync::Arc<networking::NetworkManager>
         let (module, targets) = done.map_err(|e| e.to_string())??;
         modules.push(module);
         for target in targets {
-            if !seen.contains(&target) {
+            if !linked.contains(&target) && !seen.contains(&target) {
                 if seen.len() >= MAX_MODULES {
                     return Err(format!("more than {MAX_MODULES} modules"));
                 }
@@ -819,11 +823,12 @@ impl Browser {
             return;
         };
         let manager = std::sync::Arc::clone(&self.networking.manager);
+        let linked = self.script.linked_modules();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
                     let url = entry.clone();
-                    let result = gather_module_graph(manager, entry, map).await;
+                    let result = gather_module_graph(manager, entry, map, linked).await;
                     match &result {
                         Ok(modules) => log::info!(target: "network", "import {url}: {} module(s)", modules.len()),
                         Err(error) => log::info!(target: "network", "import {url} failed: {error}"),
@@ -3718,6 +3723,40 @@ window.addEventListener('mousemove', function (e) { console.log('mouse ' + e.cli
         ).unwrap();
         let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
         assert_eq!(lines, ["same true true", "one rgb(255, 0, 0)", "two rgb(255, 0, 0)", "three rgb(0, 255, 0)", "four rgb(0, 0, 0) 2 \"\""]);
+    }
+
+    #[tokio::test]
+    async fn inserted_module_scripts_run_their_graph_and_fire_load() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html("<html><body></body></html>", "https://example.test/").await.unwrap();
+        browser.evaluate_script(
+            r#"function add(id, src, text) {
+                var s = document.createElement('script'); s.type = 'module'; s.id = id;
+                if (src) s.src = src; else s.textContent = text;
+                s.onload = function () { console.log('load ' + s.id); };
+                s.onerror = function () { console.log('error ' + s.id); };
+                document.body.appendChild(s);
+            }
+            add('one', 'data:application/javascript,import { n } from "data:application/javascript,export const n = 6"; console.log("ran " + (n + 1)); if (n > 9) import("data:application/javascript,console.log(1)");');
+            add('two', '', 'import { n } from "data:application/javascript,export const n = 7"; console.log("inline " + n);');
+            add('bad', 'data:application/javascript,var = 1');"#,
+            "modules.js",
+        ).unwrap();
+        let mut seen: Vec<String> = Vec::new();
+        for _ in 0..200 {
+            browser.pump();
+            seen.extend(rx.try_iter().map(|(_, m)| m));
+            if seen.iter().filter(|m| m.starts_with("load ") || m.starts_with("error ")).count() == 3 { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        for line in ["ran 7", "load one", "inline 7", "load two", "error bad"] {
+            assert!(seen.iter().any(|m| m == line), "{line}: {seen:?}");
+        }
+        assert!(!seen.iter().any(|m| m == "1"), "{seen:?}");
     }
 
     #[tokio::test]
