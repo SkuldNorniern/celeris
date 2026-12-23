@@ -11,6 +11,7 @@ pub mod layout;
 pub mod painter;
 mod pins;
 pub mod shadow;
+pub(crate) mod widths;
 
 
 use std::sync::Arc;

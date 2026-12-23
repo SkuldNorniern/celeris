@@ -860,6 +860,7 @@ impl Browser {
     /// layout guesses widths from character counts.
     pub fn set_text_measure(&mut self, measure: std::sync::Arc<dyn rendering::TextMeasure>) {
         self.measure = Some(std::sync::Arc::clone(&measure));
+        let measure = rendering::widths::KeptWidths::over(measure);
         if let Some(page) = self.page.as_ref() {
             page.layout.set_measure(std::sync::Arc::clone(&measure));
         }

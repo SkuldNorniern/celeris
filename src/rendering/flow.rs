@@ -308,7 +308,6 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         styles: RefCell::new(HashMap::new()),
         max_content: RefCell::new(HashMap::new()),
         min_content: RefCell::new(HashMap::new()),
-        widths: RefCell::new(HashMap::new()),
         floats: RefCell::new(vec![Vec::new()]),
         origin: Cell::new((0.0, 0.0)),
         // The initial containing block is the viewport.
@@ -406,7 +405,6 @@ struct Context<'a> {
     styles: RefCell<HashMap<usize, Rc<Style>>>,
     max_content: RefCell<HashMap<usize, f32>>,
     min_content: RefCell<HashMap<usize, f32>>,
-    widths: RefCell<HashMap<(String, u32, u16, bool, String), f32>>,
     /// Floats of each open block formatting context, innermost last, in
     /// that context's coordinates.
     floats: RefCell<Vec<Vec<FloatBox>>>,
@@ -1012,13 +1010,7 @@ impl<'a> Context<'a> {
             return 0.0;
         }
         let tracking = if style.tracking == 0.0 { 0.0 } else { style.tracking * text.chars().count() as f32 };
-        let key = (text.to_string(), style.size.to_bits(), style.weight, style.italic, style.families.join(","));
-        if let Some(w) = self.widths.borrow().get(&key) {
-            return *w + tracking;
-        }
-        let w = self.measure.width_styled(text, style);
-        self.widths.borrow_mut().insert(key, w);
-        w + tracking
+        self.measure.width_styled(text, style) + tracking
     }
 
     /// Width the element wants with unlimited room (border box + margins).
