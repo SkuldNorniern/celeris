@@ -332,6 +332,7 @@ impl Fetches {
                     Ok(outcome) => log::info!(target: "network", "{} {} -> {}", spec.method, spec.url, outcome.status),
                     Err(error) => log::info!(target: "network", "{} {} failed: {}", spec.method, spec.url, error),
                 }
+                dump_request(id, &spec, &result);
                 let _ = tx.send((id, result));
             });
         if spawned.is_err() {
@@ -421,6 +422,28 @@ fn run_request(spec: &OutgoingRequest, network: Option<&NetworkManager>) -> Resu
         headers,
         body: fetched.response.body,
     })
+}
+
+/// Debug: `RUNE_NET_DUMP=<dir>` writes what each script request sent and got, numbered in order.
+fn dump_request(id: u32, spec: &OutgoingRequest, result: &Result<FetchOutcome, String>) {
+    let Some(dir) = std::env::var_os("RUNE_NET_DUMP") else { return };
+    let dir = std::path::Path::new(&dir);
+    let mut head = format!("{} {}\n", spec.method, spec.url);
+    for (name, value) in &spec.headers {
+        head.push_str(&format!("> {name}: {value}\n"));
+    }
+    match result {
+        Ok(outcome) => {
+            head.push_str(&format!("< {}\n", outcome.status));
+            for (name, value) in &outcome.headers {
+                head.push_str(&format!("< {name}: {value}\n"));
+            }
+            let _ = std::fs::write(dir.join(format!("{id:04}.got")), &outcome.body);
+        }
+        Err(error) => head.push_str(&format!("< failed: {error}\n")),
+    }
+    let _ = std::fs::write(dir.join(format!("{id:04}.sent")), &spec.body);
+    let _ = std::fs::write(dir.join(format!("{id:04}.txt")), head);
 }
 
 /// The body of `data:<meta>,<body>`, percent-decoded. Base64 bodies are not read.
