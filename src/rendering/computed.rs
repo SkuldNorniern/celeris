@@ -167,23 +167,56 @@ pub enum Track {
     MinContent,
     MaxContent,
     MinMax(Box<Track>, Box<Track>),
+    /// `fit-content(...)`: as `auto`, but no larger.
+    Fit(Len),
 }
 
-/// A track list: fixed tracks, with an optional `repeat(auto-fill | auto-fit,
-/// ...)` inserted at `at`.
+/// A track list: fixed tracks, with an optional `repeat(auto-fill | auto-fit, ...)`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tracks {
     pub list: Vec<Track>,
-    pub auto_repeat: Option<(usize, Vec<Track>)>,
+    /// The names of the lines, each with the track it is before and whether it comes after the
+    /// automatic repetition.
+    pub names: Vec<(usize, Rc<str>, bool)>,
+    pub auto_repeat: Option<Repeat>,
 }
 
-/// Where an item sits on one grid axis: 1-based lines (negative from the
-/// end) and a span.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Repeat {
+    /// The track of the list it stands before.
+    pub at: usize,
+    pub tracks: Vec<Track>,
+    pub names: Vec<(usize, Rc<str>)>,
+    /// `auto-fit`: tracks left empty vanish.
+    pub fit: bool,
+}
+
+/// One side of an item's place in a grid.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum GridLine {
+    #[default]
+    Auto,
+    /// 1-based, negative from the end; with a name, among the lines called that.
+    At(i32, Option<Rc<str>>),
+    /// The edge of an area, or the first line called that.
+    Named(Rc<str>),
+    Span(u32, Option<Rc<str>>),
+}
+
+/// Where an item sits on one grid axis.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct GridPlacement {
-    pub start: Option<i32>,
-    pub end: Option<i32>,
-    pub span: Option<u32>,
+    pub start: GridLine,
+    pub end: GridLine,
+}
+
+/// `grid-auto-flow`, `grid-auto-columns` and `grid-auto-rows`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridAuto {
+    pub by_column: bool,
+    pub dense: bool,
+    pub columns: Vec<Track>,
+    pub rows: Vec<Track>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,6 +238,8 @@ pub enum Align {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Justify {
+    /// `normal` and `stretch`: `auto` grid tracks take the free space.
+    Normal,
     Start,
     Center,
     End,
@@ -515,6 +550,10 @@ pub struct Style {
     pub reverse: bool,
     pub wrap: bool,
     pub justify: Justify,
+    pub align_content: Justify,
+    /// `None` is `normal`: all but images fill their cell.
+    pub justify_items: Option<Items>,
+    pub justify_self: Option<Items>,
     pub align_items: Items,
     pub align_self: Option<Items>,
     pub row_gap: f32,
@@ -530,8 +569,7 @@ pub struct Style {
     pub grid_row: GridPlacement,
     /// `grid-template-areas`: one list of cell names per row (`.` is empty).
     pub grid_areas: Rc<Vec<Vec<String>>>,
-    /// `grid-area: name` on an item, resolved against the container's areas.
-    pub grid_area: Option<String>,
+    pub grid_auto: Rc<GridAuto>,
     pub vertical_middle: bool,
     /// `<center>` and `align="center"`: block children are centred too.
     pub center_blocks: bool,
@@ -672,7 +710,10 @@ impl Style {
             column: false,
             reverse: false,
             wrap: false,
-            justify: Justify::Start,
+            justify: Justify::Normal,
+            align_content: Justify::Normal,
+            justify_items: None,
+            justify_self: None,
             align_items: Items::Stretch,
             align_self: None,
             row_gap: 0.0,
@@ -686,7 +727,7 @@ impl Style {
             grid_column: GridPlacement::default(),
             grid_row: GridPlacement::default(),
             grid_areas: Rc::new(Vec::new()),
-            grid_area: None,
+            grid_auto: Rc::new(GridAuto::default()),
             vertical_middle: false,
             center_blocks: false,
             cell_spacing: None,
@@ -1412,8 +1453,16 @@ fn transform_translation(value: &Value, font: f32, viewport: Viewport) -> [Len; 
     out
 }
 
+/// The names in `[first second]`.
+fn line_names(value: &Value) -> Option<impl Iterator<Item = Rc<str>> + '_> {
+    match value {
+        Value::Keyword(k) => Some(k.strip_prefix('[')?.trim_end_matches(']').split_whitespace().map(Rc::from)),
+        _ => None,
+    }
+}
+
 /// A `grid-template-*` track list: lengths, `fr`, `auto`, `min-content`,
-/// `max-content`, `minmax()`, `fit-content()` and `repeat()`.
+/// `max-content`, `minmax()`, `fit-content()` and `repeat()`, with line names.
 fn track_list(value: &Value, len: &dyn Fn(&Value) -> Option<Len>) -> Tracks {
     fn one(value: &Value, len: &dyn Fn(&Value) -> Option<Len>) -> Option<Track> {
         match value {
@@ -1432,57 +1481,63 @@ fn track_list(value: &Value, len: &dyn Fn(&Value) -> Option<Len>) -> Tracks {
             Value::Function(name, args) if name.eq_ignore_ascii_case("minmax") && args.len() >= 2 => {
                 Some(Track::MinMax(Box::new(one(&args[0], len)?), Box::new(one(&args[args.len() - 1], len)?)))
             }
-            Value::Function(name, args) if name.eq_ignore_ascii_case("fit-content") => {
-                Some(Track::MinMax(Box::new(Track::Auto), Box::new(Track::Fixed(len(args.first()?)?))))
-            }
+            Value::Function(name, args) if name.eq_ignore_ascii_case("fit-content") => Some(Track::Fit(len(args.first()?)?)),
             other => len(other).map(Track::Fixed),
         }
     }
     let mut tracks = Tracks::default();
     for part in parts(value) {
+        if let Some(names) = line_names(part) {
+            let (at, after) = (tracks.list.len(), tracks.auto_repeat.is_some());
+            tracks.names.extend(names.map(|name| (at, name, after)));
+            continue;
+        }
         match part {
-            Value::Keyword(k) if k.starts_with('[') || k.ends_with(']') || k.eq_ignore_ascii_case("none") => {}
             Value::Function(name, args) if name.eq_ignore_ascii_case("repeat") && !args.is_empty() => {
-                let inner: Vec<Track> = args[1..]
-                    .iter()
-                    .flat_map(|a| match a {
-                        Value::Multiple(values) => values.iter().collect::<Vec<_>>(),
-                        other => vec![other],
-                    })
-                    .filter_map(|a| one(a, len))
-                    .collect();
+                let mut inner: Vec<Track> = Vec::new();
+                let mut names: Vec<(usize, Rc<str>)> = Vec::new();
+                for part in args[1..].iter().flat_map(parts) {
+                    match line_names(part) {
+                        Some(found) => names.extend(found.map(|name| (inner.len(), name))),
+                        None => inner.extend(one(part, len)),
+                    }
+                }
+                if inner.is_empty() {
+                    continue;
+                }
                 match &args[0] {
                     Value::Keyword(k) if k.eq_ignore_ascii_case("auto-fill") || k.eq_ignore_ascii_case("auto-fit") => {
-                        tracks.auto_repeat = Some((tracks.list.len(), inner));
+                        tracks.auto_repeat = Some(Repeat { at: tracks.list.len(), tracks: inner, names, fit: k.eq_ignore_ascii_case("auto-fit") });
                     }
                     count => {
                         let n = number(count).unwrap_or(1.0).clamp(1.0, 1000.0) as usize;
+                        let after = tracks.auto_repeat.is_some();
                         for _ in 0..n {
+                            let at = tracks.list.len();
+                            tracks.names.extend(names.iter().map(|(line, name)| (at + line, Rc::clone(name), after)));
                             tracks.list.extend(inner.iter().cloned());
                         }
                     }
                 }
             }
-            other => {
-                if let Some(track) = one(other, len) {
-                    tracks.list.push(track);
-                }
-            }
+            other => tracks.list.extend(one(other, len)),
         }
     }
     tracks
 }
 
-/// The keyword tokens on each side of a `/`.
-fn split_slash(value: &Value) -> (Vec<String>, Vec<String>) {
-    let tokens: Vec<String> = parts(value).iter().filter_map(|v| keyword(v)).collect();
-    match tokens.iter().position(|t| t == "/") {
-        Some(i) => (tokens[..i].to_vec(), tokens[i + 1..].to_vec()),
-        None => (tokens, Vec::new()),
+/// The parts of a value between its `/`s.
+fn split_slashes(value: &Value) -> Vec<Vec<Value>> {
+    let mut sides = vec![Vec::new()];
+    for part in parts(value) {
+        match part {
+            Value::Keyword(k) if k == "/" => sides.push(Vec::new()),
+            other => sides.last_mut().expect("there is a side").push(other.clone()),
+        }
     }
+    sides
 }
 
-/// Applies one side of a grid placement (`3`, `-1`, `span 2`, `auto`).
 /// Rows of cell names from quoted strings (`"a b" "c d"`), in source order.
 fn grid_area_rows(value: Value) -> Vec<Vec<String>> {
     parts(&value).into_iter().filter_map(|part| match part {
@@ -1493,50 +1548,75 @@ fn grid_area_rows(value: Value) -> Vec<Vec<String>> {
 
 /// `grid-template: "areas" track-size ... / columns`: rows and columns with their areas.
 fn grid_template(value: &Value, len: &dyn Fn(&Value) -> Option<Len>) -> (Tracks, Tracks, Vec<Vec<String>>) {
-    let mut row_values: Vec<Value> = Vec::new();
-    let mut column_values: Vec<Value> = Vec::new();
+    let sides = split_slashes(value);
+    let mut rows: Vec<Value> = Vec::new();
     let mut areas = Vec::new();
-    let mut on_columns = false;
-    for part in parts(value) {
-        match part {
-            Value::String(text) => areas.push(text.split_whitespace().map(str::to_string).collect()),
-            Value::Keyword(k) if k == "/" => on_columns = true,
-            other if on_columns => column_values.push(other.clone()),
-            other => row_values.push(other.clone()),
+    // Each row of areas has a track; one without a size is `auto`.
+    let mut unsized_row = false;
+    for part in &sides[0] {
+        if let Value::String(text) = part {
+            if std::mem::replace(&mut unsized_row, true) {
+                rows.push(Value::Keyword("auto".into()));
+            }
+            areas.push(text.split_whitespace().map(str::to_string).collect());
+        } else {
+            unsized_row &= line_names(part).is_some();
+            rows.push(part.clone());
         }
     }
-    let rows = track_list(&Value::Multiple(row_values), len);
-    let columns = track_list(&Value::Multiple(column_values), len);
-    (rows, columns, areas)
+    if unsized_row {
+        rows.push(Value::Keyword("auto".into()));
+    }
+    let columns = sides.get(1).cloned().unwrap_or_default();
+    (track_list(&Value::Multiple(rows), len), track_list(&Value::Multiple(columns), len), areas)
 }
 
 impl Style {
-    /// Inclusive (first row, last row, first column, last column) of a named area.
-    pub fn named_area(&self, name: &str) -> Option<(usize, usize, usize, usize)> {
-        let mut bounds: Option<(usize, usize, usize, usize)> = None;
+    /// The named areas of the grid: each name with its rows and its columns.
+    pub fn named_areas(&self) -> Vec<(&str, std::ops::Range<usize>, std::ops::Range<usize>)> {
+        let mut out: Vec<(&str, std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
         for (r, row) in self.grid_areas.iter().enumerate() {
-            for (c, cell) in row.iter().enumerate() {
-                if cell == name {
-                    bounds = Some(match bounds {
-                        None => (r, r, c, c),
-                        Some((r0, r1, c0, c1)) => (r0.min(r), r1.max(r), c0.min(c), c1.max(c)),
-                    });
+            for (c, cell) in row.iter().enumerate().filter(|(_, cell)| !cell.starts_with('.')) {
+                match out.iter_mut().find(|(name, ..)| name == cell) {
+                    Some((_, rows, columns)) => {
+                        *rows = rows.start.min(r)..rows.end.max(r + 1);
+                        *columns = columns.start.min(c)..columns.end.max(c + 1);
+                    }
+                    None => out.push((cell, r..r + 1, c..c + 1)),
                 }
             }
         }
-        bounds
+        out
     }
 }
 
-fn placement_side(tokens: &[String], mut placement: GridPlacement, start: bool) -> GridPlacement {
-    let span = tokens.iter().any(|t| t.eq_ignore_ascii_case("span"));
-    let number = tokens.iter().find_map(|t| t.parse::<i32>().ok());
-    if span {
-        placement.span = Some(number.unwrap_or(1).max(1) as u32);
-    } else if let Some(line) = number.filter(|n| *n != 0) {
-        if start { placement.start = Some(line) } else { placement.end = Some(line) }
+/// One side of a grid placement: `3`, `-1`, `span 2`, `name`, `name 2`, `auto`.
+fn grid_line(side: &[Value]) -> GridLine {
+    let words: Vec<&str> = side.iter().filter_map(|value| if let Value::Keyword(k) = value { Some(k.as_str()) } else { None }).collect();
+    let span = words.iter().any(|word| word.eq_ignore_ascii_case("span"));
+    let number = words.iter().find_map(|word| word.parse::<i32>().ok()).or_else(|| side.iter().find_map(|value| if matches!(value, Value::Function(..)) { number(value).map(|n| n.round() as i32) } else { None }));
+    let name = words.iter().find(|word| !word.eq_ignore_ascii_case("span") && !word.eq_ignore_ascii_case("auto") && word.parse::<f32>().is_err()).map(|word| Rc::from(*word));
+    match (span, number, name) {
+        (true, number, name) => GridLine::Span(number.unwrap_or(1).max(1) as u32, name),
+        (false, Some(number), name) if number != 0 => GridLine::At(number, name),
+        (false, None, Some(name)) => GridLine::Named(name),
+        _ => GridLine::Auto,
     }
-    placement
+}
+
+/// A side left out is the one opposite it when that is a name.
+fn opposite(line: &GridLine) -> GridLine {
+    if matches!(line, GridLine::Named(_)) { line.clone() } else { GridLine::Auto }
+}
+
+/// How an item sits across its cell; `None` for `auto` and `normal`.
+fn across_items(word: &str) -> Option<Items> {
+    match word {
+        "auto" | "normal" | "legacy" => None,
+        "left" => Some(Items::Start),
+        "right" => Some(Items::End),
+        word => items(word),
+    }
 }
 
 fn has_reference(value: &Value) -> bool {
@@ -3162,17 +3242,23 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                 }
             }
         }
-        "justify-content" | "-webkit-justify-content" | "-webkit-box-pack" => {
-            let words: Vec<String> = parts(value).iter().filter_map(|v| keyword(v)).collect();
-            if let Some(word) = words.last() {
-                style.justify = match word.as_str() {
-                    "center" => Justify::Center,
-                    "flex-end" | "end" | "right" => Justify::End,
-                    "space-between" | "justify" => Justify::SpaceBetween,
-                    "space-around" => Justify::SpaceAround,
-                    "space-evenly" => Justify::SpaceEvenly,
-                    _ => Justify::Start,
-                };
+        "justify-content" | "-webkit-justify-content" | "-webkit-box-pack" | "align-content" | "-webkit-align-content" | "place-content" => {
+            let words: Vec<Justify> = parts(value).iter().filter_map(|v| keyword(v)).filter(|word| word != "safe" && word != "unsafe").map(|word| match word.as_str() {
+                "center" => Justify::Center,
+                "flex-end" | "end" | "right" => Justify::End,
+                "space-between" | "justify" => Justify::SpaceBetween,
+                "space-around" => Justify::SpaceAround,
+                "space-evenly" => Justify::SpaceEvenly,
+                "normal" | "stretch" => Justify::Normal,
+                _ => Justify::Start,
+            }).collect();
+            if let (Some(first), Some(last)) = (words.first(), words.last()) {
+                if property == "place-content" || property.ends_with("align-content") {
+                    style.align_content = *first;
+                }
+                if !property.ends_with("align-content") {
+                    style.justify = *last;
+                }
             }
         }
         "align-items" | "-webkit-align-items" | "-webkit-box-align" => {
@@ -3183,9 +3269,20 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
         "align-self" => {
             style.align_self = parts(value).iter().filter_map(|v| keyword(v)).last().and_then(|w| if w == "auto" { None } else { items(&w) });
         }
-        "place-items" => {
-            if let Some(i) = parts(value).iter().filter_map(|v| keyword(v)).next().and_then(|w| items(&w)) {
-                style.align_items = i;
+        "justify-items" | "justify-self" => {
+            let word = parts(value).iter().filter_map(|v| keyword(v)).last().and_then(|w| across_items(&w));
+            if property == "justify-items" { style.justify_items = word } else { style.justify_self = word }
+        }
+        "place-items" | "place-self" => {
+            let words: Vec<String> = parts(value).iter().filter_map(|v| keyword(v)).filter(|word| word != "safe" && word != "unsafe").collect();
+            if let (Some(first), Some(last)) = (words.first(), words.last()) {
+                if property == "place-items" {
+                    style.align_items = items(first).unwrap_or(style.align_items);
+                    style.justify_items = across_items(last);
+                } else {
+                    style.align_self = if first == "auto" { None } else { items(first) };
+                    style.justify_self = across_items(last);
+                }
             }
         }
         "gap" | "grid-gap" | "row-gap" | "column-gap" | "grid-row-gap" | "grid-column-gap" => {
@@ -3278,43 +3375,59 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                 style.grid_rows = tracks;
             }
         }
-        "grid-column" | "grid-row" => {
-            let (start, end) = split_slash(value);
-            let mut placement = placement_side(&start, GridPlacement::default(), true);
-            placement = if end.is_empty() {
-                // `grid-column: 2` ends one track later; a span stays a span.
-                placement
-            } else {
-                placement_side(&end, placement, false)
+        "grid-auto-flow" => {
+            let has = |word: &str| parts(value).iter().any(|v| keyword(v).as_deref() == Some(word));
+            let auto = Rc::make_mut(&mut style.grid_auto);
+            (auto.by_column, auto.dense) = (has("column"), has("dense"));
+        }
+        "grid-auto-columns" | "grid-auto-rows" => {
+            let tracks = track_list(value, &len).list;
+            let auto = Rc::make_mut(&mut style.grid_auto);
+            if property == "grid-auto-columns" { auto.columns = tracks } else { auto.rows = tracks }
+        }
+        "grid" => {
+            let mut sides = split_slashes(value);
+            let flow = |side: &[Value]| side.iter().any(|v| keyword(v).as_deref() == Some("auto-flow"));
+            let Some(on) = sides.iter().position(|side| flow(side)) else {
+                let (rows, columns, areas) = grid_template(value, &len);
+                (style.grid_rows, style.grid_columns, style.grid_areas) = (Rc::new(rows), Rc::new(columns), Rc::new(areas));
+                style.grid_auto = Rc::new(GridAuto::default());
+                return;
             };
+            let dense = sides[on].iter().any(|v| keyword(v).as_deref() == Some("dense"));
+            sides[on].retain(|v| !matches!(keyword(v).as_deref(), Some("auto-flow" | "dense")));
+            let mut lists = sides.into_iter().map(|side| track_list(&Value::Multiple(side), &len));
+            let (rows, columns) = (lists.next().unwrap_or_default(), lists.next().unwrap_or_default());
+            let mut auto = GridAuto { by_column: on == 1, dense, ..GridAuto::default() };
+            (style.grid_rows, style.grid_columns) = if on == 1 {
+                auto.columns = columns.list;
+                (Rc::new(rows), Rc::default())
+            } else {
+                auto.rows = rows.list;
+                (Rc::default(), Rc::new(columns))
+            };
+            style.grid_areas = Rc::default();
+            style.grid_auto = Rc::new(auto);
+        }
+        "grid-column" | "grid-row" => {
+            let sides = split_slashes(value);
+            let start = grid_line(&sides[0]);
+            let end = sides.get(1).map_or_else(|| opposite(&start), |side| grid_line(side));
+            let placement = GridPlacement { start, end };
             if property == "grid-column" { style.grid_column = placement } else { style.grid_row = placement }
         }
-        "grid-column-start" | "grid-column-end" | "grid-row-start" | "grid-row-end" => {
-            let tokens: Vec<String> = parts(value).iter().filter_map(|v| keyword(v)).collect();
-            let target = if property.starts_with("grid-column") { &mut style.grid_column } else { &mut style.grid_row };
-            *target = placement_side(&tokens, *target, property.ends_with("-start"));
-        }
+        "grid-column-start" => style.grid_column.start = grid_line(&split_slashes(value)[0]),
+        "grid-column-end" => style.grid_column.end = grid_line(&split_slashes(value)[0]),
+        "grid-row-start" => style.grid_row.start = grid_line(&split_slashes(value)[0]),
+        "grid-row-end" => style.grid_row.end = grid_line(&split_slashes(value)[0]),
         "grid-area" => {
-            let tokens: Vec<String> = parts(value).iter().filter_map(|v| keyword(v)).collect();
-            // Area names are case-sensitive: `grid-area: siteNotice` names the template's `siteNotice`.
-            let raw: Vec<String> = parts(value).iter().filter_map(|v| match v { Value::Keyword(k) => Some(k.clone()), _ => None }).collect();
-            if let [name] = raw.as_slice() && !name.eq_ignore_ascii_case("auto") && name.parse::<i32>().is_err() && !name.eq_ignore_ascii_case("span") {
-                style.grid_area = Some(name.clone());
-                return;
-            }
-            let sides: Vec<Vec<String>> = tokens.split(|t| t == "/").map(|s| s.to_vec()).collect();
-            if let Some(row_start) = sides.first() {
-                style.grid_row = placement_side(row_start, GridPlacement::default(), true);
-            }
-            if let Some(column_start) = sides.get(1) {
-                style.grid_column = placement_side(column_start, GridPlacement::default(), true);
-            }
-            if let Some(row_end) = sides.get(2) {
-                style.grid_row = placement_side(row_end, style.grid_row, false);
-            }
-            if let Some(column_end) = sides.get(3) {
-                style.grid_column = placement_side(column_end, style.grid_column, false);
-            }
+            let sides: Vec<GridLine> = split_slashes(value).iter().map(|side| grid_line(side)).collect();
+            let row = sides[0].clone();
+            let column = sides.get(1).cloned().unwrap_or_else(|| opposite(&row));
+            let row_end = sides.get(2).cloned().unwrap_or_else(|| opposite(&row));
+            let column_end = sides.get(3).cloned().unwrap_or_else(|| opposite(&column));
+            style.grid_row = GridPlacement { start: row, end: row_end };
+            style.grid_column = GridPlacement { start: column, end: column_end };
         }
         "order" => {
             if let Some(n) = number(value) {

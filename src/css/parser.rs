@@ -1084,6 +1084,14 @@ impl CssParser {
                     Some(Value::String(value))
                 }
             },
+            // The names of a grid line stay one word: `[first second]`.
+            '[' => {
+                let mut names = String::new();
+                while !self.eof() && !matches!(self.peek_char(), ']' | ';' | '}') {
+                    names.push(self.next_char());
+                }
+                self.expect_char(']').then(|| Value::Keyword(names + "]"))
+            },
             _ => {
                 // Try to parse as identifier/keyword
                 let identifier = self.parse_identifier();
