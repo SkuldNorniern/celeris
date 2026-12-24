@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use super::FontLine;
 use super::pins::{Insets, PinKind, sticky_shift};
-use super::background;
+use super::{animation, background};
 use super::computed::{self, Align, ClipShape, ContentSize, Display, GridPlacement, Items, Justify, Len, LineAlign, LineDots, ListStyle, Position, Style, Track, Viewport};
 use super::{Color, ControlKind, DisplayItem, DisplayList, TextMeasure, TextStyle};
 use crate::css::style::{Cascade, Pseudo, generated_text_id, host_of, is_pseudo_key, pseudo_key};
@@ -107,6 +107,26 @@ pub fn with_kept<R>(kept: &mut Kept, work: impl FnOnce() -> R) -> R {
     let result = work();
     KEPT.with(|cell| std::mem::swap(&mut *cell.borrow_mut(), kept));
     result
+}
+
+thread_local! {
+    static MOTION: RefCell<animation::Motion> = RefCell::new(animation::Motion::default());
+}
+
+/// Runs `work`, a layout, with the page's running animations.
+pub fn with_motion<R>(motion: &mut animation::Motion, work: impl FnOnce() -> R) -> R {
+    MOTION.with(|cell| std::mem::swap(&mut *cell.borrow_mut(), motion));
+    let result = work();
+    MOTION.with(|cell| std::mem::swap(&mut *cell.borrow_mut(), motion));
+    result
+}
+
+/// A number for a style unlike any before.
+pub(super) fn next_stamp() -> u64 {
+    STAMP.with(|stamp| {
+        stamp.set(stamp.get() + 1);
+        stamp.get()
+    })
 }
 
 /// A hash of an element's attributes.
@@ -1037,6 +1057,7 @@ impl<'a> Context<'a> {
         let list = self.cascade.get(&node.id());
         let attributes = attribute_hash(node);
         if let Some(style) = KEPT.with(|kept| kept.borrow().styles.get(&node.id()).filter(|kept| kept.fits(list, attributes, parent.stamp)).map(|kept| Rc::clone(&kept.style))) {
+            let style = MOTION.with(|motion| motion.borrow_mut().show(node.id(), style, parent, self.viewport));
             self.styles.borrow_mut().insert(node.id(), Rc::clone(&style));
             return style;
         }
@@ -1060,16 +1081,14 @@ impl<'a> Context<'a> {
             style == **before
         });
         let style = same.unwrap_or_else(|| {
-            style.stamp = STAMP.with(|stamp| {
-                stamp.set(stamp.get() + 1);
-                stamp.get()
-            });
+            style.stamp = next_stamp();
             Rc::new(style)
         });
         KEPT.with(|kept| {
             let entry = KeptStyle { own: list.cloned(), attributes, parent: parent.stamp, style: Rc::clone(&style) };
             kept.borrow_mut().styles.insert(node.id(), entry);
         });
+        let style = MOTION.with(|motion| motion.borrow_mut().show(node.id(), style, parent, self.viewport));
         self.styles.borrow_mut().insert(node.id(), Rc::clone(&style));
         style
     }

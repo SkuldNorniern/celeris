@@ -100,10 +100,6 @@ pub struct Browser {
     dragging: bool,
     /// The `<select>` whose popup is open (its node id), until a choice is made.
     select_popup: Option<usize>,
-    /// Animations whose start was already reported: (element, animation-name).
-    motion_animations: std::collections::HashSet<(usize, String)>,
-    /// The transition-tracked property values of each element at the last layout.
-    motion_transitions: std::collections::HashMap<usize, Vec<(String, Option<String>)>>,
     /// How many frames this browser's document is nested in.
     frame_depth: u32,
     /// The embedder's text measurer, handed on to child frames.
@@ -363,8 +359,6 @@ impl Browser {
             pressing: None,
             dragging: false,
             select_popup: None,
-            motion_animations: std::collections::HashSet::new(),
-            motion_transitions: std::collections::HashMap::new(),
             frame_depth: 0,
             measure: None,
             import_tx,
@@ -451,98 +445,14 @@ impl Browser {
         Some(list)
     }
 
-    /// Reports the page's motion as events, with the end state already applied: an animation fires
-    /// `animationstart` and, after its duration times its iterations, `animationend` (none when it
-    /// repeats forever). A property that changed since the last layout, on an element with a
-    /// `transition`, fires `transitionend` after the transition's duration. The events are timers in
-    /// the page, so `pump` delivers them.
+    /// Tells the page of the animations and transitions that started, went on or ended. The events
+    /// are timers in the page, so `pump` delivers them.
     fn schedule_motion_events(&mut self) {
-        const TRANSITIONED: &[&str] = &[
-            "opacity", "transform", "background-color", "color", "width", "height", "top", "left", "right", "bottom",
-            "margin-top", "margin-left", "padding-top", "padding-left", "visibility", "border-color", "box-shadow", "font-size",
-        ];
-        const TIMING: &[&str] = &[
-            "ease", "linear", "ease-in", "ease-out", "ease-in-out", "step-start", "step-end", "normal", "reverse",
-            "alternate", "alternate-reverse", "forwards", "backwards", "both", "none", "running", "paused", "initial",
-        ];
-        // A time token in milliseconds (`0.3s`, `300ms`).
-        fn time_ms(token: &str) -> Option<f32> {
-            let token = token.to_ascii_lowercase();
-            if let Some(ms) = token.strip_suffix("ms") {
-                ms.parse().ok()
-            } else {
-                token.strip_suffix('s')?.parse::<f32>().ok().map(|s| s * 1000.0)
-            }
-        }
-        // The items of a comma list, each as its whitespace-separated tokens.
-        fn items(text: &str) -> Vec<Vec<String>> {
-            text.split(',').map(|item| item.split_whitespace().map(str::to_string).collect()).collect()
-        }
-        // Each animation of an element: (name, duration ms, iteration count, or None when infinite).
-        fn animations(text: &str) -> Vec<(String, f32, Option<f32>)> {
-            items(text)
-                .into_iter()
-                .filter_map(|tokens| {
-                    let name = tokens.iter().find(|t| time_ms(t).is_none() && !TIMING.contains(&t.as_str()) && t.parse::<f32>().is_err() && t.as_str() != "infinite")?.clone();
-                    let duration = tokens.iter().find_map(|t| time_ms(t)).unwrap_or(0.0);
-                    let repeats = if tokens.iter().any(|t| t == "infinite") { None } else { Some(tokens.iter().find_map(|t| t.parse::<f32>().ok()).unwrap_or(1.0)) };
-                    Some((name, duration, repeats))
-                })
-                .collect()
-        }
-        // Each transition of an element: (property, duration ms).
-        fn transitions(text: &str) -> Vec<(String, f32)> {
-            items(text)
-                .into_iter()
-                .map(|tokens| {
-                    let property = tokens.iter().find(|t| time_ms(t).is_none() && !TIMING.contains(&t.as_str())).cloned().unwrap_or_else(|| "all".into());
-                    (property, tokens.iter().find_map(|t| time_ms(t)).unwrap_or(0.0))
-                })
-                .collect()
-        }
         let Some(page) = self.page.as_ref() else { return };
-        let mut ids = Vec::new();
-        fn elements(node: &dom::Node, out: &mut Vec<usize>) {
-            for child in node.children().iter() {
-                if child.tag_name().is_some() {
-                    out.push(child.id());
-                }
-                elements(child, out);
-            }
-        }
-        elements(&page.root.borrow(), &mut ids);
-        let layout = &page.layout;
         let mut calls = String::new();
-        for id in ids {
-            if let Some(shorthand) = layout.computed_text(id, "animation") {
-                for (name, duration, repeats) in animations(&shorthand) {
-                    if self.motion_animations.insert((id, name.clone())) {
-                        calls.push_str(&format!("__celeris_schedule_event({id}, 'animationstart', {}, 0, '');", crate::indexed_db::json_string(&name)));
-                        if let Some(count) = repeats {
-                            calls.push_str(&format!("__celeris_schedule_event({id}, 'animationend', {}, {}, '');", crate::indexed_db::json_string(&name), (duration * count).max(0.0)));
-                        }
-                    }
-                }
-            }
-            let Some(shorthand) = layout.computed_text(id, "transition") else { continue };
-            let tracked = transitions(&shorthand);
-            if tracked.iter().all(|(_, duration)| *duration <= 0.0) {
-                continue;
-            }
-            let snapshot: Vec<(String, Option<String>)> = TRANSITIONED.iter().map(|p| (p.to_string(), layout.computed_text(id, p))).collect();
-            if let Some(previous) = self.motion_transitions.get(&id) {
-                for (property, value) in &snapshot {
-                    let old = previous.iter().find(|(p, _)| p == property).and_then(|(_, v)| v.as_ref());
-                    let changed = old != value.as_ref();
-                    if !changed {
-                        continue;
-                    }
-                    if let Some((_, duration)) = tracked.iter().find(|(p, _)| p == "all" || p == property) {
-                        calls.push_str(&format!("__celeris_schedule_event({id}, 'transitionend', '', {duration}, {});", crate::indexed_db::json_string(property)));
-                    }
-                }
-            }
-            self.motion_transitions.insert(id, snapshot);
+        for event in page.layout.take_motion_events() {
+            let name = crate::indexed_db::json_string(&event.name);
+            calls.push_str(&format!("__celeris_schedule_event({}, '{}', {name}, {}, '{}');", event.node, event.kind, event.elapsed, event.pseudo));
         }
         if !calls.is_empty() {
             self.script.run_host_call(&calls);
@@ -751,6 +661,14 @@ impl Browser {
             crate::script::profile::record(crate::script::profile::PUMP, pumping.elapsed());
         }
         ran |= self.tell_layout();
+        if self.page.as_ref().is_some_and(|page| page.layout.tick_motion()) {
+            // Taken here and not at the next paint, so a page out of sight hears of its ends too.
+            if let Some(page) = self.page.as_ref() {
+                page.layout.relayout();
+            }
+            self.schedule_motion_events();
+            ran = true;
+        }
         self.take_script_form_requests();
         if self.page.as_ref().is_some_and(|page| page.images.scan_due || !page.layout.image_changes.borrow().is_empty()) {
             self.scan_images(false);
@@ -5034,7 +4952,7 @@ window.__log = log;
 
     #[tokio::test]
     async fn animations_and_transitions_report_their_end_events() {
-        let html = r##"<html><body><div id="a" style="animation: fade 0.05s; transition: opacity 0.05s">x</div><div id="t" style="transition: opacity 0.05s">y</div><script>
+        let html = r##"<html><head><style>@keyframes fade { from { opacity: 0 } }</style></head><body><div id="a" style="animation: fade 0.05s; transition: opacity 0.05s">x</div><div id="t" style="transition: opacity 0.05s">y</div><script>
             var log = [];
             document.getElementById('a').addEventListener('animationstart', function (e) { log.push('start ' + e.animationName); });
             document.getElementById('a').addEventListener('animationend', function (e) { log.push('end ' + e.animationName); });

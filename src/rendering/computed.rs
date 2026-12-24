@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::Color;
+use super::animation::{self, Animations, Direction, Easing, Transitions};
 use super::background::{Extent, Fit, Layers, Line, Picture, Shadow, Size, Stop};
 use crate::css::{Declaration, Unit, Value};
 use crate::dom::Node;
@@ -444,6 +445,8 @@ pub struct Style {
     pub line_dots: LineDots,
     pub uppercase: Option<bool>,
     pub vars: Rc<Vars>,
+    pub animations: Option<Rc<Animations>>,
+    pub transitions: Option<Rc<Transitions>>,
     // Flex.
     pub column: bool,
     pub reverse: bool,
@@ -592,6 +595,8 @@ impl Style {
             line_clamp: None,
             uppercase: None,
             vars: Rc::default(),
+            animations: None,
+            transitions: None,
             column: false,
             reverse: false,
             wrap: false,
@@ -753,6 +758,9 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
     if style.display == Display::Inline && !parent.display.is_flex() && !parent.display.is_grid() && !style.float && !style.is_out_of_flow() {
         style.holds = 0;
     }
+    if style.animations.as_ref().is_some_and(|lists| lists.names.iter().all(|name| name.eq_ignore_ascii_case("none"))) {
+        style.animations = None;
+    }
     // A clamped box shows its first lines, whatever flexible box it was declared as.
     if style.line_clamp.is_some() && style.column {
         style.display = match style.display {
@@ -809,6 +817,116 @@ fn clip_shape(value: &Value, font: f32, viewport: Viewport) -> Option<ClipShape>
         }
         _ => None,
     }
+}
+
+/// Puts one more declaration over a computed style.
+pub(super) fn apply_one(declaration: &Declaration, style: &mut Style, parent: &Style, viewport: Viewport) {
+    let value = substitute(&declaration.value, &style.vars, 0);
+    apply(&declaration.property.to_ascii_lowercase(), &value, style, parent, viewport);
+}
+
+pub(super) fn easing(value: &Value) -> Option<Easing> {
+    match value {
+        Value::Keyword(word) => Easing::named(&word.to_ascii_lowercase()),
+        Value::Function(name, args) => {
+            let numbers: Vec<f32> = args.iter().flat_map(parts).filter_map(number).collect();
+            match (name.to_ascii_lowercase().as_str(), numbers.as_slice()) {
+                ("cubic-bezier", [x1, y1, x2, y2]) => Some(Easing::Cubic(x1.clamp(0.0, 1.0), *y1, x2.clamp(0.0, 1.0), *y2)),
+                ("steps", [count, ..]) => {
+                    let at_start = args.iter().flat_map(parts).filter_map(keyword).any(|word| word == "start" || word == "jump-start");
+                    Some(Easing::Steps(count.max(1.0) as u32, at_start))
+                }
+                ("linear", _) => Some(Easing::Linear),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The `animation` and `transition` properties.
+fn apply_motion(property: &str, value: &Value, style: &mut Style) {
+    let groups = comma_groups(value);
+    let word = |group: &Vec<&Value>| group.first().and_then(|value| keyword(value));
+    let direction = |word: &str| match word {
+        "normal" => Some(Direction::Normal),
+        "reverse" => Some(Direction::Reverse),
+        "alternate" => Some(Direction::Alternate),
+        "alternate-reverse" => Some(Direction::AlternateReverse),
+        _ => None,
+    };
+    let fill = |word: &str| match word {
+        "forwards" => Some((false, true)),
+        "backwards" => Some((true, false)),
+        "both" => Some((true, true)),
+        _ => None,
+    };
+    let count = |value: &Value| if keyword(value).as_deref() == Some("infinite") { Some(f32::INFINITY) } else { number(value) };
+    let times = || groups.iter().filter_map(|group| group.first().and_then(|value| animation::time(value))).collect::<Vec<f32>>();
+    let easings = || groups.iter().filter_map(|group| group.first().and_then(|value| easing(value))).collect::<Vec<Easing>>();
+    let name = |value: &Value| match value {
+        Value::Keyword(word) | Value::String(word) => Some(word.clone()),
+        _ => None,
+    };
+    if let Some(part) = property.strip_prefix("transition") {
+        let mut lists = style.transitions.as_deref().cloned().unwrap_or_default();
+        match part {
+            "" => {
+                lists = Transitions::default();
+                for group in &groups {
+                    let mut times = group.iter().filter_map(|value| animation::time(value));
+                    lists.durations.push(times.next().unwrap_or(0.0));
+                    lists.delays.push(times.next().unwrap_or(0.0));
+                    lists.easings.push(group.iter().find_map(|value| easing(value)).unwrap_or(Easing::EASE));
+                    let target = group.iter().filter(|value| animation::time(value).is_none() && easing(value).is_none()).find_map(|value| keyword(value)).filter(|word| word != "allow-discrete" && word != "normal");
+                    lists.properties.push(target.unwrap_or_else(|| "all".into()));
+                }
+            }
+            "-property" => lists.properties = groups.iter().filter_map(word).collect(),
+            "-duration" => lists.durations = times(),
+            "-delay" => lists.delays = times(),
+            "-timing-function" => lists.easings = easings(),
+            _ => return,
+        }
+        if lists.properties.is_empty() {
+            lists.properties.push("all".into());
+        }
+        let runs = lists.durations.iter().chain(&lists.delays).any(|time| *time > 0.0) && lists.properties != ["none"];
+        style.transitions = (runs || part != "" && part != "-property").then(|| Rc::new(lists));
+        return;
+    }
+    let mut lists = style.animations.as_deref().cloned().unwrap_or_default();
+    match property.trim_start_matches("animation") {
+        "" => {
+            lists = Animations::default();
+            for group in &groups {
+                let mut times = group.iter().filter_map(|value| animation::time(value));
+                lists.durations.push(times.next().unwrap_or(0.0));
+                lists.delays.push(times.next().unwrap_or(0.0));
+                lists.easings.push(group.iter().find_map(|value| easing(value)).unwrap_or(Easing::EASE));
+                lists.counts.push(group.iter().find_map(|value| count(value)).unwrap_or(1.0));
+                let words: Vec<String> = group.iter().filter_map(|value| keyword(value)).collect();
+                lists.directions.push(words.iter().find_map(|word| direction(word)).unwrap_or(Direction::Normal));
+                lists.fills.push(words.iter().find_map(|word| fill(word)).unwrap_or((false, false)));
+                lists.paused.push(words.iter().any(|word| word == "paused"));
+                let known = |value: &&&Value| {
+                    animation::time(value).is_some() || easing(value).is_some() || count(value).is_some()
+                        || keyword(value).is_some_and(|word| direction(&word).is_some() || fill(&word).is_some() || matches!(word.as_str(), "none" | "running" | "paused"))
+                };
+                lists.names.push(group.iter().filter(|value| !known(value)).find_map(|value| name(value)).unwrap_or_else(|| "none".into()));
+            }
+        }
+        "-name" => lists.names = groups.iter().filter_map(|group| group.first().and_then(|value| name(value))).collect(),
+        "-duration" => lists.durations = times(),
+        "-delay" => lists.delays = times(),
+        "-timing-function" => lists.easings = easings(),
+        "-iteration-count" => lists.counts = groups.iter().filter_map(|group| group.first().and_then(|value| count(value))).collect(),
+        "-direction" => lists.directions = groups.iter().filter_map(word).filter_map(|word| direction(&word)).collect(),
+        "-fill-mode" => lists.fills = groups.iter().filter_map(word).map(|word| fill(&word).unwrap_or((false, false))).collect(),
+        "-play-state" => lists.paused = groups.iter().filter_map(word).map(|word| word == "paused").collect(),
+        _ => return,
+    }
+    style.animations = Some(Rc::new(lists));
 }
 
 /// The style of a list item's marker: the item's own with the `::marker` declarations over it.
@@ -2362,6 +2480,9 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
         "transform" => {
             style.translate = transform_translation(value, font, viewport);
             style.transform_ops = transform_ops(value, font, viewport);
+        }
+        _ if matches!(property.strip_prefix("-webkit-").unwrap_or(property).split('-').next(), Some("animation" | "transition")) => {
+            apply_motion(property.strip_prefix("-webkit-").unwrap_or(property), value, style);
         }
         "transform-origin" => style.transform_origin = transform_origin(value, font, viewport),
         "translate" => {

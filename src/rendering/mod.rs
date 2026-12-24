@@ -4,6 +4,7 @@ use std::error::Error;
 
 pub mod linebreak;
 pub mod transform;
+pub(crate) mod animation;
 mod background;
 pub mod computed;
 pub mod flow;
@@ -421,7 +422,7 @@ impl Renderer {
         frames: &flow::Frames,
     ) -> DisplayList {
         let viewport = (self.layout_engine.viewport_width(), self.layout_engine.viewport_height());
-        layout_page(root, styles, images, frames, self.layout_engine.measure(), viewport, false, &HashMap::new(), &mut HashMap::new()).0
+        layout_page(root, styles, images, frames, self.layout_engine.measure(), viewport, false, &HashMap::new(), &mut HashMap::new(), None).0
     }
 
     /// The text measure layout uses, shared so a layout service can lay out with it too.
@@ -483,6 +484,7 @@ pub fn layout_page(
     dark: bool,
     scrolls: &HashMap<usize, f32>,
     sizes: &mut HashMap<usize, crate::css::container::ContainerBox>,
+    known: Option<crate::css::style::Cascade>,
 ) -> (DisplayList, crate::css::style::Cascade) {
     let viewport = computed::Viewport { width: width as f32, height: height as f32 };
     let media = crate::css::style::Media { width: viewport.width, height: viewport.height, dark };
@@ -497,7 +499,7 @@ pub fn layout_page(
         cascade
     };
     let place = |cascade: &crate::css::style::Cascade| flow::layout(root, cascade, measure, viewport, images, frames, scrolls);
-    let mut cascade = style(sizes);
+    let mut cascade = known.unwrap_or_else(|| style(sizes));
     let mut list = place(&cascade);
     // Container queries: a layout gives each query container its size, which can change which
     // `@container` rules apply, so the page is laid out again until its styles settle.
@@ -578,6 +580,13 @@ pub struct LayoutService {
     resolved: std::cell::RefCell<HashMap<usize, resolved::Resolved>>,
     /// The query container sizes of the last layout, which a restyle reuses.
     container_sizes: std::cell::RefCell<HashMap<usize, crate::css::container::ContainerBox>>,
+    motion: std::cell::RefCell<animation::Motion>,
+    /// An animation has something new to show.
+    motion_due: std::cell::Cell<bool>,
+    /// When the next step of an animation may be laid out, in milliseconds since `started`.
+    motion_next: std::cell::Cell<f64>,
+    motion_told: std::cell::Cell<f64>,
+    started: std::time::Instant,
 }
 
 /// One of the page's own stylesheets: the `<style>` or `<link>` element it
@@ -677,6 +686,11 @@ impl LayoutService {
             style_fresh: std::cell::Cell::new(false),
             resolved: Default::default(),
             container_sizes: std::cell::RefCell::new(HashMap::new()),
+            motion: Default::default(),
+            motion_due: Default::default(),
+            motion_next: Default::default(),
+            motion_told: Default::default(),
+            started: std::time::Instant::now(),
         })
     }
 
@@ -800,6 +814,45 @@ impl LayoutService {
         }
     }
 
+    /// Whether an animation has something new to show, so the page is due to be painted again.
+    /// Nothing out of sight counts until it starts or ends.
+    pub fn tick_motion(&self) -> bool {
+        if self.motion_due.get() {
+            return true;
+        }
+        let now = self.motion_now();
+        if self.dirty.get() || now < self.motion_next.get() {
+            return false;
+        }
+        let motion = self.motion.borrow();
+        let due = motion.wake.is_some_and(|at| at <= now) || motion.moving.iter().any(|node| self.near_view(crate::css::style::host_of(*node)));
+        self.motion_due.set(due);
+        due
+    }
+
+    /// Whether the page is waiting for an animation or transition.
+    pub fn has_motion(&self) -> bool {
+        let motion = self.motion.borrow();
+        !motion.moving.is_empty() || motion.wake.is_some()
+    }
+
+    pub(crate) fn take_motion_events(&self) -> Vec<animation::MotionEvent> {
+        std::mem::take(&mut self.motion.borrow_mut().events)
+    }
+
+    fn motion_now(&self) -> f64 {
+        self.started.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// Whether an element is on screen or up to a screen above or below it.
+    fn near_view(&self, node: usize) -> bool {
+        let index = self.element_index.borrow();
+        let Some([_, y, _, h]) = index.boxes.get(&node).or_else(|| index.inline.get(&node)) else { return true };
+        let height = self.viewport.get().1 as f32;
+        let top = self.scroll.get().1;
+        y + h >= top - height && *y <= top + 2.0 * height
+    }
+
     #[cfg(test)]
     pub(crate) fn is_dirty(&self) -> bool {
         self.dirty.get()
@@ -877,7 +930,7 @@ impl LayoutService {
     }
 
     pub fn current_list(&self) -> DisplayList {
-        if self.dirty.get() || self.current.borrow().is_none() {
+        if self.dirty.get() || self.motion_due.get() || self.current.borrow().is_none() {
             self.relayout();
         }
         self.current.borrow().clone().unwrap_or_else(DisplayList::new)
@@ -1029,9 +1082,18 @@ impl LayoutService {
 
     pub fn relayout(&self) {
         let started = crate::script::profile::enabled().then(std::time::Instant::now);
+        let laying = std::time::Instant::now();
+        let mut motion = std::mem::take(&mut *self.motion.borrow_mut());
+        motion.begin(self.motion_now(), self.styles.borrow().keyframes(&self.media()));
         let mut view = flow::FieldView { caret: self.field_caret.get(), scrolls: self.field_scrolls.borrow().clone() };
         let mut kept = std::mem::take(&mut *self.kept.borrow_mut());
-        flow::with_field_view(&mut view, || flow::with_kept(&mut kept, || self.relayout_now()));
+        flow::with_motion(&mut motion, || flow::with_field_view(&mut view, || flow::with_kept(&mut kept, || self.relayout_now())));
+        motion.end();
+        *self.motion.borrow_mut() = motion;
+        self.motion_due.set(false);
+        // A page that takes long to lay out moves in fewer steps, so it stays responsive.
+        let cost = laying.elapsed().as_secs_f64() * 1000.0;
+        self.motion_next.set(self.motion_now() + if cost < 25.0 { (15.0 - cost).max(cost) } else { cost * 8.0 });
         *self.kept.borrow_mut() = kept;
         *self.field_scrolls.borrow_mut() = view.scrolls;
         if let Some(started) = started {
@@ -1046,6 +1108,9 @@ impl LayoutService {
         let css_viewport = ((width as f32 / zoom).round() as u32, (height as f32 / zoom).round() as u32);
         // The last sizes of the query containers are most likely still right.
         let mut sizes = self.container_sizes.borrow().clone();
+        // When only an animation went on, the rules that apply are the same.
+        let only_motion = self.motion_due.get() && !self.dirty.get() && self.style_fresh.get() && self.current.borrow().is_some();
+        let known = only_motion.then(|| std::mem::take(&mut *self.cascade.borrow_mut()));
         let (list, cascade) = {
             let root = self.root.borrow();
             let styles = self.styles.borrow();
@@ -1054,7 +1119,7 @@ impl LayoutService {
             let measure = self.measure.borrow().clone();
             let scrolls = self.scrolls.borrow();
             computed::with_quirks(self.quirks.get(), || {
-                layout_page(&root, &styles, &images, &frames, measure.as_ref(), css_viewport, self.dark.get(), &scrolls, &mut sizes)
+                layout_page(&root, &styles, &images, &frames, measure.as_ref(), css_viewport, self.dark.get(), &scrolls, &mut sizes, known)
             })
         };
         let after = crate::script::profile::enabled().then(std::time::Instant::now);
@@ -1074,7 +1139,12 @@ impl LayoutService {
         list.place_pins(self.scroll.get(), height as f32, &mut index);
         *self.element_index.borrow_mut() = index;
         *self.edges.borrow_mut() = std::mem::take(&mut list.edges);
-        self.layouts.set(self.layouts.get() + 1);
+        // The page's observers hear of an animation's steps now and then only.
+        let now = self.motion_now();
+        if !only_motion || now - self.motion_told.get() > 100.0 {
+            self.motion_told.set(now);
+            self.layouts.set(self.layouts.get() + 1);
+        }
         *self.current.borrow_mut() = Some(list);
         *self.cascade.borrow_mut() = cascade;
         self.resolved.borrow_mut().clear();

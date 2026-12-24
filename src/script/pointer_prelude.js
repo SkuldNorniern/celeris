@@ -588,15 +588,15 @@
   // in __celeris_form_request (the form's node id) and clears it.
   window.__celeris_form_request = 0;
   // Motion events the host schedules (animationstart/end, transitionend): fired after `delay` ms.
-  window.__celeris_schedule_event = function (node, type, name, delay, property) {
+  window.__celeris_schedule_event = function (node, type, name, elapsed, pseudo) {
     setTimeout(function () {
       var target = document.__celeris_wrap(node);
       if (!target) return;
       var event = type.indexOf('animation') === 0
-        ? new AnimationEvent(type, { bubbles: true, animationName: name })
-        : new TransitionEvent(type, { bubbles: true, propertyName: property });
+        ? new AnimationEvent(type, { bubbles: true, animationName: name, elapsedTime: elapsed, pseudoElement: pseudo })
+        : new TransitionEvent(type, { bubbles: true, propertyName: name, elapsedTime: elapsed, pseudoElement: pseudo });
       target.dispatchEvent(event);
-    }, delay);
+    }, 0);
   };
   // The host focuses a control (the first invalid one, on a native submit).
   window.__celeris_focus_node = function (node) {

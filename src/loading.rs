@@ -169,8 +169,6 @@ impl Browser {
 
     /// Makes the loading document the page that is shown and used.
     pub(crate) fn show_page(&mut self, loading: &Loading) {
-        self.motion_animations.clear();
-        self.motion_transitions.clear();
         self.page = Some(Page {
             root: Rc::clone(&loading.root),
             base_url: loading.base_url.clone(),

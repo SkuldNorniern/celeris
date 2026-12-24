@@ -4,6 +4,7 @@ use std::sync::Arc;
 use super::selector::{Selector, SelectorComponent};
 use super::container::{ContainerBox, ContainerCondition, holds as container_query_holds};
 use super::{Declaration, Rule, StyleSheet};
+use crate::rendering::animation::Keyframes;
 use crate::dom::{Node, NodeType};
 
 pub struct StyleEngine {
@@ -199,6 +200,7 @@ struct RuleIndex {
     extra: Vec<(Selector, Declaration)>,
     /// Each `@media` condition met, once, and whether it held.
     media: Vec<(String, bool)>,
+    keyframes: Arc<HashMap<String, Keyframes>>,
 }
 
 /// What an element is matched against: the index, the sheet's style rules by number, and the
@@ -516,6 +518,11 @@ fn walk_rules(rules: &mut dyn Iterator<Item = &Rule>, walk: &mut Walk<'_>, layer
                     walk.layers.position(&full);
                 }
             }
+            Rule::AtRule(super::AtRule::Keyframes { name, keyframes }) => {
+                if let Some(all) = Arc::get_mut(&mut walk.index.keyframes) {
+                    all.insert(name.clone(), crate::rendering::animation::keyframes(keyframes));
+                }
+            }
             _ => {}
         }
     }
@@ -735,6 +742,11 @@ impl StyleEngine {
         self.lists.borrow_mut().clear();
         *self.index.borrow_mut() = Some((*media, std::rc::Rc::clone(&index)));
         index
+    }
+
+    /// The `@keyframes` rules that apply for `media`, by name.
+    pub(crate) fn keyframes(&self, media: &Media) -> Arc<HashMap<String, Keyframes>> {
+        Arc::clone(&self.index(media).keyframes)
     }
 
     fn cascade_with(&self, root: &Node, media: &Media, parallel: bool, sizes: &HashMap<usize, ContainerBox>) -> Cascade {
