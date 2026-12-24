@@ -3,6 +3,7 @@
 //! from the parent's computed style (not from re-applied declarations, so
 //! `font-size: 2em` does not compound down the tree).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -272,7 +273,65 @@ pub enum LineHeight {
     Px(f32),
 }
 
-#[derive(Clone, Debug)]
+/// The custom properties an element sees: its own over the ones it inherits.
+#[derive(Clone, Debug, Default)]
+pub struct Vars {
+    /// `None`: invalid here, whatever is inherited.
+    own: HashMap<String, Option<Value>>,
+    up: Option<Rc<Vars>>,
+    depth: u8,
+}
+
+impl Vars {
+    fn under(up: &Rc<Vars>) -> Self {
+        if up.own.is_empty() && up.up.is_none() {
+            return Self::default();
+        }
+        if up.depth < 12 {
+            return Self { own: HashMap::new(), up: Some(Rc::clone(up)), depth: up.depth + 1 };
+        }
+        // Deep trees start over with one table, so a lookup stays short.
+        let mut own = HashMap::new();
+        let mut level = Some(up);
+        while let Some(vars) = level {
+            for (name, value) in &vars.own {
+                if !own.contains_key(name) {
+                    own.insert(name.clone(), value.clone());
+                }
+            }
+            level = vars.up.as_ref();
+        }
+        own.retain(|_, value| value.is_some());
+        Self { own, up: None, depth: 0 }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        let mut vars = self;
+        loop {
+            if let Some(value) = vars.own.get(name) {
+                return value.as_ref();
+            }
+            vars = vars.up.as_deref()?;
+        }
+    }
+
+    fn set(&mut self, name: &str, value: Option<Value>) {
+        self.own.insert(name.to_string(), value);
+    }
+}
+
+impl PartialEq for Vars {
+    fn eq(&self, other: &Self) -> bool {
+        let same_up = match (&self.up, &other.up) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        same_up && self.own == other.own
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Style {
     /// Names this style: two styles with the same stamp are the same (0: made by layout itself).
     pub stamp: u64,
@@ -384,7 +443,7 @@ pub struct Style {
     pub line_color: Option<Color>,
     pub line_dots: LineDots,
     pub uppercase: Option<bool>,
-    pub vars: Rc<HashMap<String, Value>>,
+    pub vars: Rc<Vars>,
     // Flex.
     pub column: bool,
     pub reverse: bool,
@@ -532,7 +591,7 @@ impl Style {
             ellipsis: false,
             line_clamp: None,
             uppercase: None,
-            vars: Rc::new(HashMap::new()),
+            vars: Rc::default(),
             column: false,
             reverse: false,
             wrap: false,
@@ -647,19 +706,19 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
     // Custom properties first: they may be used by any other declaration.
     let custom: Vec<&Declaration> = own.iter().filter(|d| d.property.starts_with("--")).collect();
     if !custom.is_empty() {
-        let mut vars = (*style.vars).clone();
+        let mut vars = Vars::under(&style.vars);
         for declaration in &custom {
             // `initial` is the guaranteed-invalid value: references to the property use their fallback.
             if matches!(&declaration.value, Value::Keyword(k) if k.eq_ignore_ascii_case("initial")) {
-                vars.remove(&declaration.property);
+                vars.set(&declaration.property, None);
             } else {
-                vars.insert(declaration.property.clone(), declaration.value.clone());
+                vars.set(&declaration.property, Some(declaration.value.clone()));
             }
         }
         // A property that refers to itself, directly or through others, is invalid.
         let looped: Vec<&String> = custom.iter().map(|d| &d.property).filter(|name| refers_to(vars.get(*name), name, &vars, 0)).collect();
         for name in looped {
-            vars.remove(name);
+            vars.set(name, None);
         }
         // References are resolved here, with this element's values, and inherited resolved.
         let resolved: Vec<(String, Value)> = custom
@@ -667,10 +726,7 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
             .filter_map(|d| vars.get(&d.property).filter(|v| has_reference(v)).map(|v| (d.property.clone(), substitute(v, &vars, 0))))
             .collect();
         for (name, value) in resolved {
-            match value {
-                Value::None => vars.remove(&name),
-                value => vars.insert(name, value),
-            };
+            vars.set(&name, Some(value).filter(|value| !matches!(value, Value::None)));
         }
         style.vars = Rc::new(vars);
     }
@@ -681,8 +737,13 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
             if declaration.property.starts_with("--") || is_font(&declaration.property) != first {
                 continue;
             }
-            let value = substitute(&declaration.value, &style.vars, 0);
-            apply(&declaration.property.to_ascii_lowercase(), &value, &mut style, parent, viewport);
+            let property = if declaration.property.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(declaration.property.to_ascii_lowercase()) } else { Cow::Borrowed(declaration.property.as_str()) };
+            // A plain value has nothing to replace.
+            let value = match &declaration.value {
+                plain @ (Value::Keyword(_) | Value::Length(..) | Value::Color(_) | Value::String(_) | Value::None) => Cow::Borrowed(plain),
+                value => Cow::Owned(substitute(value, &style.vars, 0)),
+            };
+            apply(&property, &value, &mut style, parent, viewport);
         }
     }
     if node.get_attribute("hidden").is_some() && !own.iter().any(|d| d.property.eq_ignore_ascii_case("display")) {
@@ -1279,7 +1340,7 @@ fn has_reference(value: &Value) -> bool {
 }
 
 /// Whether `value` leads back to the custom property `target` through `var()` references.
-fn refers_to(value: Option<&Value>, target: &str, vars: &HashMap<String, Value>, depth: u8) -> bool {
+fn refers_to(value: Option<&Value>, target: &str, vars: &Vars, depth: u8) -> bool {
     let Some(value) = value.filter(|_| depth < 32) else { return false };
     let through = |name: &str| name == target || refers_to(vars.get(name), target, vars, depth + 1);
     match value {
@@ -1293,7 +1354,7 @@ fn refers_to(value: Option<&Value>, target: &str, vars: &HashMap<String, Value>,
 }
 
 /// Replaces `var(--x)` references, depth-limited against cycles.
-pub(super) fn substitute(value: &Value, vars: &HashMap<String, Value>, depth: u8) -> Value {
+pub(super) fn substitute(value: &Value, vars: &Vars, depth: u8) -> Value {
     if depth > 8 {
         return value.clone();
     }

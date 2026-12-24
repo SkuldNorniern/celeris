@@ -87,7 +87,7 @@ struct KeptStyle {
 impl KeptStyle {
     fn fits(&self, own: Option<&Arc<Vec<crate::css::rules::Declaration>>>, attributes: u64, parent: u64) -> bool {
         let same = match (&self.own, own) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
             (None, None) => true,
             _ => false,
         };
@@ -1050,11 +1050,22 @@ impl<'a> Context<'a> {
             style.background = None;
         }
         style.font_line = self.font_line(&style, parent);
-        style.stamp = STAMP.with(|stamp| {
-            stamp.set(stamp.get() + 1);
-            stamp.get()
+        // One that comes out as it was before stays the same style, so what inherits from it does too.
+        let before = KEPT.with(|kept| kept.borrow().styles.get(&node.id()).map(|kept| Rc::clone(&kept.style)));
+        let same = before.filter(|before| {
+            if !Rc::ptr_eq(&style.vars, &before.vars) && style.vars == before.vars {
+                style.vars = Rc::clone(&before.vars);
+            }
+            style.stamp = before.stamp;
+            style == **before
         });
-        let style = Rc::new(style);
+        let style = same.unwrap_or_else(|| {
+            style.stamp = STAMP.with(|stamp| {
+                stamp.set(stamp.get() + 1);
+                stamp.get()
+            });
+            Rc::new(style)
+        });
         KEPT.with(|kept| {
             let entry = KeptStyle { own: list.cloned(), attributes, parent: parent.stamp, style: Rc::clone(&style) };
             kept.borrow_mut().styles.insert(node.id(), entry);
