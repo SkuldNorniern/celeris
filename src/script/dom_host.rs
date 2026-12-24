@@ -822,7 +822,7 @@ impl DocumentHost {
 
     /// Frees what neither scripts nor the document can reach: script values, and
     /// the trees outside the document that no script holds a node of.
-    pub(super) fn collect(&self, realm: &mut Realm) -> GcStats {
+    pub(super) fn collect(&self, heap: &mut Heap) -> GcStats {
         /// A detached tree: it lives as a whole, once any of its objects does.
         struct Tree {
             root: usize,
@@ -876,7 +876,7 @@ impl DocumentHost {
         }
         // Everything whose object did not survive is forgotten while the marks are at hand.
         let mut object_lives: Vec<usize> = Vec::new();
-        let stats = realm.collect(&mut |marks| {
+        let stats = heap.collect(&mut |marks| {
             let mut found = std::mem::take(&mut held);
             for tree in trees.iter_mut().filter(|tree| !tree.alive) {
                 if tree.objects.iter().any(|object| marks.is_live(object)) {

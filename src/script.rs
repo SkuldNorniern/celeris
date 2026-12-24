@@ -476,6 +476,13 @@ mod liora_engine {
             true
         }
 
+        fn collect(&self, heap: &mut Heap) {
+            match &self.document {
+                Some(document) => document.collect(heap),
+                None => heap.collect(&mut |_| Vec::new()),
+            };
+        }
+
         fn call(&self, binding: u32, this: &Value, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
             // A host call can re-enter the script engine (a listener, a timer), so it may nest.
             crate::stack::grow(|| self.call_binding(binding, this, args, heap))
@@ -551,6 +558,14 @@ mod liora_engine {
                     document: self.document.clone(),
                     imports: Rc::clone(&self.imports),
                 };
+                // Reporting one runs scripts, and they may collect what the others name.
+                let mut held = Vec::new();
+                for event in &events {
+                    match event {
+                        liora::runtime::RejectionEvent::Unhandled { promise, reason } => held.extend([self.realm.root(promise), self.realm.root(reason)]),
+                        liora::runtime::RejectionEvent::Handled { promise } => held.push(self.realm.root(promise)),
+                    }
+                }
                 for event in events {
                     let (promise, reason, handled) = match event {
                         liora::runtime::RejectionEvent::Unhandled { promise, reason } => (promise, reason, false),
@@ -562,6 +577,9 @@ mod liora_engine {
                     if let Err(e) = self.realm.run_script(&host, &source) {
                         log::warn!(target: "javascript", "rejection dispatch failed: {}", plain(&e.to_string()));
                     }
+                }
+                for root in held {
+                    self.realm.unroot(root);
                 }
             }
         }
@@ -751,7 +769,7 @@ mod liora_engine {
         }
         let started = std::time::Instant::now();
         let stats = match self.document.clone() {
-            Some(document) => document.collect(&mut self.realm),
+            Some(document) => document.collect(self.realm.heap_mut()),
             None => self.realm.collect(&mut |_| Vec::new()),
         };
         self.settled_at = memory::private_bytes().unwrap_or(0);

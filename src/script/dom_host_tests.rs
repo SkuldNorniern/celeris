@@ -1728,3 +1728,22 @@ fn parsed_documents_own_their_nodes() {
         "t <title>t</title> 0 page", "svg null 1 image/svg+xml", "TypeError",
     ]);
 }
+
+#[test]
+fn page_objects_outlive_a_collection_in_the_middle_of_a_script() {
+    let (mut engine, _root, rx) = fixture();
+    engine
+        .run_script(
+            r#"
+            document.getElementById('target').marker = { kept: 1 };
+            var tree = document.createElement('div');
+            tree.appendChild(document.createElement('b')).marker = { kept: 2 };
+            var text = 0;
+            for (var i = 0; i < 200000; i++) { var node = { list: [i, { i: i }] }; text += node.list[1].i; }
+            console.log(document.getElementById('target').marker.kept, tree.firstChild.marker.kept, tree.firstChild.tagName, text);
+            "#,
+            "long.js",
+        )
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "1 2 B 19999900000");
+}
