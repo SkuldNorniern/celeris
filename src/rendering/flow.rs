@@ -444,14 +444,20 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
     let page_h = (frag.h + laid.margin[0] + laid.margin[2]).max(viewport.height);
     let html_positioned = style.position != Position::Static;
     let mut waiting: std::collections::VecDeque<_> = context.escaped(node, true, html_positioned).into();
+    let mut found = spots(&frag, waiting.make_contiguous());
     while let Some((node, s)) = waiting.pop_front() {
-        let mut placed = context.layout_absolute(node, &s, viewport.width, if s.position == Position::Fixed { viewport.height } else { page_h }, 0.0, 0.0);
+        let (at_x, at_y, lean) = found.get(&node.id()).map_or((0.0, 0.0, [0.0; 2]), |(x, y, lean)| (x + frag.x, y + frag.y, *lean));
+        let mut placed = context.layout_absolute(node, &s, viewport.width, if s.position == Position::Fixed { viewport.height } else { page_h }, at_x, at_y, lean);
         placed.x -= frag.x;
         placed.y -= frag.y;
         placed.fixed = s.position == Position::Fixed;
         frag.overlays.push(placed);
         // Fixed boxes inside this one had no style until it was laid out.
-        waiting.extend(context.escaped(node, true, true));
+        let inner = context.escaped(node, true, true);
+        if !inner.is_empty() {
+            found.extend(spots(&frag, &inner));
+            waiting.extend(inner);
+        }
     }
     profile::part(profile::PAINT, || flatten(&frag, 0.0, 0.0, &mut list));
     if canvas.is_some() || pictures.is_some() {
@@ -584,6 +590,43 @@ struct Frag {
     regions: Vec<(usize, [f32; 4])>,
     /// Text runs with their character boundaries, relative to this box.
     text_runs: Vec<crate::rendering::TextRun>,
+    /// Not a box: where the positioned element of this id would have been in the flow.
+    spot: Option<(usize, Lean)>,
+}
+
+/// How much of an absolute box's own width and height lies before the place it is put at:
+/// 0 starts there, a half is centred on it, 1 ends there.
+type Lean = [f32; 2];
+
+/// Finds where the elements in `wanted` would have been, relative to `frag`, which is at `(x, y)`.
+fn find_spots(frag: &Frag, x: f32, y: f32, wanted: &[usize], found: &mut HashMap<usize, (f32, f32, Lean)>) {
+    for child in frag.children.iter().chain(&frag.overlays) {
+        if found.len() == wanted.len() {
+            return;
+        }
+        match child.spot {
+            Some((id, lean)) if wanted.contains(&id) => {
+                found.insert(id, (x + child.x, y + child.y, lean));
+            }
+            Some(_) => {}
+            None => find_spots(child, x + child.x, y + child.y, wanted, found),
+        }
+    }
+}
+
+/// The spots of the boxes in `escaped` that have an axis without an inset.
+fn spots(frag: &Frag, escaped: &[(&Node, Rc<Style>)]) -> HashMap<usize, (f32, f32, Lean)> {
+    let wanted: Vec<usize> = escaped.iter().filter(|(_, s)| needs_spot(s)).map(|(node, _)| node.id()).collect();
+    let mut found = HashMap::new();
+    if !wanted.is_empty() {
+        find_spots(frag, 0.0, 0.0, &wanted, &mut found);
+    }
+    found
+}
+
+fn needs_spot(style: &Style) -> bool {
+    let auto = |a: usize, b: usize| style.inset[a].is_auto() && style.inset[b].is_auto();
+    auto(0, 2) || auto(1, 3)
 }
 
 #[derive(Clone)]
@@ -1442,10 +1485,15 @@ impl<'a> Context<'a> {
         if !sizing.measure && (style.position != Position::Static || style.holds != 0) {
             // Absolutely positioned descendants with insets belong to this box.
             let (pw, ph) = (frag.w - border[1] - border[3], frag.h - border[0] - border[2]);
-            for (child, s) in self.escaped(node, style.holds != 0, false) {
-                let mut placed = self.layout_absolute(child, &s, pw, ph, 0.0, 0.0);
+            let escaped = self.escaped(node, style.holds != 0, false);
+            let found = spots(&frag, &escaped);
+            for (child, s) in escaped {
+                // Its place in the flow has moved with the scroll already.
+                let scrolled = if s.position == Position::Fixed { 0.0 } else { scrolled };
+                let (at_x, at_y, lean) = found.get(&child.id()).map_or((0.0, 0.0, [0.0; 2]), |(x, y, lean)| (x - border[3], y - border[0] + scrolled, *lean));
+                let mut placed = self.layout_absolute(child, &s, pw, ph, at_x, at_y, lean);
                 placed.x += border[3];
-                placed.y += border[0] - if s.position == Position::Fixed { 0.0 } else { scrolled };
+                placed.y += border[0] - scrolled;
                 placed.contained = true;
                 frag.overlays.push(placed);
             }
@@ -1775,7 +1823,11 @@ impl<'a> Context<'a> {
                 continue;
             }
             if child_style.is_out_of_flow() {
-                if !escapes(&child_style) {
+                let after_text = run.iter().any(|(node, _)| !matches!(node.node_type(), NodeType::Text(t) if t.trim().is_empty()));
+                if after_text {
+                    // It has its place in the line, or under it.
+                    run.push((child, inherited));
+                } else {
                     absolutes.push((child, child_style, cursor + previous_margin));
                 }
                 continue;
@@ -1892,8 +1944,7 @@ impl<'a> Context<'a> {
 
         if !measure {
             for (child, child_style, static_y) in absolutes {
-                let laid = self.layout_absolute(child, &child_style, width, cursor, x, y + static_y);
-                frag.overlays.push(laid);
+                frag.overlays.push(self.absolute_in_flow(child, &child_style, (width, cursor), (x, y + static_y), [0.0; 2]));
             }
         }
         (cursor, extent, baseline)
@@ -1929,11 +1980,23 @@ impl<'a> Context<'a> {
 
     /// An absolutely positioned box, placed within its parent's padding box
     /// (`cb_w` x `cb_h`), or where it would have been when no inset is set.
-    fn layout_absolute(&self, node: &Node, style: &Style, cb_w: f32, cb_h: f32, static_x: f32, static_y: f32) -> Frag {
+    /// The absolute box itself when it stays in its place in the flow, or else a mark of that
+    /// place for its containing block.
+    fn absolute_in_flow(&self, node: &Node, style: &Style, room: (f32, f32), at: (f32, f32), lean: Lean) -> Frag {
+        if escapes(style) {
+            return Frag { x: at.0, y: at.1, spot: Some((node.id(), lean)), ..Frag::default() };
+        }
+        self.layout_absolute(node, style, room.0, room.1, at.0, at.1, lean)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_absolute(&self, node: &Node, style: &Style, cb_w: f32, cb_h: f32, static_x: f32, static_y: f32, lean: Lean) -> Frag {
         let saved = self.cb_height.replace(cb_h);
         let laid = self.layout_box(node, style, cb_w, cb_w, Sizing::fill(), false);
         self.cb_height.set(saved);
         let mut frag = laid.frag;
+        let static_x = static_x - lean[0] * (frag.w + laid.margin[1] + laid.margin[3]);
+        let static_y = static_y - lean[1] * (frag.h + laid.margin[0] + laid.margin[2]);
         let (l, r) = (definite(style.inset[3], cb_w), definite(style.inset[1], cb_w));
         let (t, b) = (definite(style.inset[0], cb_h), definite(style.inset[2], cb_h));
         frag.x = match (l, r) {
@@ -2301,7 +2364,7 @@ impl<'a> Context<'a> {
         }
         let mut atoms = self.split_overlong(atoms, width);
         if !atoms.iter().any(|a| matches!(a, Atom::Word { .. } | Atom::Box { .. } | Atom::Break { .. } | Atom::Edge { .. })) {
-            let children: Vec<Frag> = atoms.into_iter().filter_map(|a| if let Atom::Placed { frag } = a { Some(frag) } else { None }).collect();
+            let children: Vec<Frag> = atoms.into_iter().filter_map(|a| if let Atom::Placed { frag, .. } = a { Some(frag) } else { None }).collect();
             let lines = if children.is_empty() { Vec::new() } else { vec![Frag { children, ..Frag::default() }] };
             return (lines, 0.0, 0.0, None);
         }
@@ -2613,9 +2676,13 @@ impl<'a> Context<'a> {
                     }
                     frag.children.push(child);
                 }
-                Atom::Placed { frag: placed } => {
+                Atom::Placed { frag: placed, under } => {
                     let mut placed = placed.clone();
-                    placed.x += x;
+                    if *under {
+                        placed.y += frag.h;
+                    } else {
+                        placed.x += x;
+                    }
                     frag.overlays.push(placed);
                 }
                 _ => flush(&mut run, frag),
@@ -2639,8 +2706,9 @@ impl<'a> Context<'a> {
                 }
                 if style.is_out_of_flow() {
                     // Without insets it stays where it would have been in the line.
-                    if !escapes(&style) && !measure {
-                        out.push(Atom::Placed { frag: self.layout_absolute(node, &style, width, self.cb_height.get(), 0.0, 0.0) });
+                    if !measure {
+                        let frag = self.absolute_in_flow(node, &style, (width, self.cb_height.get()), (0.0, 0.0), [0.0; 2]);
+                        out.push(Atom::Placed { frag, under: !style.display.is_inline_level() });
                     }
                     return;
                 }
@@ -2776,9 +2844,7 @@ impl<'a> Context<'a> {
                         continue;
                     }
                     if s.is_out_of_flow() {
-                        if !escapes(&s) {
-                            absolutes.push((child, s));
-                        }
+                        absolutes.push((child, s));
                         continue;
                     }
                     items.push((child, s));
@@ -2797,8 +2863,22 @@ impl<'a> Context<'a> {
         };
         if !measure {
             for (child, s) in absolutes {
-                let laid = self.layout_absolute(child, &s, width, height.unwrap_or(result.0), x, y);
-                frag.overlays.push(laid);
+                // It is placed as if it were the only item.
+                let along = match style.justify {
+                    Justify::Center | Justify::SpaceAround | Justify::SpaceEvenly => 0.5,
+                    Justify::End => 1.0,
+                    _ => 0.0,
+                };
+                let along = if style.reverse && along != 0.5 { 1.0 - along } else { along };
+                let across = match s.align_self.unwrap_or(style.align_items) {
+                    Items::Center => 0.5,
+                    Items::End => 1.0,
+                    _ => 0.0,
+                };
+                let lean = if style.column { [across, along] } else { [along, across] };
+                let room = (width, height.unwrap_or(result.0));
+                let at = (x + room.0 * lean[0], y + room.1 * lean[1]);
+                frag.overlays.push(self.absolute_in_flow(child, &s, room, at, lean));
             }
         }
         result
@@ -2820,9 +2900,7 @@ impl<'a> Context<'a> {
                         continue;
                     }
                     if s.is_out_of_flow() {
-                        if !escapes(&s) {
-                            absolutes.push((child, s));
-                        }
+                        absolutes.push((child, s));
                         continue;
                     }
                     items.push((child, s));
@@ -3105,7 +3183,7 @@ impl<'a> Context<'a> {
         let content_h = (at - if rows.is_empty() { 0.0 } else { row_gap }).max(0.0);
 
         let mut baseline = None;
-        for (((_, s), mut l), &(row, col, row_span, _)) in items.iter().zip(laid).zip(&placed) {
+        for (((node, s), mut l), &(row, col, row_span, _)) in items.iter().zip(laid).zip(&placed) {
             let end = (row + row_span).min(rows.len());
             let area_h = rows[row..end].iter().sum::<f32>() + row_gap * (end.saturating_sub(row + 1)) as f32;
             let outer_h = l.frag.h + l.margin[0] + l.margin[2];
@@ -3116,9 +3194,7 @@ impl<'a> Context<'a> {
                     if !measure && s.height.is_auto() {
                         let stretched = area_h - l.margin[0] - l.margin[2];
                         if stretched > l.frag.h {
-                            l.frag.h = stretched;
-                            l.frag.decoration.clear();
-                            self.decorate(&mut l.frag, s);
+                            l = self.resized(node, s, style, l.frag.w, l, stretched);
                         }
                     }
                     0.0
@@ -3135,8 +3211,13 @@ impl<'a> Context<'a> {
         }
         if !measure {
             for (child, s) in absolutes {
-                let laid = self.layout_absolute(child, &s, width, height.unwrap_or(content_h), x, y);
-                frag.overlays.push(laid);
+                let across = match s.align_self.unwrap_or(style.align_items) {
+                    Items::Center => 0.5,
+                    Items::End => 1.0,
+                    _ => 0.0,
+                };
+                let room = (width, height.unwrap_or(content_h));
+                frag.overlays.push(self.absolute_in_flow(child, &s, room, (x, y + room.1 * across), [0.0, across]));
             }
         }
         (height.unwrap_or(content_h).max(if height.is_some() { 0.0 } else { content_h }), extent, baseline)
@@ -3176,7 +3257,7 @@ impl<'a> Context<'a> {
                 || style.overflow_hidden
                 || style.position != Position::Static
                 || style.clip_shape.is_some()
-                || node.is_element("button")
+                || matches!(tag(node).as_str(), "button" | "input" | "select" | "textarea")
                 || node.children().iter().any(|child| {
                     matches!(child.node_type(), NodeType::Element { .. })
                         && matches!(self.style(child, style).height, Len::Fixed { pct, .. } if pct != 0.0)
@@ -3343,12 +3424,25 @@ impl<'a> Context<'a> {
                 }
                 free = free.max(0.0);
             } else if free < 0.0 {
-                let total: f32 = line_items.iter().map(|i| i.shrink * i.base).sum();
-                if total > 0.0 {
-                    let overflow = -free;
-                    for (size, item) in sizes.iter_mut().zip(line_items) {
-                        *size = (*size - overflow * item.shrink * item.base / total).max(item.min);
+                // Shrink; what an item at its min-width cannot give up, the others do.
+                let mut frozen = vec![false; line_items.len()];
+                let mut overflow = -free;
+                loop {
+                    let total: f32 = line_items.iter().zip(&frozen).filter(|(_, f)| !**f).map(|(i, _)| i.shrink * i.base).sum();
+                    if total <= 0.0 {
+                        break;
                     }
+                    let mut stopped = None;
+                    for ((size, item), f) in sizes.iter_mut().zip(line_items).zip(frozen.iter_mut()).filter(|(_, f)| !**f) {
+                        *size = item.base - overflow * item.shrink * item.base / total;
+                        if *size < item.min {
+                            *size = item.min;
+                            *stopped.get_or_insert(0.0) += item.base - item.min;
+                            *f = true;
+                        }
+                    }
+                    let Some(stopped) = stopped else { break };
+                    overflow -= stopped;
                 }
                 free = 0.0;
             }
@@ -4035,7 +4129,8 @@ enum Atom {
     /// The start or end of an inline element's padding, border and margin.
     Edge { width: f32, owners: Vec<usize>, id: usize },
     /// An absolutely positioned box without insets, at its place in the line.
-    Placed { frag: Frag },
+    /// `under`: a block, which would have come below the line.
+    Placed { frag: Frag, under: bool },
 }
 
 struct Line {
@@ -4917,6 +5012,42 @@ mod tests {
         let (list, ids) = laid_out("<html><body><div id='a'></div></body></html>", "html{font-size:62.5%} #a{width:4rem;height:2.5rem}", 400.0);
         let a = list.element_boxes().iter().find(|(id, _)| *id == ids["a"]).unwrap().1;
         assert_eq!([a[2], a[3]], [40.0, 25.0]);
+    }
+
+    #[test]
+    fn what_a_flex_item_cannot_give_up_the_others_do() {
+        let html = "<html><body><div id='row'><div id='side'><i></i></div><div id='main'></div><div id='last'></div></div></body></html>";
+        let css = "body{margin:0} #row{display:flex;width:1000px} i{display:block;width:250px;height:10px} #side{width:250px} #main{width:1000px;min-width:0} #last{width:250px;min-width:100px}";
+        let (list, ids) = laid_out(html, css, 1000.0);
+        let at = |id: &str| list.element_boxes().iter().find(|(node, _)| *node == ids[id]).unwrap().1;
+        assert_eq!((at("side")[2], at("main")[2], at("last")[2]), (250.0, 600.0, 150.0));
+    }
+
+    #[test]
+    fn absolute_boxes_without_an_inset_stay_at_their_place() {
+        let html = "<html><body><div id='flex'><b id='a'></b><b id='b'></b></div><div id='pop'><p></p><button id='btn'></button><div id='menu'></div></div>\
+            <div id='scroller'><p></p><section><b id='c'></b></section></div><p></p><b id='page'></b></body></html>";
+        let css = "body{margin:0} p{margin:0;height:50px} b{position:absolute;display:block;width:10px;height:10px} #flex{display:flex;align-items:center;justify-content:center;position:relative;height:30px;width:100px} #b{left:4px}\
+            #pop{position:relative;padding:5px;line-height:20px;width:300px} button{border:0;padding:0;width:40px;height:20px;vertical-align:top} #menu{position:absolute;right:0;width:80px;height:10px}\
+            #scroller{position:relative;height:60px;border-top:2px solid} section{padding-top:3px} #c{right:0} #page{left:7px}";
+        let (list, ids) = laid_out(html, css, 400.0);
+        let at = |id: &str| list.element_boxes().iter().find(|(node, _)| *node == ids[id]).map(|b| [b.1[0], b.1[1]]).unwrap();
+        assert_eq!(at("a"), [45.0, 10.0]);
+        assert_eq!(at("b"), [4.0, 10.0]);
+        let bottom = at("btn")[1] + 20.0;
+        assert_eq!(at("btn"), [5.0, 85.0]);
+        assert_eq!(at("menu"), [230.0, bottom]);
+        assert_eq!(at("c"), [390.0, 110.0 + 2.0 + 50.0 + 3.0]);
+        assert_eq!(at("page"), [7.0, 110.0 + 62.0 + 50.0]);
+    }
+
+    #[test]
+    fn a_stretched_field_keeps_its_text_in_its_middle() {
+        let y = |css: &str| {
+            let items = render("<html><body><div><input placeholder='go'></div></body></html>", &format!("body{{margin:0}} input{{border:0;padding:0;font-size:14px}} div{{height:40px;{css}}}"), 400.0);
+            texts(&items).into_iter().find(|(text, _, _)| text == "go").unwrap().2
+        };
+        assert_eq!((y("display:flex"), y("display:grid;grid-template-rows:40px")), (13.0, 13.0));
     }
 
     #[test]
