@@ -5040,6 +5040,71 @@ window.__log = log;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_carries_its_body_however_it_is_wrapped() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                std::thread::spawn(move || {
+                    let mut got = Vec::new();
+                    let mut buffer = [0; 4096];
+                    while let Ok(n @ 1..) = stream.read(&mut buffer) {
+                        got.extend_from_slice(&buffer[..n]);
+                        let text = String::from_utf8_lossy(&got).to_string();
+                        let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                        let length = head.lines().filter_map(|l| l.split_once(": ")).find(|(n, _)| n.eq_ignore_ascii_case("content-length"));
+                        if body.len() < length.map_or(0, |(_, v)| v.trim().parse().unwrap()) {
+                            continue;
+                        }
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        return;
+                    }
+                });
+            }
+        });
+        let html = format!("<script>
+            var url = 'http://127.0.0.1:{port}/', bytes = new TextEncoder().encode('bytes');
+            function post(body) {{ return new Request(url, {{ method: 'POST', body: body }}); }}
+            function sent(name, promise) {{
+                return promise.then(function (r) {{ return r.text(); }}).then(function (t) {{ console.log(name + ' ' + t); }}, function (e) {{ console.log(name + ' ' + e.name); }});
+            }}
+            (async function () {{
+                var one = post(bytes);
+                await sent('wrapped', fetch(new Request(one)));
+                console.log(one.bodyUsed);
+                await sent('again', fetch(one));
+                var two = post('text'), three = two.clone();
+                await sent('first', fetch(two, {{ headers: {{ a: 'b' }} }}));
+                await sent('second', fetch(three));
+                await sent('own', fetch(post('old'), {{ body: 'new' }}));
+                await sent('stream', fetch(url, {{ method: 'POST', duplex: 'half', body: new Blob(['stream']).stream() }}));
+                console.log(await new Response(new Blob(['x', 'y']).stream()).text(), await post('buffer').arrayBuffer().then(function (b) {{ return b.byteLength; }}));
+                var r = new Response('both'), c = r.clone();
+                r.body;
+                console.log(await r.text(), await c.text(), r.headers.get('content-type'));
+                var read = await post(bytes).body.getReader().read();
+                console.log(read.value.length, 'done');
+            }})();
+        </script>");
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(&html, "http://example.test/page").await.unwrap();
+        let mut logs: Vec<String> = Vec::new();
+        for _ in 0..400 {
+            browser.pump();
+            logs.extend(rx.try_iter().map(|line| line.1));
+            if logs.iter().any(|l| l.ends_with("done")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(logs, ["wrapped bytes", "true", "again TypeError", "first text", "second text", "own new", "stream stream", "xy 6", "both both text/plain;charset=UTF-8", "5 done"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_page_reads_another_origins_file_only_with_its_leave() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();

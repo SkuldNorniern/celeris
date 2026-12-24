@@ -282,7 +282,7 @@
     }
     if (body instanceof FormData) return Promise.resolve(multipartBody(body));
     if (body instanceof Blob) return Promise.resolve({ bytes: body.__bytes, type: body.type || null });
-    if (bytesOf(body)) return Promise.resolve({ bytes: bytesOf(body), type: null });
+    if (bytesOf(body)) return Promise.resolve({ bytes: bytesOf(body).slice(), type: null });
     if (typeof body === 'object' && typeof body.getReader === 'function') {
       var reader = body.getReader();
       var parts = [];
@@ -331,26 +331,77 @@
     if (FORBIDDEN_METHODS.indexOf(method.toUpperCase()) >= 0) throw new TypeError("'" + method + "' HTTP method is unsupported.");
     this.method = method;
     this.headers = new Headers(init.headers !== undefined ? init.headers : source ? source.headers : undefined);
-    this.__body = init.body !== undefined ? init.body : null;
+    // Another request's body moves here unless this one names its own.
+    var moves = source !== null && init.body === undefined && source.__body !== undefined && source.__body !== null;
+    if (moves && source.bodyUsed) throw new TypeError('Cannot construct a Request with a Request object that has already been used.');
+    this.__body = init.body !== undefined ? init.body : moves ? source.__body : null;
     if ((method === 'GET' || method === 'HEAD') && this.__body !== null) {
       throw new TypeError('Request with GET/HEAD method cannot have body.');
     }
     this.mode = init.mode || (source && source.mode) || 'cors';
     this.credentials = init.credentials || (source && source.credentials) || 'same-origin';
     this.redirect = init.redirect || (source && source.redirect) || 'follow';
-    this.signal = init.signal || (source && source.signal) || null;
+    this.signal = init.signal || (source && source.signal) || new AbortController().signal;
+    this.cache = init.cache || (source && source.cache) || 'default';
+    this.integrity = init.integrity !== undefined ? String(init.integrity) : (source && source.integrity) || '';
+    this.keepalive = init.keepalive !== undefined ? !!init.keepalive : !!(source && source.keepalive);
+    this.referrer = init.referrer !== undefined ? String(init.referrer) : (source && source.referrer) || 'about:client';
+    this.referrerPolicy = init.referrerPolicy || (source && source.referrerPolicy) || '';
+    this.destination = '';
     this.bodyUsed = false;
+    var type = bodyType(this.__body);
+    if (type && !this.headers.has('content-type')) this.headers.set('Content-Type', type);
+    if (moves) source.bodyUsed = true;
   }
-  Request.prototype.text = function () {
-    return encodeBody(this.__body).then(function (e) { return e ? new TextDecoder().decode(e.bytes) : ''; });
+  Request.prototype.clone = function () {
+    if (this.bodyUsed) throw new TypeError("Failed to execute 'clone' on 'Request': Request body is already used");
+    var mine = splitBody(this);
+    var copy = new Request(this.url, {
+      method: this.method, headers: this.headers, body: mine, mode: this.mode, credentials: this.credentials,
+      redirect: this.redirect, signal: this.signal, cache: this.cache, integrity: this.integrity,
+      keepalive: this.keepalive, referrer: this.referrer, referrerPolicy: this.referrerPolicy
+    });
+    return copy;
   };
-  Request.prototype.json = function () { return this.text().then(function (t) { return JSON.parse(t); }); };
   window.Request = Request;
+
+  function isStream(body) {
+    return typeof body === 'object' && body !== null && typeof body.getReader === 'function';
+  }
+
+  // The content type a body gives its request when none was set.
+  function bodyType(body) {
+    if (body === null || body === undefined || bytesOf(body) || isStream(body) || body instanceof FormData) return null;
+    if (body instanceof URLSearchParams) return 'application/x-www-form-urlencoded;charset=UTF-8';
+    if (body instanceof Blob) return body.type || null;
+    return 'text/plain;charset=UTF-8';
+  }
+
+  // A second body with what `owner`'s holds; a stream is split in two.
+  function splitBody(owner) {
+    if (!isStream(owner.__body)) return owner.__body;
+    var both = owner.__body.tee();
+    owner.__body = both[0];
+    return both[1];
+  }
+
+  // The bytes of a Request or Response, which can be read once.
+  function consume(owner) {
+    if (owner.bodyUsed || isStream(owner.__body) && owner.__body.locked) {
+      return Promise.reject(new TypeError('Body is unusable: Body has already been read'));
+    }
+    if (owner.__body === null) return Promise.resolve(new Uint8Array(0));
+    owner.bodyUsed = true;
+    if (owner.__body instanceof Uint8Array) return Promise.resolve(owner.__body);
+    return encodeBody(owner.__body).then(function (encoded) {
+      if (encoded.type && !owner.headers.has('content-type')) owner.headers.set('Content-Type', encoded.type);
+      return encoded.bytes;
+    });
+  }
 
   function Response(body, init) {
     init = init || {};
-    this.__bytes = body === undefined || body === null ? new Uint8Array(0) : (typeof body === 'string' ? utf8(body) : bytesOf(body) || utf8(String(body)));
-    this.__body = null;
+    this.__body = body === undefined ? null : body;
     this.status = init.status === undefined ? 200 : Number(init.status);
     this.statusText = init.statusText === undefined ? '' : String(init.statusText);
     this.ok = this.status >= 200 && this.status < 300;
@@ -359,42 +410,45 @@
     this.type = init.type === undefined ? 'default' : init.type;
     this.redirected = !!init.redirected;
     this.bodyUsed = false;
+    var type = bodyType(this.__body);
+    if (type && !this.headers.has('content-type')) this.headers.set('Content-Type', type);
   }
-  Object.defineProperty(Response.prototype, 'body', {
-    get: function () {
-      if (this.__body === null) {
-        var bytes = this.__bytes;
+  [Request, Response].forEach(function (Owner) {
+    Object.defineProperty(Owner.prototype, 'body', {
+      configurable: true,
+      enumerable: true,
+      get: function () {
+        if (this.__body === null || isStream(this.__body)) return this.__body;
+        var held = this.__body;
         this.__body = new ReadableStream({
           start: function (controller) {
-            if (bytes.length) controller.enqueue(bytes);
-            controller.close();
+            return encodeBody(held).then(function (encoded) {
+              if (encoded.bytes.length) controller.enqueue(encoded.bytes);
+              controller.close();
+            });
           }
         });
+        return this.__body;
       }
-      return this.__body;
-    }
+    });
+    Owner.prototype.arrayBuffer = function () {
+      return consume(this).then(function (b) { return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); });
+    };
+    Owner.prototype.bytes = function () { return consume(this).then(function (b) { return new Uint8Array(b); }); };
+    Owner.prototype.blob = function () {
+      var owner = this;
+      return consume(this).then(function (b) { return new Blob([b], { type: owner.headers.get('content-type') || '' }); });
+    };
+    Owner.prototype.text = function () {
+      return consume(this).then(function (b) { return new TextDecoder().decode(b); });
+    };
+    Owner.prototype.json = function () {
+      return this.text().then(function (t) { return JSON.parse(t); });
+    };
   });
-  function consume(response) {
-    if (response.bodyUsed) return Promise.reject(new TypeError('Body is unusable: Body has already been read'));
-    response.bodyUsed = true;
-    return Promise.resolve(response.__bytes);
-  }
-  Response.prototype.arrayBuffer = function () {
-    return consume(this).then(function (b) { return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); });
-  };
-  Response.prototype.bytes = function () { return consume(this).then(function (b) { return new Uint8Array(b); }); };
-  Response.prototype.blob = function () {
-    var type = this.headers.get('content-type') || '';
-    return consume(this).then(function (b) { return new Blob([b], { type: type }); });
-  };
-  Response.prototype.text = function () {
-    return consume(this).then(function (b) { return new TextDecoder().decode(b); });
-  };
-  Response.prototype.json = function () {
-    return this.text().then(function (t) { return JSON.parse(t); });
-  };
   Response.prototype.clone = function () {
-    return new Response(this.__bytes, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, type: this.type, redirected: this.redirected });
+    if (this.bodyUsed) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
+    return new Response(splitBody(this), { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, type: this.type, redirected: this.redirected });
   };
   Response.json = function (data, init) {
     var response = new Response(JSON.stringify(data), init);
