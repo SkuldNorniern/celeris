@@ -66,8 +66,8 @@
   function TokenList(element, attribute, known) {
     Object.defineProperties(this, { __element: { value: element }, __attribute: { value: attribute }, __known: { value: known } });
   }
-  function words(list) { return (list.__element.getAttribute(list.__attribute) || '').split(/\s+/).filter(function (word, i, all) { return word && all.indexOf(word) === i; }); }
-  function writeWords(list, all) { list.__element.setAttribute(list.__attribute, all.join(' ')); }
+  function words(list) { return (list.__element ? list.__element.getAttribute(list.__attribute) || '' : list.value).split(/\s+/).filter(function (word, i, all) { return word && all.indexOf(word) === i; }); }
+  function writeWords(list, all) { if (list.__element) list.__element.setAttribute(list.__attribute, all.join(' ')); else list.value = all.join(' '); }
   TokenList.prototype = window.DOMTokenList ? Object.create(DOMTokenList.prototype) : {};
   method(TokenList.prototype, 'contains', function (word) { return words(this).indexOf(String(word)) >= 0; });
   method(TokenList.prototype, 'item', function (index) { return words(this)[index] || null; });
@@ -88,13 +88,28 @@
     writeWords(this, all);
     return true;
   });
-  method(TokenList.prototype, 'supports', function (word) { return this.__known.indexOf(String(word).toLowerCase()) >= 0; });
+  method(TokenList.prototype, 'supports', function (word) {
+    if (!this.__known) throw new TypeError("Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.");
+    return this.__known.indexOf(String(word).toLowerCase()) >= 0; });
   method(TokenList.prototype, 'forEach', function (act, self) { words(this).forEach(function (word, i) { act.call(self, word, i, this); }, this); });
   method(TokenList.prototype, 'toString', function () { return this.value; });
   ['keys', 'values', 'entries'].forEach(function (name) { method(TokenList.prototype, name, function () { return words(this)[name](); }); });
   TokenList.prototype[Symbol.iterator] = TokenList.prototype.values;
   property(TokenList.prototype, 'length', function () { return words(this).length; });
   property(TokenList.prototype, 'value', function () { return this.__element.getAttribute(this.__attribute) || ''; }, function (value) { this.__element.setAttribute(this.__attribute, String(value)); });
+  // `classList` has its own object; what it does not do itself is done here.
+  (function (own) {
+    Object.getOwnPropertyNames(TokenList.prototype).forEach(function (name) {
+      if (!Object.prototype.hasOwnProperty.call(own, name)) Object.defineProperty(own, name, Object.getOwnPropertyDescriptor(TokenList.prototype, name));
+    });
+    own[Symbol.iterator] = TokenList.prototype.values;
+    if (window.DOMTokenList) Object.setPrototypeOf(own, DOMTokenList.prototype);
+    [own, TokenList.prototype].forEach(function (proto) {
+      for (var i = 0; i < 32; i++) (function (at) {
+        Object.defineProperty(proto, at, { configurable: true, get: function () { return words(this)[at]; } });
+      })(i);
+    });
+  })(Object.getPrototypeOf(document.createElement('p').classList));
   function tokens(proto, name, attribute, known) {
     var lists = new WeakMap();
     property(proto, name, function () {

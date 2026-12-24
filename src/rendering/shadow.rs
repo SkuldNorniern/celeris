@@ -465,6 +465,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn class_lists_are_whole_token_lists() {
+        let mut browser = crate::Browser::new(crate::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let html = "<html><body><p id=p class='a b  a'>x</p><script>
+            var p = document.getElementById('p'), l = p.classList;
+            console.log([...l].join('|'), l.length, l[1], l[5], l.item(0), l.item(9), l.value, String(l), l instanceof DOMTokenList);
+            l.add('a', 'c'); console.log(p.className, l.replace('b', 'd'), p.className, l.toggle('a'), p.className);
+            var out = []; l.forEach(function (n, i) { out.push(i + n); }); console.log(out.join(), Array.from(l.entries()).join(';'), Array.from(l).length);
+            p.classList = 'q r'; p.style = 'color: red'; console.log(p.className, p.style.color);
+        </script></body></html>";
+        browser.load_html(html, "https://example.test/page").await.unwrap();
+        let said: Vec<String> = rx.try_iter().map(|line| line.1).collect();
+        assert_eq!(said, ["a|b 2 b undefined a null a b  a a b  a true", "a b c true a d c false d c", "0d,1c 0,d;1,c 2", "q r red"]);
+    }
+
+    #[tokio::test]
+    async fn a_blank_frame_has_a_document_of_its_own() {
+        let mut browser = crate::Browser::new(crate::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let html = "<html><body><script>
+            var f = document.createElement('iframe'); console.log(f.contentWindow, f.contentDocument);
+            document.body.appendChild(f); var d = f.contentDocument, w = f.contentWindow;
+            d.body.innerHTML = '<b id=in>x</b>';
+            console.log(d === w.document, d !== document, d.defaultView === w, d.getElementById('in').textContent, document.getElementById('in'), w.frameElement === f, w.Array === Array);
+            f.src = 'https://other.test/'; console.log(f.contentDocument);
+        </script></body></html>";
+        browser.load_html(html, "https://example.test/page").await.unwrap();
+        let said: Vec<String> = rx.try_iter().map(|line| line.1).collect();
+        assert_eq!(said, ["null null", "true true true x null true true", "null"]);
+    }
+
+    #[tokio::test]
     async fn slots_hide_style_and_place_what_they_hold() {
         let mut browser = crate::Browser::new(crate::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         let html = "<html><head><style>x-a > b { color: rgb(1,0,0) } x-a > :nth-child(2) { color: rgb(2,0,0) } nav b { color: rgb(9,9,9) }</style></head><body style='margin:0'><x-a><template shadowrootmode=open><style>

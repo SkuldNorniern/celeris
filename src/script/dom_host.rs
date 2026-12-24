@@ -119,6 +119,11 @@ const EVERY: u32 = 7042;
 const SHADOW: u32 = 7043;
 /// The element above, going from a shadow tree to its host.
 const UP: u32 = 7044;
+/// `classList.value`, read and written; `element.classList = text` and `element.style = text`.
+const CLASS_VALUE: u32 = 7045;
+const CLASS_VALUE_SET: u32 = 7046;
+const CLASS_LIST_SET: u32 = 7047;
+const STYLE_TEXT_SET: u32 = 7048;
 /// `element.__celerisDeclared(property)`: its computed value, unless that is the initial one.
 const DECLARED: u32 = 7002;
 /// `element.__celerisIsInvalid()`: whether the element fails a form constraint.
@@ -535,8 +540,8 @@ impl DocumentHost {
             ("innerHTML", HTML_GET, Some(HTML_SET)),
             ("outerHTML", OUTER_HTML, None),
             ("tagName", TAG_NAME, None),
-            ("style", STYLE, None),
-            ("classList", CLASS_LIST, None),
+            ("style", STYLE, Some(STYLE_TEXT_SET)),
+            ("classList", CLASS_LIST, Some(CLASS_LIST_SET)),
         ]);
         for (index, (name, _)) in REFLECTED.iter().enumerate() {
             let index = index as u32;
@@ -574,6 +579,7 @@ impl DocumentHost {
             (CLASS_CONTAINS, "contains", 1),
         ]);
         heap.define_host_accessor(class_proto, "length", Some(CLASS_LENGTH), None);
+        heap.define_host_accessor(class_proto, "value", Some(CLASS_VALUE), Some(CLASS_VALUE_SET));
 
         let document = heap.alloc_object();
         methods(heap, document, &[
@@ -1811,6 +1817,11 @@ impl DocumentHost {
                 forest.get_ref(id).map_or(0, |n| dom_tree::light(n).iter().filter(|c| matches!(c.node_type(), NodeType::Element { .. })).count() as i32)
             }))),
             STYLE => Ok(self.companion(id, heap, &self.style_of, &self.styles, self.style_proto)),
+            CLASS_LIST_SET | STYLE_TEXT_SET => {
+                let text = string_argument(args, 0)?;
+                self.set_attribute(id, if binding == CLASS_LIST_SET { "class" } else { "style" }, Some(text));
+                Ok(Value::Undefined)
+            }
             CLASS_LIST => Ok(self.companion(id, heap, &self.class_list_of, &self.class_lists, self.class_proto)),
             DATA_GET => Ok(self.with_forest(|forest| match forest.get_ref(id).map(Node::node_type) {
                 Some(NodeType::Text(text) | NodeType::Comment(text)) => Value::String(JsStr::from(text.clone())),
@@ -2251,16 +2262,27 @@ impl DocumentHost {
     }
 
     fn class_call(&self, owner: usize, binding: u32, args: &[Value]) -> Result<Value, Value> {
-        let mut classes: Vec<String> = self.attribute(owner, "class").unwrap_or_default().split_whitespace().map(str::to_string).collect();
+        let mut classes: Vec<String> = Vec::new();
+        for name in self.attribute(owner, "class").unwrap_or_default().split_whitespace() {
+            if !classes.iter().any(|known| known == name) {
+                classes.push(name.to_string());
+            }
+        }
         let write = |classes: &[String]| self.set_attribute(owner, "class", Some(classes.join(" ")));
         match binding {
+            CLASS_VALUE => Ok(Value::String(JsStr::from(self.attribute(owner, "class").unwrap_or_default()))),
+            CLASS_VALUE_SET => {
+                self.set_attribute(owner, "class", Some(string_argument(args, 0)?));
+                Ok(Value::Undefined)
+            }
             CLASS_LENGTH => Ok(Value::Int(classes.len() as i32)),
             CLASS_CONTAINS => Ok(Value::Bool(classes.contains(&string_argument(args, 0)?))),
             CLASS_ADD | CLASS_REMOVE => {
                 for value in args {
                     let name = string_value(value)?;
-                    classes.retain(|c| *c != name);
-                    if binding == CLASS_ADD {
+                    if binding == CLASS_REMOVE {
+                        classes.retain(|c| *c != name);
+                    } else if !classes.contains(&name) {
                         classes.push(name);
                     }
                 }
@@ -2273,8 +2295,9 @@ impl DocumentHost {
                     Some(Value::Undefined) | None => !classes.contains(&name),
                     Some(force) => truthy(force),
                 };
-                classes.retain(|c| *c != name);
-                if on {
+                if !on {
+                    classes.retain(|c| *c != name);
+                } else if !classes.contains(&name) {
                     classes.push(name);
                 }
                 write(&classes);
