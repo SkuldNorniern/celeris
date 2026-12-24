@@ -1581,8 +1581,11 @@ impl Browser {
         let layout = std::rc::Rc::clone(&loading.layout);
         if self.config.enable_javascript {
             self.import_map = base_uri.as_ref().map(|base| import_map::ImportMap::of(&shared_dom_root.borrow(), base)).unwrap_or_default();
-            for script in std::mem::take(&mut loading.scripts) {
+            while let Some(script) = loading.scripts.pop_front() {
                 self.run_page_script(script, base_uri.as_ref(), &mut loading.prefetch).await;
+                for script in self.written_scripts(&shared_dom_root).into_iter().rev() {
+                    loading.scripts.push_front(script);
+                }
             }
             if let Err(e) = self.script.dom_content_loaded() {
                 log::warn!(target: "javascript", "Error firing DOMContentLoaded: {}", e);
@@ -5918,6 +5921,26 @@ document.addEventListener('wheel', function (e) { if (e.target.id === 'np') e.pr
         let read = page_log(&mut browser, &rx, "var n = document.getElementById('n'), x = document.getElementById('x'); n.click(); x.click(); console.log(typeof x.onclick, typeof document.body.onload, document.body.onload === window.onload, x.onfocus); \
 x.onclick = null; x.click(); document.body.onresize = function () { console.log('resized', this === window); }; window.dispatchEvent(new Event('resize')); console.log(typeof window.onresize);");
         assert_eq!(read, ["n 7 7  true", "x", "function function true null", "resized true", "function"]);
+    }
+
+    #[tokio::test]
+    async fn what_a_script_writes_goes_in_behind_it() {
+        let (mut browser, rx) = page_with_log(r#"<html><head><script>document.write('<meta name=m content=1><scr' + 'ipt>console.log("in head", document.currentScript.parentNode.tagName)</scr' + 'ipt>')</script></head><body><p id=a></p><script id=s>
+document.write('<ul id=u><li>one');
+document.write('<li>two</ul>', '<b>bold</b>');
+document.writeln('<i>i</i><scr' + 'ipt>window.late = document.getElementById("z") ? "whole" : ""; console.log("written")</scr' + 'ipt>');
+document.write('<table id=t><tr><td>c</table>');
+console.log(document.getElementById('u').children.length, document.getElementById('t').rows ? 'rows' : '');
+</script><p id=z></p><script>console.log('next', window.late);
+console.log(Array.prototype.map.call(document.body.children, function (c) { return c.tagName; }).join());</script></body></html>"#).await;
+        let logs = logged(&rx);
+        assert_eq!(logs[0], "in head HEAD");
+        assert!(logs[1].starts_with('2'), "{logs:?}");
+        assert_eq!(logs[2..], ["written", "next whole", "P,SCRIPT,UL,B,I,SCRIPT,TABLE,P,SCRIPT"]);
+        let after = page_log(&mut browser, &rx, "var d = document.implementation.createHTMLDocument(''); d.open(); d.write('<title>T</title><p>x'); d.close(); console.log(d.title, d.body.innerHTML); \
+document.open(); document.write('<h1 id=n>new</h1>'); document.close(); console.log(document.body.innerHTML, document.getElementById('a'));");
+        assert_eq!(after, ["T <p>x</p>", "<h1 id=\"n\">new</h1> null"]);
+        assert!(texts(browser.reflow().unwrap().items()).contains(&"new".to_string()));
     }
 
     #[tokio::test]

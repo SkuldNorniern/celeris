@@ -126,6 +126,9 @@ impl Browser {
             if let Some(script) = loading.scripts.pop_front() {
                 self.import_map = loading.base_uri.as_ref().map(|base| import_map::ImportMap::of(&loading.root.borrow(), base)).unwrap_or_default();
                 self.run_page_script(script, loading.base_uri.as_ref(), &mut loading.prefetch).await;
+                for script in self.written_scripts(&loading.root).into_iter().rev() {
+                    loading.scripts.push_front(script);
+                }
                 return Some(true);
             }
             if self.config.enable_javascript {
@@ -154,6 +157,20 @@ impl Browser {
             self.script.run_host_call(script::COMPLETE);
         }
         None
+    }
+
+    /// The scripts that the script which just ran wrote into the page: they run before the next one.
+    pub(crate) fn written_scripts(&mut self, root: &Rc<std::cell::RefCell<crate::dom::Node>>) -> Vec<crate::PageScript> {
+        let mut nodes = Vec::new();
+        while let node @ 1.. = self.script_number("__celeris_next_written()") {
+            nodes.push(node);
+        }
+        if nodes.is_empty() {
+            return Vec::new();
+        }
+        let mut scripts = crate::page_scripts(&root.borrow());
+        scripts.retain(|script| nodes.contains(&script.node()));
+        scripts
     }
 
     fn script_number(&mut self, expression: &str) -> usize {

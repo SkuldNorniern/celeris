@@ -383,6 +383,8 @@ mod liora_engine {
     /// Pointer events and the default actions of clicks (`__celeris_click`).
     /// Ranges, the document selection and the selectionchange event.
     const RANGE_PRELUDE: &str = include_str!("script/range_prelude.js");
+    /// `document.write` and its kin.
+    const WRITE_PRELUDE: &str = include_str!("script/write_prelude.js");
     const POINTER_PRELUDE: &str = include_str!("script/pointer_prelude.js");
     const SCROLL_PRELUDE: &str = include_str!("script/scroll_prelude.js");
     /// Element geometry, the scroll and resize events, and the observers that follow the layout.
@@ -1032,7 +1034,7 @@ impl ScriptEngine for LioraEngine {
             for (name, value) in environment {
                 self.realm.set_global(name, value);
             }
-            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (PERFORMANCE_PRELUDE, "performance prelude"), (RANGE_PRELUDE, "range prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude"), (FRAMES_PRELUDE, "frames prelude"), (POINTER_PRELUDE, "pointer prelude"), (SCROLL_PRELUDE, "scroll prelude"), (LAYOUT_PRELUDE, "layout prelude"), (MEDIA_PRELUDE, "media prelude")] {
+            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (PERFORMANCE_PRELUDE, "performance prelude"), (RANGE_PRELUDE, "range prelude"), (WRITE_PRELUDE, "write prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude"), (FRAMES_PRELUDE, "frames prelude"), (POINTER_PRELUDE, "pointer prelude"), (SCROLL_PRELUDE, "scroll prelude"), (LAYOUT_PRELUDE, "layout prelude"), (MEDIA_PRELUDE, "media prelude")] {
                 if let Err(e) = self.run_native_script(source, origin) {
                     log::error!(target: "javascript", "{} failed: {}", origin, e);
                     if let Some(console) = &self.console {

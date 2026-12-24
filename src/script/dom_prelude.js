@@ -822,10 +822,6 @@
       return document.querySelectorAll('[name="' + String(name).replace(/"/g, '\\"') + '"]');
     });
     def(window.Document && window.Document.prototype, 'execCommand', function () { return false; });
-    def(window.Document && window.Document.prototype, 'write', function () {});
-    def(window.Document && window.Document.prototype, 'writeln', function () {});
-    def(window.Document && window.Document.prototype, 'open', function () { return document; });
-    def(window.Document && window.Document.prototype, 'close', function () {});
     accessor(window.Document && window.Document.prototype, 'fullscreenElement', function () { return null; });
     accessor(window.Event && window.Event.prototype, 'srcElement', function () { return this.target; });
     accessor(window.Event && window.Event.prototype, 'returnValue', function () { return !this.defaultPrevented; },
