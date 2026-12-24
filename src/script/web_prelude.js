@@ -2037,7 +2037,8 @@
     if (child.tagName === 'LINK') {
       var rel = (child.getAttribute('rel') || '').toLowerCase().split(/\s+/);
       if (rel.indexOf('stylesheet') >= 0) { if (insertedLive()) insertedLink(child); }
-      else insertedOtherLink(child);
+      // Icons, connection hints and the like are not files the page waits for.
+      else if (rel.some(function (r) { return r === 'preload' || r === 'modulepreload' || r === 'prefetch'; })) insertedOtherLink(child);
       return;
     }
     if (!insertedLive() || startedScripts.has(child)) return;
