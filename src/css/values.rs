@@ -118,7 +118,17 @@ impl Value {
             Value::Color(color) if color.a == 255 => format!("rgb({}, {}, {})", color.r, color.g, color.b),
             Value::Color(color) => format!("rgba({}, {}, {}, {})", color.r, color.g, color.b, f32::from(color.a) / 255.0),
             Value::Multiple(values) => values.iter().map(Value::css_text).collect::<Vec<_>>().join(" "),
-            Value::Function(name, args) => format!("{}({})", name, args.iter().map(Value::css_text).collect::<Vec<_>>().join(", ")),
+            Value::Function(name, args) => {
+                let operator = |value: &Value| matches!(value, Value::Keyword(k) if matches!(k.as_str(), "+" | "-" | "*" | "/"));
+                let mut text = format!("{name}(");
+                for (at, arg) in args.iter().enumerate() {
+                    if at > 0 {
+                        text.push_str(if operator(arg) || operator(&args[at - 1]) { " " } else { ", " });
+                    }
+                    text.push_str(&arg.css_text());
+                }
+                text + ")"
+            }
             Value::Variable(name) => format!("var({name})"),
             Value::String(text) => format!("\"{text}\""),
             Value::None => String::new(),

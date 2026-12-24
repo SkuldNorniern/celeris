@@ -1865,7 +1865,7 @@ impl<'a> Context<'a> {
                 NodeType::Element { .. } => self.style(child, inherited.as_deref().unwrap_or(style)),
                 _ => continue,
             };
-            if child_style.display == Display::None {
+            if child_style.display == Display::None || (child_style.caption && style.display == Display::Table) {
                 continue;
             }
             if child_style.is_out_of_flow() {
@@ -3387,7 +3387,7 @@ impl<'a> Context<'a> {
                 || matches!(tag(node).as_str(), "button" | "input" | "select" | "textarea")
                 || node.children().iter().any(|child| {
                     matches!(child.node_type(), NodeType::Element { .. })
-                        && matches!(self.style(child, style).height, Len::Fixed { pct, .. } if pct != 0.0)
+                        && self.style(child, style).height.has_percent()
                 }))
     }
 
@@ -3893,8 +3893,16 @@ impl<'a> Context<'a> {
                     }
                 }
                 Display::None => {}
-                _ => captions.push((child, s)),
+                _ if s.caption => captions.push((child, s)),
+                _ if s.is_out_of_flow() => {}
+                // Any other box is in a cell and a row of its own.
+                _ => rows.push(TableRow { node: None, cells: vec![child], style: anonymous_row(style) }),
             }
+        }
+        let widest = |least: f32, (caption, cs): &(&Node, Rc<Style>)| least.max(self.min_content(caption, cs));
+        let caption_w = captions.iter().fold(0.0f32, widest);
+        if rows.iter().all(|row| row.node.is_none() && row.cells.iter().all(|cell| self.style(cell, &row.style).display != Display::TableCell)) {
+            return self.layout_single_cell(node, style, &captions, caption_w, width, measure, frag, x, y);
         }
         let cells = self.table_cells(&rows, style);
         // Column widths from the cells' content: the cells of one column first, then the wider ones.
@@ -3958,7 +3966,7 @@ impl<'a> Context<'a> {
                 if share > 0.0 { grown.max(max_w[c.column] / share) } else { grown }
             })
         };
-        let table_w = if measure || style.width.is_auto() { (sum_max.max(grown) + spacing_total).min(width) } else { width };
+        let table_w = if measure || style.width.is_auto() { (sum_max.max(grown) + spacing_total).min(width).max(caption_w) } else { width };
         let room = (table_w - spacing_total).max(0.0);
         let widths: Vec<f32> = if fixed_table {
             let open = given.iter().filter(|w| w.is_none()).count();
@@ -3985,15 +3993,7 @@ impl<'a> Context<'a> {
             min_w.iter().zip(&max_w).map(|(lo, hi)| lo + (room - sum_min) * (hi - lo) / (sum_max - sum_min)).collect()
         };
         let table_w = table_w.max(widths.iter().sum::<f32>() + spacing_total);
-        let mut cursor = 0.0f32;
-        for (caption, cs) in &captions {
-            let mut l = self.layout_box(caption, cs, table_w, table_w, if measure { Sizing::measure() } else { Sizing::width(table_w) }, false);
-            l.frag.x = x;
-            l.frag.y = y + cursor + l.margin[0];
-            cursor += l.frag.h + l.margin[0] + l.margin[2];
-            frag.children.push(l.frag);
-        }
-        cursor += spacing;
+        let mut cursor = self.layout_captions(&captions, false, table_w, measure, frag, x, y) + spacing;
         let mut lefts = Vec::with_capacity(columns);
         let mut left = spacing;
         for w in &widths {
@@ -4070,7 +4070,56 @@ impl<'a> Context<'a> {
             l.frag.y = y + tops[cell.row];
             frag.children.push(l.frag);
         }
+        cursor += self.layout_captions(&captions, true, table_w, measure, frag, x, y + cursor);
         (cursor, table_w, baseline.or(lowest))
+    }
+
+    /// The captions above or below a table, under each other. Returns their height.
+    #[allow(clippy::too_many_arguments)]
+    fn layout_captions(&self, captions: &[(&Node, Rc<Style>)], below: bool, width: f32, measure: bool, frag: &mut Frag, x: f32, y: f32) -> f32 {
+        let mut cursor = 0.0f32;
+        for (caption, style) in captions.iter().filter(|(_, style)| style.caption_below == below) {
+            let mut l = self.layout_box(caption, style, width, width, if measure { Sizing::measure() } else { Sizing::width(width) }, false);
+            l.frag.x = x;
+            l.frag.y = y + cursor + l.margin[0];
+            cursor += l.frag.h + l.margin[0] + l.margin[2];
+            frag.children.push(l.frag);
+        }
+        cursor
+    }
+
+    /// A table without rows or cells: its content is one cell.
+    #[allow(clippy::too_many_arguments)]
+    fn layout_single_cell(&self, node: &Node, style: &Style, captions: &[(&Node, Rc<Style>)], caption_w: f32, width: f32, measure: bool, frag: &mut Frag, x: f32, y: f32) -> (f32, f32, Option<f32>) {
+        let flow = |width: f32, measure: bool, frag: &mut Frag| {
+            let origin = self.origin.replace((0.0, 0.0));
+            self.floats.borrow_mut().push(Vec::new());
+            let (mut h, mut extent, baseline) = self.layout_flow(node, style, width, measure, frag, 0.0, 0.0);
+            for float in self.floats.borrow_mut().pop().unwrap_or_default() {
+                h = h.max(float.y + float.h);
+                extent = extent.max(float.x + float.w);
+            }
+            self.origin.set(origin);
+            (h, extent, baseline)
+        };
+        let mut cell = Frag::default();
+        let (w, (h, _, baseline)) = if measure {
+            let (h, extent, baseline) = flow(width, true, &mut cell);
+            (extent.max(caption_w), (h, extent, baseline))
+        } else {
+            let w = if style.width.is_auto() {
+                let wanted = |room: f32| flow(room, true, &mut Frag::default()).1;
+                wanted(INFINITE).min(width).max(wanted(0.0)).max(caption_w)
+            } else {
+                width
+            };
+            (w, flow(w, false, &mut cell))
+        };
+        let above = self.layout_captions(captions, false, w, measure, frag, x, y);
+        (cell.x, cell.y, cell.w, cell.h) = (x, y + above, w, h);
+        frag.children.push(cell);
+        let below = self.layout_captions(captions, true, w, measure, frag, x, y + above + h);
+        (above + h + below, w, baseline.map(|b| b + above))
     }
 
     /// The shown cells of a table's rows at their places in its grid. In a collapsing table each
@@ -5036,6 +5085,57 @@ mod tests {
             _ => None,
         });
         assert_eq!(ring, Some((102.0, 1.0, [20.0, 0.0, 0.0, 20.0])));
+    }
+
+    #[test]
+    fn lengths_are_rounded_to_a_step() {
+        let (list, ids) = laid_out(
+            "<html><body style='margin:0'><p id='a'></p><p id='b'></p><p id='c'></p></body></html>",
+            ":root{--w:253px} p{margin:0;height:9px} #a{width:round(var(--w) * var(--by, 1),10px)} #b{width:round(up, 41px, 10px)} #c{width:mod(47px, 10px)}",
+            800.0,
+        );
+        let at = |id: &str| list.hits().iter().find(|h| h.node == ids[id]).map(|h| h.width);
+        assert_eq!([at("a"), at("b"), at("c")], [Some(250.0), Some(50.0), Some(7.0)]);
+    }
+
+    #[test]
+    fn math_functions_keep_their_parts_and_percentages() {
+        let wide = |css: &str| {
+            let (list, ids) = laid_out("<html><body style='margin:0'><div id='w' style='width:200px'><p id='a'></p></div></body></html>", &format!("p{{margin:0;height:9px;width:{css}}}"), 800.0);
+            list.hits().iter().find(|h| h.node == ids["a"]).map(|h| h.width).unwrap_or(-1.0)
+        };
+        for (css, width) in [
+            ("min(100% - 2rem, 500px)", 168.0),
+            ("min(100%, 50px)", 50.0),
+            ("max(10%, 1rem + 14px)", 30.0),
+            ("max(50%, 1rem)", 100.0),
+            ("clamp(1rem, 2vw + 1rem, 30px)", 30.0),
+            ("clamp(10px, 25%, 80px)", 50.0),
+            ("clamp(60px, 25%, 80px)", 60.0),
+            ("calc(min(100%, 90px) + 10px)", 100.0),
+            ("calc(100% - max(20px, 5%))", 180.0),
+            ("calc(10px * max(1, 2) + 5px)", 25.0),
+            ("min(max(5%, 20px), 3rem)", 20.0),
+            ("min(50%, 100% - 150px)", 50.0),
+        ] {
+            assert!((wide(css) - width).abs() < 0.01, "{css}: {} is not {width}", wide(css));
+        }
+    }
+
+    #[test]
+    fn a_table_of_plain_content_is_as_wide_as_that_content() {
+        let css = "body{margin:0;font-size:10px} figure{display:table;margin:0;float:right} a{display:block} figure img{max-width:calc(100% - 8px);height:auto;margin:4px;vertical-align:top} figcaption{display:table-caption;caption-side:bottom} #t{display:table;width:auto} #n{display:table}";
+        let html = "<html><body><figure><a href='x'><img width=100 height=50></a><figcaption>some words that go on and on and wrap below</figcaption></figure><div id=t>plain<i> words</i></div><div id=n><p style='margin:0'>one</p><div style='display:table-row'><div style='display:table-cell'>two</div></div></div></body></html>";
+        let items = render(html, css, 400.0);
+        let image = items.iter().find_map(|i| match i {
+            DisplayItem::Image { x, y, width, height, .. } => Some((*x, *y, *width, *height)),
+            _ => None,
+        });
+        assert_eq!(image, Some((296.0, 4.0, 100.0, 50.0)));
+        let (x, y) = text_at(&items, "some");
+        assert!(x == 292.0 && y > 54.0, "{x} {y}");
+        assert_eq!(text_at(&items, "plain").0, 0.0);
+        assert!(text_at(&items, "one").1 < text_at(&items, "two").1);
     }
 
     #[test]

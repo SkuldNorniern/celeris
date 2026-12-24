@@ -195,6 +195,7 @@ impl LayoutService {
             Display::InlineGrid if block => "grid",
             Display::Block => match self.declared_text(node, "display").as_deref() {
                 Some("flow-root") => "flow-root",
+                Some("table-caption") => "table-caption",
                 _ => "block",
             },
             Display::Inline => "inline",
@@ -328,6 +329,7 @@ fn length(len: Len) -> String {
         Len::Auto => "auto".into(),
         Len::Fixed { px: size, pct } if pct == 0.0 => px(size),
         Len::Fixed { px: size, pct } if size == 0.0 => format!("{}%", number(pct)),
+        Len::Limits(_) => "auto".into(),
         Len::Fixed { px: size, pct } => format!("calc({}% {} {})", number(pct), if size < 0.0 { '-' } else { '+' }, px(size.abs())),
     }
 }

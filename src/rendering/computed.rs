@@ -27,7 +27,16 @@ pub enum LineAlign {
 pub enum Len {
     Auto,
     Fixed { px: f32, pct: f32 },
+    /// Between two others, as `min()`, `max()` and `clamp()` make with percentages: a place in `LIMITS`.
+    Limits(u32),
 }
+
+/// The lengths of `Len::Limits`: the least, the wanted and the most, each as `px` and `pct`.
+static LIMITS: std::sync::RwLock<Vec<[[f32; 2]; 3]>> = std::sync::RwLock::new(Vec::new());
+/// More different ones than any page has; an animated one must not fill the memory.
+const MAX_LIMITS: usize = 1 << 16;
+const NO_LEAST: [f32; 2] = [f32::NEG_INFINITY, 0.0];
+const NO_MOST: [f32; 2] = [f32::INFINITY, 0.0];
 
 /// A width asked for by what is inside the box.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,7 +58,55 @@ impl Len {
         match self {
             Len::Auto => None,
             Len::Fixed { px, pct } => Some(px + pct * base / 100.0),
+            Len::Limits(_) => {
+                let [least, wanted, most] = self.limits().map(|[px, pct]| px + pct * base / 100.0);
+                Some(wanted.min(most).max(least))
+            }
         }
+    }
+
+    fn limits(self) -> [[f32; 2]; 3] {
+        match self {
+            Len::Limits(at) => LIMITS.read().ok().and_then(|all| all.get(at as usize).copied()).unwrap_or([NO_LEAST, [0.0; 2], NO_MOST]),
+            Len::Fixed { px, pct } => [NO_LEAST, [px, pct], NO_MOST],
+            Len::Auto => [NO_LEAST, [0.0; 2], NO_MOST],
+        }
+    }
+
+    fn within(limits: [[f32; 2]; 3]) -> Self {
+        let wanted = Len::Fixed { px: limits[1][0], pct: limits[1][1] };
+        let Ok(mut all) = LIMITS.write() else { return wanted };
+        let at = all.iter().position(|known| *known == limits).unwrap_or_else(|| {
+            if all.len() < MAX_LIMITS {
+                all.push(limits);
+            }
+            all.len() - 1
+        });
+        if all[at] == limits { Len::Limits(at as u32) } else { wanted }
+    }
+
+    /// The smaller of two lengths, or the larger one.
+    fn pick(self, other: Self, smaller: bool) -> Self {
+        let choose = |a: f32, b: f32| if smaller { a.min(b) } else { a.max(b) };
+        let (one, two) = match (self, other) {
+            (Len::Fixed { px: a, pct: 0.0 }, Len::Fixed { px: b, pct: 0.0 }) => return Len::px(choose(a, b)),
+            (Len::Auto, other) | (other, Len::Auto) => return other,
+            (fixed @ Len::Fixed { pct: 0.0, .. }, other) => (other, fixed),
+            both => both,
+        };
+        let mut limits = one.limits();
+        match two {
+            Len::Fixed { px, pct: 0.0 } => {
+                for side in [0, 2] {
+                    if limits[side][1] == 0.0 {
+                        limits[side][0] = choose(limits[side][0], px);
+                    }
+                }
+            }
+            Len::Fixed { px, pct } if limits[if smaller { 2 } else { 0 }][0].is_infinite() => limits[if smaller { 2 } else { 0 }] = [px, pct],
+            _ => return one,
+        }
+        Self::within(limits)
     }
 
     /// Like `resolve`, but `auto` is zero.
@@ -63,7 +120,7 @@ impl Len {
 
     /// Whether it needs a definite base to mean anything.
     pub fn has_percent(self) -> bool {
-        matches!(self, Len::Fixed { pct, .. } if pct != 0.0)
+        matches!(self, Len::Fixed { pct, .. } if pct != 0.0) || matches!(self, Len::Limits(_))
     }
 }
 
@@ -483,6 +540,10 @@ pub struct Style {
     pub cell_padding: Option<f32>,
     /// `border-collapse: collapse` (inherited).
     pub collapse: bool,
+    /// `display: table-caption`, which is a block outside a table.
+    pub caption: bool,
+    /// `caption-side: bottom` (inherited).
+    pub caption_below: bool,
 }
 
 /// What lengths are measured against while computing.
@@ -600,6 +661,8 @@ impl Style {
             column_width: Len::Auto,
             table_fixed: false,
             collapse: false,
+            caption: false,
+            caption_below: false,
             ellipsis: false,
             line_clamp: None,
             uppercase: None,
@@ -656,6 +719,7 @@ impl Style {
             list_inside: self.list_inside,
             text_indent: self.text_indent,
             collapse: self.collapse,
+            caption_below: self.caption_below,
             tracking: self.tracking,
             line_color: self.line_color,
             line_dots: self.line_dots,
@@ -1602,115 +1666,185 @@ pub(super) fn length(value: &Value, font: f32, viewport: Viewport) -> Option<Len
             }
         }
         Value::Function(name, args) => match name.to_ascii_lowercase().as_str() {
-            "calc" | "" => calc(args, font, viewport)?,
-            "min" | "max" => {
-                let values: Vec<Len> = args.iter().filter_map(|a| length(a, font, viewport)).collect();
-                // Without a base, prefer pixel-only arguments.
-                let fixed: Vec<f32> = values.iter().filter(|l| !l.has_percent()).filter_map(|l| l.resolve(0.0)).collect();
-                if fixed.is_empty() {
-                    *values.first()?
-                } else if name.eq_ignore_ascii_case("min") {
-                    Len::px(fixed.iter().cloned().fold(f32::INFINITY, f32::min))
-                } else {
-                    Len::px(fixed.iter().cloned().fold(f32::NEG_INFINITY, f32::max))
-                }
-            }
-            "clamp" => {
-                // clamp(min, preferred, max) is max(min, min(preferred, max)).
-                let values: Vec<Len> = args.iter().filter_map(|a| length(a, font, viewport)).collect();
-                let [low, preferred, high] = match values.as_slice() {
-                    [a, b, c] => [*a, *b, *c],
-                    _ => return values.get(1).copied().or(values.first().copied()),
-                };
-                match (low.resolve(0.0), preferred.resolve(0.0), high.resolve(0.0)) {
-                    (Some(low), Some(preferred), Some(high)) => {
-                        Len::px(preferred.min(high).max(low))
-                    }
-                    _ => preferred,
-                }
-            }
-            _ => return None,
+            name => match math(name, args, font, viewport)? {
+                CalcTerm::Len(len) => len,
+                CalcTerm::Num(n) => Len::px(n),
+            },
         },
         _ => return None,
     })
 }
 
-/// `calc()` with `+ - * /` over lengths and numbers.
-/// One operand of `calc()`: a length (`px` plus `pct` of the containing block) or a plain number.
+/// One operand of `calc()`: a length or a plain number.
 #[derive(Clone, Copy)]
 enum CalcTerm {
-    Len(f32, f32),
+    Len(Len),
     Num(f32),
 }
 
-fn calc(args: &[Value], font: f32, viewport: Viewport) -> Option<Len> {
-    match calc_term(args, font, viewport)? {
-        CalcTerm::Len(px, pct) => Some(Len::Fixed { px, pct }),
-        CalcTerm::Num(n) => Some(Len::Fixed { px: n, pct: 0.0 }),
+/// A math function. The parser drops its commas: they are where two operands meet.
+fn math(name: &str, args: &[Value], font: f32, viewport: Viewport) -> Option<CalcTerm> {
+    let operator = |value: &Value| matches!(value, Value::Keyword(k) if matches!(k.as_str(), "+" | "-" | "*" | "/"));
+    if matches!(name, "" | "calc") {
+        return calc_term(args, font, viewport);
+    }
+    let (how, args) = match args {
+        [Value::Keyword(how), rest @ ..] if name == "round" && matches!(how.as_str(), "nearest" | "up" | "down" | "to-zero") => (how.as_str(), rest),
+        _ => ("", args),
+    };
+    if !matches!(name, "min" | "max" | "clamp" | "round" | "mod" | "rem" | "abs" | "sign") {
+        return None;
+    }
+    let mut start = 0;
+    let mut terms = Vec::new();
+    for at in 1..=args.len() {
+        if at == args.len() || !(operator(&args[at - 1]) || operator(&args[at])) {
+            let part = &args[start..at];
+            let none = name == "clamp" && matches!(part, [Value::Keyword(k)] if k == "none");
+            terms.push(if none { None } else { Some(calc_term(part, font, viewport)?) });
+            start = at;
+        }
+    }
+    let pick = |a: CalcTerm, b: CalcTerm, smaller: bool| match (a, b) {
+        (CalcTerm::Num(a), CalcTerm::Num(b)) => CalcTerm::Num(if smaller { a.min(b) } else { a.max(b) }),
+        (a, b) => CalcTerm::Len(a.length().pick(b.length(), smaller)),
+    };
+    match (name, terms.as_slice()) {
+        ("min" | "max", _) => terms.into_iter().flatten().reduce(|a, b| pick(a, b, name == "min")),
+        ("clamp", &[least, Some(wanted), most]) => {
+            let below = most.map_or(wanted, |most| pick(wanted, most, true));
+            Some(least.map_or(below, |least| pick(below, least, false)))
+        }
+        ("abs" | "sign", &[Some(term)]) => {
+            let n = term.fixed()?;
+            Some(match term {
+                CalcTerm::Len(_) if name == "abs" => CalcTerm::Len(Len::px(n.abs())),
+                _ if name == "abs" => CalcTerm::Num(n.abs()),
+                _ => CalcTerm::Num(if n == 0.0 { 0.0 } else { n.signum() }),
+            })
+        }
+        ("round" | "mod" | "rem", &[Some(term), step]) => {
+            let (value, step) = (term.fixed()?, step?.fixed()?);
+            if step == 0.0 {
+                return None;
+            }
+            let steps = value / step;
+            let n = match (name, how) {
+                ("mod", _) => value - step * steps.floor(),
+                ("rem", _) => value % step,
+                (_, "up") => steps.ceil() * step,
+                (_, "down") => steps.floor() * step,
+                (_, "to-zero") => steps.trunc() * step,
+                _ => (steps + 0.5).floor() * step,
+            };
+            Some(if matches!(term, CalcTerm::Num(_)) { CalcTerm::Num(n) } else { CalcTerm::Len(Len::px(n)) })
+        }
+        _ => None,
+    }
+}
+
+impl CalcTerm {
+    fn length(self) -> Len {
+        match self {
+            CalcTerm::Len(len) => len,
+            CalcTerm::Num(n) => Len::px(n),
+        }
+    }
+
+    /// Its number or pixels, when no percentage is in it.
+    fn fixed(self) -> Option<f32> {
+        match self {
+            CalcTerm::Num(n) => Some(n),
+            CalcTerm::Len(len) if !len.has_percent() => len.resolve(0.0),
+            CalcTerm::Len(_) => None,
+        }
+    }
+
+    fn scaled(self, by: f32) -> Self {
+        match self {
+            CalcTerm::Num(n) => CalcTerm::Num(n * by),
+            CalcTerm::Len(Len::Fixed { px, pct }) => CalcTerm::Len(Len::Fixed { px: px * by, pct: pct * by }),
+            CalcTerm::Len(len @ Len::Limits(_)) => {
+                let [least, wanted, most] = len.limits().map(|[px, pct]| [px * by, pct * by]);
+                CalcTerm::Len(if by > 0.0 {
+                    Len::within([least, wanted, most])
+                } else if by < 0.0 {
+                    Len::within([most, wanted, least])
+                } else {
+                    Len::ZERO
+                })
+            }
+            CalcTerm::Len(Len::Auto) => self,
+        }
+    }
+
+    fn plus(self, other: Self) -> Self {
+        let (a, b) = match (self, other) {
+            (CalcTerm::Num(a), CalcTerm::Num(b)) => return CalcTerm::Num(a + b),
+            (a, b) => (a.length(), b.length()),
+        };
+        CalcTerm::Len(match (a, b) {
+            (Len::Fixed { px, pct }, Len::Fixed { px: px2, pct: pct2 }) => Len::Fixed { px: px + px2, pct: pct + pct2 },
+            (limits @ Len::Limits(_), Len::Fixed { px, pct }) | (Len::Fixed { px, pct }, limits @ Len::Limits(_)) => {
+                Len::within(limits.limits().map(|[px2, pct2]| [px + px2, if px2.is_infinite() { 0.0 } else { pct + pct2 }]))
+            }
+            (a, _) => a,
+        })
     }
 }
 
 /// Evaluates a `calc()` argument list. A parenthesised group made of plain numbers stays a number
 /// (`(0.9 * 16)` in `1rem / (0.9 * 16)`), so a length divided by it is still a length.
 fn calc_term(args: &[Value], font: f32, viewport: Viewport) -> Option<CalcTerm> {
-    let term = |value: &Value| -> Option<CalcTerm> {
-        if let Value::Keyword(k) = value
-            && let Ok(n) = k.parse::<f32>()
-        {
-            return Some(CalcTerm::Num(n));
-        }
-        match length(value, font, viewport)? {
-            Len::Fixed { px, pct } => Some(CalcTerm::Len(px, pct)),
-            Len::Auto => None,
-        }
-    };
-    // The running sum, and whether any length went into it (without one, the result is a number).
-    let mut sum = (0.0f32, 0.0f32);
-    let mut saw_len = false;
+    let mut sum: Option<CalcTerm> = None;
     let mut current: Option<CalcTerm> = None;
     let mut sign = 1.0f32;
     let mut pending: Option<char> = None;
-    let flush = |current: Option<CalcTerm>, sign: f32, sum: &mut (f32, f32), saw_len: &mut bool| match current {
-        Some(CalcTerm::Len(px, pct)) => {
-            *saw_len = true;
-            sum.0 += sign * px;
-            sum.1 += sign * pct;
+    let flush = |current: Option<CalcTerm>, sign: f32, sum: &mut Option<CalcTerm>| {
+        if let Some(term) = current {
+            let term = term.scaled(sign);
+            *sum = Some(sum.map_or(term, |sum| sum.plus(term)));
         }
-        Some(CalcTerm::Num(n)) => sum.0 += sign * n,
-        None => {}
     };
     for arg in args {
-        match arg {
+        let term = match arg {
             Value::Keyword(k) if k == "+" || k == "-" => {
-                flush(current.take(), sign, &mut sum, &mut saw_len);
+                flush(current.take(), sign, &mut sum);
                 sign = if k == "-" { -1.0 } else { 1.0 };
+                continue;
             }
-            Value::Keyword(k) if k == "*" || k == "/" => pending = k.chars().next(),
-            Value::Function(..) | Value::Length(..) | Value::Keyword(_) => {
-                let t = match arg {
-                    Value::Function(name, inner) if name.is_empty() || name.eq_ignore_ascii_case("calc") => calc_term(inner, font, viewport)?,
-                    _ => term(arg)?,
-                };
-                current = Some(match (current, pending.take(), t) {
-                    (Some(CalcTerm::Len(px, pct)), Some('*'), CalcTerm::Num(n)) | (Some(CalcTerm::Num(n)), Some('*'), CalcTerm::Len(px, pct)) => CalcTerm::Len(px * n, pct * n),
-                    (Some(CalcTerm::Len(px, pct)), Some('/'), CalcTerm::Num(n)) if n != 0.0 => CalcTerm::Len(px / n, pct / n),
-                    (Some(CalcTerm::Num(a)), Some('*'), CalcTerm::Num(b)) => CalcTerm::Num(a * b),
-                    (Some(CalcTerm::Num(a)), Some('/'), CalcTerm::Num(b)) if b != 0.0 => CalcTerm::Num(a / b),
-                    (None, _, t) => t,
-                    (Some(previous), None, t) => {
-                        // A space-separated `-10px` after a term.
-                        flush(Some(previous), sign, &mut sum, &mut saw_len);
-                        sign = 1.0;
-                        t
-                    }
-                    _ => return None,
-                });
+            Value::Keyword(k) if k == "*" || k == "/" => {
+                pending = k.chars().next();
+                continue;
+            }
+            Value::Function(name, inner) => math(&name.to_ascii_lowercase(), inner, font, viewport)?,
+            Value::Multiple(inner) => calc_term(inner, font, viewport)?,
+            Value::Keyword(k) if let Some(n) = k.parse().ok().or(match k.to_ascii_lowercase().as_str() {
+                "pi" => Some(std::f32::consts::PI),
+                "e" => Some(std::f32::consts::E),
+                "infinity" => Some(1.0e6),
+                _ => None,
+            }) => CalcTerm::Num(n),
+            other => match length(other, font, viewport)? {
+                Len::Auto => return None,
+                len => CalcTerm::Len(len),
+            },
+        };
+        current = Some(match (current, pending.take(), term) {
+            (None, _, term) => term,
+            (Some(term), Some('*'), CalcTerm::Num(n)) | (Some(CalcTerm::Num(n)), Some('*'), term) => term.scaled(n),
+            (Some(term), Some('/'), CalcTerm::Num(n)) if n != 0.0 => term.scaled(1.0 / n),
+            (Some(previous), None, term) => {
+                // A space-separated `-10px` after a term.
+                flush(Some(previous), sign, &mut sum);
+                sign = 1.0;
+                term
             }
             _ => return None,
-        }
+        });
     }
-    flush(current, sign, &mut sum, &mut saw_len);
-    Some(if saw_len { CalcTerm::Len(sum.0, sum.1) } else { CalcTerm::Num(sum.0) })
+    flush(current, sign, &mut sum);
+    sum
 }
 
 fn number(value: &Value) -> Option<f32> {
@@ -1718,6 +1852,10 @@ fn number(value: &Value) -> Option<f32> {
         Value::Keyword(k) => k.parse().ok(),
         Value::Length(n, Unit::Px) if *n == 0.0 => Some(0.0),
         Value::Length(n, Unit::Percent) => Some(n / 100.0),
+        Value::Function(name, args) => match math(&name.to_ascii_lowercase(), args, 0.0, Viewport { width: 0.0, height: 0.0 })? {
+            CalcTerm::Num(n) => Some(n),
+            CalcTerm::Len(_) => None,
+        },
         _ => None,
     }
 }
@@ -2084,7 +2222,10 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
                 style.list_style = ListStyle::Circle;
             }
         }
-        "caption" => style.align = Align::Center,
+        "caption" => {
+            style.align = Align::Center;
+            style.caption = true;
+        }
         "fieldset" => {
             style.margin = [Len::ZERO, Len::px(2.0), Len::ZERO, Len::px(2.0)];
             style.padding = [em(0.35), em(0.75), em(0.625), em(0.75)];
@@ -2456,6 +2597,7 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
         "display" => {
             let words: Vec<String> = parts(value).iter().filter_map(|v| keyword(v)).collect();
             let has = |w: &str| words.iter().any(|x| x == w);
+            style.caption = has("table-caption");
             style.display = if has("none") {
                 Display::None
             } else if has("contents") {
@@ -2950,6 +3092,7 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
             }
         }
         "table-layout" => style.table_fixed = k.as_deref() == Some("fixed"),
+        "caption-side" => style.caption_below = matches!(k.as_deref(), Some("bottom" | "block-end")),
         "border-collapse" => style.collapse = k.as_deref() == Some("collapse"),
         "border-spacing" => style.cell_spacing = parts(value).first().and_then(|v| len(v)).map(|l| l.or_zero(0.0)),
         "text-overflow" => style.ellipsis = k.as_deref() == Some("ellipsis"),
@@ -3286,10 +3429,10 @@ mod tests {
         let rem = Value::Length(1.0, Unit::Rem);
         let group = Value::Function(String::new(), vec![value("0.9"), value("*"), value("16")]);
         let inner = Value::Function(String::new(), vec![rem, value("/"), group]);
-        let len = calc(&[inner, value("*"), value("22")], 16.0, viewport()).expect("calc resolves");
+        let len = calc_term(&[inner, value("*"), value("22")], 16.0, viewport()).expect("calc resolves").length();
         match len {
             Len::Fixed { px, .. } => assert!((px - 22.0 * 16.0 / 14.4).abs() < 0.01, "{px}"),
-            Len::Auto => panic!("auto"),
+            Len::Auto | Len::Limits(_) => panic!("auto"),
         }
     }
 
