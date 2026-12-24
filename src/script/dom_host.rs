@@ -7,7 +7,7 @@
 //! functions and the host fires an event by running one line of script.
 use liora::runtime::JsStr;
 
-use super::dom_tree::{self, FRAGMENT, Forest};
+use super::dom_tree::{self, DOCUMENT, FRAGMENT, Forest};
 use crate::dom::{Attribute, Node, NodeType};
 use liora::{
     realm::Realm,
@@ -136,6 +136,10 @@ const CUSTOMS: u32 = 7034;
 /// `(style element, kind, index, text)`: changes its sheet's rules; false when it has no sheet.
 const EDIT_SHEET: u32 = 7035;
 const TREE_VERSION: u32 = 7036;
+/// Makes a document of its own from markup, or an empty one that takes any root element.
+const PARSE_DOCUMENT: u32 = 7037;
+/// Gives a node outside any document to one.
+const SET_OWNER: u32 = 7038;
 /// `document.__celerisSetState(hover, active, focus, focusVisible)`: the elements (node ids, 0 for
 /// none) the pointer hovers, the page is pressing and the focus is on, for `:hover`, `:active` and `:focus`.
 const SET_STATE: u32 = 7006;
@@ -275,10 +279,15 @@ pub(super) struct DocumentHost {
     customs: RefCell<Option<Rc<RefCell<Vec<usize>>>>>,
     /// Images whose `load` or `error` is still to come: they stay alive without a reference.
     loading: RefCell<HashSet<usize>>,
+    /// Whether scripts made a document besides the page's.
+    other_documents: std::cell::Cell<bool>,
+    /// Roots of detached trees that belong to such a document -> that document.
+    owners: RefCell<HashMap<usize, usize>>,
 }
 
 /// The DOM interface prototypes node wrappers are created with.
 struct Prototypes {
+    document: usize,
     text: usize,
     comment: usize,
     fragment: usize,
@@ -555,6 +564,13 @@ impl DocumentHost {
             (ATTR_VERSION, "__celerisAttrVersion", 0),
             (EDIT_SHEET, "__celerisEditSheet", 4),
             (TREE_VERSION, "__celerisTreeVersion", 0),
+            (PARSE_DOCUMENT, "__celerisParseDocument", 2),
+            (SET_OWNER, "__celerisSetOwner", 2),
+        ]);
+        // The document is a node too: it gets the Node and ParentNode
+        // members (not Element's).
+        let document_proto = heap.alloc_object();
+        methods(heap, document_proto, &[
             (GET_BY_ID, "getElementById", 1),
             (CREATE_ELEMENT, "createElement", 1),
             (CREATE_TEXT, "createTextNode", 1),
@@ -565,17 +581,6 @@ impl DocumentHost {
             (BY_TAG, "getElementsByTagName", 1),
             (BY_CLASS, "getElementsByClassName", 1),
             (CONTAINS, "contains", 1),
-        ]);
-        accessors(heap, document, &[
-            ("body", BODY, None),
-            ("head", HEAD, None),
-            ("documentElement", DOCUMENT_ELEMENT, None),
-            ("title", TITLE_GET, Some(TITLE_SET)),
-        ]);
-        // The document is a node too: it gets the Node and ParentNode
-        // members (not Element's).
-        let document_proto = heap.alloc_object();
-        methods(heap, document_proto, &[
             (APPEND_CHILD, "appendChild", 1),
             (REMOVE_CHILD, "removeChild", 1),
             (INSERT_BEFORE, "insertBefore", 2),
@@ -586,6 +591,10 @@ impl DocumentHost {
             (HAS_CHILD_NODES, "hasChildNodes", 0),
         ]);
         accessors(heap, document_proto, &[
+            ("body", BODY, None),
+            ("head", HEAD, None),
+            ("documentElement", DOCUMENT_ELEMENT, None),
+            ("title", TITLE_GET, Some(TITLE_SET)),
             ("childNodes", CHILD_NODES, None),
             ("children", CHILDREN, None),
             ("firstChild", FIRST_CHILD, None),
@@ -685,6 +694,7 @@ impl DocumentHost {
             customs: RefCell::default(),
             document,
             protos: Prototypes {
+                document: document_proto,
                 text: text_proto,
                 comment: comment_proto,
                 fragment: fragment_proto,
@@ -710,6 +720,8 @@ impl DocumentHost {
             layout,
             created_scripts: RefCell::new(Vec::new()),
             loading: RefCell::default(),
+            other_documents: std::cell::Cell::new(false),
+            owners: RefCell::default(),
         }
     }
 
@@ -736,7 +748,7 @@ impl DocumentHost {
     /// Whether the tree's root is the document node itself rather than
     /// its `<html>` element.
     fn root_is_document(&self) -> bool {
-        self.root.borrow().is_element("#document")
+        self.root.borrow().is_element(DOCUMENT)
     }
 
     fn wrapper(&self, id: usize, heap: &mut Heap) -> Value {
@@ -761,6 +773,9 @@ impl DocumentHost {
             let Some(node) = forest.get_ref(id) else { return protos.html_element };
             if dom_tree::is_fragment(node) {
                 return protos.fragment;
+            }
+            if node.is_element(DOCUMENT) {
+                return protos.document;
             }
             let tag = match node.node_type() {
                 NodeType::Text(_) => return protos.text,
@@ -804,6 +819,7 @@ impl DocumentHost {
             self.document,
             self.style_proto,
             self.class_proto,
+            protos.document,
             protos.text,
             protos.comment,
             protos.fragment,
@@ -880,6 +896,7 @@ impl DocumentHost {
                 left.extend(node.children());
             }
             self.created_scripts.borrow_mut().retain(|id| !gone.contains(id));
+            self.owners.borrow_mut().retain(|node, document| !gone.contains(node) && !gone.contains(document));
         }
         stats
     }
@@ -1062,20 +1079,31 @@ impl DocumentHost {
                 let added = self.layout.as_ref().map_or(0, |layout| layout.set_adopted_css(&text));
                 Ok(Value::Int(added as i32))
             }
-            CREATE_ELEMENT => {
-                let tag = string_argument(args, 0)?.to_ascii_lowercase();
-                if !valid_element_name(&tag) {
-                    return Err(dom_exception(heap, "InvalidCharacterError", "Invalid tag name", 5));
+            PARSE_DOCUMENT => {
+                let mut document = match args.first() {
+                    Some(Value::String(html)) => {
+                        let mut parser = crate::html::parser::Parser::new(html.to_string());
+                        parser.set_scripting(false);
+                        parser.parse().root().cloned().unwrap_or_else(|| element_node(DOCUMENT))
+                    }
+                    _ => element_node(DOCUMENT),
+                };
+                // XML has no implied elements: what was parsed is the document's own content.
+                if let Some(Value::String(xml)) = args.get(1) {
+                    for node in dom_tree::parse_fragment(&xml.to_string()) {
+                        document.add_child(node);
+                    }
                 }
-                let node = element_node(&tag);
-                if tag == "script" {
-                    self.created_scripts.borrow_mut().push(node.id());
-                }
-                Ok(self.create(node, heap))
+                self.other_documents.set(true);
+                Ok(self.create(document, heap))
             }
-            CREATE_TEXT => Ok(self.create(Node::new(NodeType::Text(string_argument(args, 0)?)), heap)),
-            CREATE_COMMENT => Ok(self.create(Node::new(NodeType::Comment(string_argument(args, 0)?)), heap)),
-            CREATE_FRAGMENT => Ok(self.create(element_node(FRAGMENT), heap)),
+            SET_OWNER => {
+                let node = self.node_argument(args, 0)?;
+                let document = self.node_argument(args, 1)?;
+                self.set_owner(node, Some(document));
+                Ok(Value::Undefined)
+            }
+            CREATE_ELEMENT | CREATE_TEXT | CREATE_COMMENT | CREATE_FRAGMENT => self.create_kind(binding, args, heap),
             BODY => Ok(self.wrap(self.first_tag(root_id, "body"), heap)),
             HEAD => Ok(self.wrap(self.first_tag(root_id, "head"), heap)),
             DOCUMENT_ELEMENT => {
@@ -1112,6 +1140,91 @@ impl DocumentHost {
             APPEND_CHILD | REMOVE_CHILD | INSERT_BEFORE | REPLACE_CHILD | HAS_CHILD_NODES | APPEND | PREPEND
             | CHILDREN | CHILD_NODES | FIRST_CHILD | LAST_CHILD | FIRST_ELEMENT | LAST_ELEMENT | ELEMENT_COUNT
             | CLONE_NODE | TEXT_GET => self.node_call(root_id, binding, args, heap),
+            _ => Err(type_error("Illegal invocation")),
+        }
+    }
+
+    fn create_kind(&self, binding: u32, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
+        let node = match binding {
+            CREATE_TEXT => Node::new(NodeType::Text(string_argument(args, 0)?)),
+            CREATE_COMMENT => Node::new(NodeType::Comment(string_argument(args, 0)?)),
+            CREATE_FRAGMENT => element_node(FRAGMENT),
+            _ => {
+                let tag = string_argument(args, 0)?.to_ascii_lowercase();
+                if !valid_element_name(&tag) {
+                    return Err(dom_exception(heap, "InvalidCharacterError", "Invalid tag name", 5));
+                }
+                let node = element_node(&tag);
+                if tag == "script" {
+                    self.created_scripts.borrow_mut().push(node.id());
+                }
+                node
+            }
+        };
+        Ok(self.create(node, heap))
+    }
+
+    /// The document besides the page's that node `id` belongs to.
+    fn other_owner(&self, id: usize) -> Option<usize> {
+        if !self.other_documents.get() {
+            return None;
+        }
+        self.with_forest(|forest| {
+            let root = forest.root_of(id)?;
+            if root != forest.root.id() && forest.get_ref(root)?.is_element(DOCUMENT) {
+                return Some(root);
+            }
+            self.owners.borrow().get(&root).copied()
+        })
+    }
+
+    /// Records which document the detached node `id` belongs to; the page's needs no record.
+    fn set_owner(&self, id: usize, document: Option<usize>) {
+        match document.filter(|document| *document != self.root.borrow().id() && *document != id) {
+            Some(document) => self.owners.borrow_mut().insert(id, document),
+            None => self.owners.borrow_mut().remove(&id),
+        };
+    }
+
+    /// Takes `id` out of its parent; it still belongs to the same document.
+    fn take_out(&self, id: usize) {
+        let owner = self.other_owner(id);
+        self.with_forest(|forest| forest.remove(id));
+        if owner.is_some() {
+            self.set_owner(id, owner);
+        }
+    }
+
+    /// Members only a document has, on one that scripts made.
+    fn other_document_call(&self, id: usize, binding: u32, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
+        match binding {
+            CREATE_ELEMENT | CREATE_TEXT | CREATE_COMMENT | CREATE_FRAGMENT => {
+                let made = self.create_kind(binding, args, heap)?;
+                let node = self.node_argument(std::slice::from_ref(&made), 0)?;
+                self.set_owner(node, Some(id));
+                Ok(made)
+            }
+            BODY => Ok(self.wrap(self.first_tag(id, "body"), heap)),
+            HEAD => Ok(self.wrap(self.first_tag(id, "head"), heap)),
+            DOCUMENT_ELEMENT => self.node_call(id, FIRST_ELEMENT, args, heap),
+            TITLE_GET => {
+                let title = self.first_tag(id, "title").map(|id| self.text_of(id)).unwrap_or_default();
+                Ok(Value::String(JsStr::from(title.split_whitespace().collect::<Vec<_>>().join(" "))))
+            }
+            TITLE_SET => {
+                let title = match (self.first_tag(id, "title"), self.first_tag(id, "head")) {
+                    (Some(title), _) => title,
+                    (None, Some(head)) => {
+                        let node = element_node("title");
+                        let title = node.id();
+                        self.with_forest(|forest| forest.detach(node));
+                        self.move_node(head, title, None, heap)?;
+                        title
+                    }
+                    _ => return Ok(Value::Undefined),
+                };
+                self.node_call(title, TEXT_SET, args, heap)
+            }
             _ => Err(type_error("Illegal invocation")),
         }
     }
@@ -1208,7 +1321,7 @@ impl DocumentHost {
                 let new = self.node_argument(args, 0)?;
                 let old = self.node_argument(args, 1)?;
                 self.move_node(id, new, Some(old), heap)?;
-                self.with_forest(|forest| forest.remove(old));
+                self.take_out(old);
                 Ok(args[1].clone())
             }
             REMOVE_CHILD => {
@@ -1217,11 +1330,13 @@ impl DocumentHost {
                 if !is_child {
                     return Err(dom_exception(heap, "NotFoundError", "The node is not a child of this node", 8));
                 }
-                self.with_forest(|forest| forest.remove(child));
+                self.take_out(child);
                 Ok(args[0].clone())
             }
             REMOVE => {
-                self.with_forest(|forest| forest.parent_of(id).is_some().then(|| forest.remove(id)));
+                if self.with_forest(|forest| forest.parent_of(id).is_some()) {
+                    self.take_out(id);
+                }
                 Ok(Value::Undefined)
             }
             APPEND | PREPEND => {
@@ -1247,8 +1362,15 @@ impl DocumentHost {
             }
             CLONE_NODE => {
                 let deep = args.first().is_some_and(truthy);
+                let owner = self.other_owner(id);
                 let copy = self.with_forest(|forest| forest.get_ref(id).map(|node| dom_tree::clone_node(node, deep)));
-                Ok(copy.map(|node| self.create(node, heap)).unwrap_or(Value::Null))
+                let Some(copy) = copy else { return Ok(Value::Null) };
+                if copy.is_element(DOCUMENT) {
+                    self.other_documents.set(true);
+                } else if owner.is_some() {
+                    self.set_owner(copy.id(), owner);
+                }
+                Ok(self.create(copy, heap))
             }
             QUERY_SELECTOR | QUERY_SELECTOR_ALL | BY_TAG | BY_CLASS => self.search(id, binding, args, heap, false),
             MATCHES | CLOSEST => {
@@ -1273,6 +1395,14 @@ impl DocumentHost {
                 } else {
                     Ok(self.wrap(found, heap))
                 }
+            }
+            GET_BY_ID => {
+                let wanted = string_argument(args, 0)?;
+                let found = self.with_forest(|forest| if wanted.is_empty() { None } else { find_id(forest.get_ref(id)?, &wanted).map(Node::id) });
+                Ok(self.wrap(found, heap))
+            }
+            CREATE_ELEMENT | CREATE_TEXT | CREATE_COMMENT | CREATE_FRAGMENT | BODY | HEAD | DOCUMENT_ELEMENT | TITLE_GET | TITLE_SET => {
+                self.other_document_call(id, binding, args, heap)
             }
             HAS_CHILD_NODES => Ok(Value::Bool(self.with_forest(|forest| forest.get_ref(id).is_some_and(|n| !n.children().is_empty())))),
             NOTHING => Ok(Value::Undefined),
@@ -1347,7 +1477,12 @@ impl DocumentHost {
 
     fn move_node(&self, parent: usize, child: usize, before: Option<usize>, heap: &mut Heap) -> Result<(), Value> {
         self.with_forest(|forest| forest.insert(parent, child, before))
-            .map_err(|name| dom_exception(heap, name, "The node cannot be inserted here", if name == "NotFoundError" { 8 } else { 3 }))
+            .map_err(|name| dom_exception(heap, name, "The node cannot be inserted here", if name == "NotFoundError" { 8 } else { 3 }))?;
+        // It belongs to the document of its new place now.
+        if self.other_documents.get() {
+            self.set_owner(child, None);
+        }
+        Ok(())
     }
 
     /// Setting a textarea's value does not change its child nodes in a browser. When the textarea
@@ -1420,6 +1555,7 @@ impl DocumentHost {
             }
             TAG_NAME | NODE_NAME => Ok(self.with_forest(|forest| match forest.get_ref(id).map(Node::node_type) {
                 Some(NodeType::Element { tag_name, .. }) if tag_name == FRAGMENT => Value::String(FRAGMENT.into()),
+                Some(NodeType::Element { tag_name, .. }) if tag_name == DOCUMENT => Value::String(DOCUMENT.into()),
                 Some(NodeType::Element { tag_name, .. }) => Value::String(JsStr::from(tag_name.to_ascii_uppercase())),
                 Some(NodeType::Text(_)) if binding == NODE_NAME => Value::String("#text".into()),
                 Some(NodeType::Comment(_)) if binding == NODE_NAME => Value::String("#comment".into()),
@@ -1427,6 +1563,7 @@ impl DocumentHost {
             })),
             NODE_TYPE => Ok(Value::Int(self.with_forest(|forest| match forest.get_ref(id) {
                 Some(node) if dom_tree::is_fragment(node) => 11,
+                Some(node) if node.is_element(DOCUMENT) => 9,
                 Some(node) => match node.node_type() {
                     NodeType::Element { .. } => 1,
                     NodeType::Text(_) => 3,
@@ -1514,7 +1651,11 @@ impl DocumentHost {
                 });
                 Ok(Value::Undefined)
             }
-            OWNER_DOCUMENT => Ok(Value::Object(self.document)),
+            OWNER_DOCUMENT => Ok(match self.other_owner(id) {
+                Some(document) if document == id => Value::Null,
+                Some(document) => self.wrapper(document, heap),
+                None => Value::Object(self.document),
+            }),
             IS_CONNECTED => Ok(Value::Bool(self.with_forest(|forest| forest.is_connected(id)))),
             b if (REFLECT_GET..REFLECT_GET + REFLECTED.len() as u32).contains(&b) => {
                 let attribute = REFLECTED[(b - REFLECT_GET) as usize].1;

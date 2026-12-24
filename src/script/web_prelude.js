@@ -2153,12 +2153,15 @@
   nodeProto.cloneNode = function () {
     var copy = plainClone.apply(this, arguments);
     if (!customCount) return copy;
+    if (this.nodeType === 9 || this.ownerDocument !== document) return copy;
     var root = this;
     while (root.parentNode) root = root.parentNode;
     return root.__celerisInert ? copy : upgradeCopy(copy);
   };
   document.importNode = function (node, deep) {
+    if (node.nodeType === 9) throw new DOMException("Failed to execute 'importNode' on 'Document': The node provided is a document, which may not be imported.", 'NotSupportedError');
     var copy = plainClone.call(node, !!deep);
+    document.__celerisSetOwner(copy, document);
     return customCount ? upgradeCopy(copy) : copy;
   };
 
@@ -2291,16 +2294,17 @@
     });
   })();
 
-  // DOMParser parses markup into a created document (the same tree type as document.implementation).
-  // The markup goes through innerHTML on a holder, so a leading <html>/<head>/<body> tag is dropped while
-  // its contents are kept; the nodes then move into the created document's body.
+  // XML goes through the HTML rules for markup too; only the document around it differs.
   function DOMParser() {}
-  DOMParser.prototype.parseFromString = function (text) {
-    var doc = document.implementation.createHTMLDocument('');
-    var holder = document.createElement('div');
-    holder.innerHTML = String(text);
-    while (holder.firstChild) doc.body.appendChild(holder.firstChild);
-    return doc;
+  DOMParser.prototype.parseFromString = function (text, type) {
+    type = String(type);
+    if (type === 'text/html') return document.__celerisParseDocument(String(text));
+    if (['text/xml', 'application/xml', 'application/xhtml+xml', 'image/svg+xml'].indexOf(type) < 0) {
+      throw new TypeError("Failed to execute 'parseFromString' on 'DOMParser': The provided value '" + type + "' is not a valid enum value of type SupportedType.");
+    }
+    var made = document.__celerisParseDocument(null, String(text));
+    made.contentType = type;
+    return made;
   };
   window.DOMParser = DOMParser;
 

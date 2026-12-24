@@ -11,6 +11,9 @@ use std::collections::HashMap;
 /// Tag name of the element standing in for a `DocumentFragment`.
 pub(super) const FRAGMENT: &str = "#document-fragment";
 
+/// Tag name of a document node.
+pub(super) const DOCUMENT: &str = "#document";
+
 /// Trees outside the document, by the ID of their root node.
 pub(super) type Detached = HashMap<usize, Node>;
 
@@ -145,6 +148,11 @@ impl Forest<'_> {
     /// Whether `id` is `ancestor` or below it.
     pub fn contains(&self, ancestor: usize, id: usize) -> bool {
         ancestor == id && self.place(id).is_some() || self.ancestors(id).iter().any(|node| node.id() == ancestor)
+    }
+
+    /// The root of the tree `id` is in.
+    pub fn root_of(&self, id: usize) -> Option<usize> {
+        self.place(id).map(|place| place.tree)
     }
 
     /// Whether `id` is in the document.
@@ -315,7 +323,7 @@ pub(crate) fn serialize(node: &Node, out: &mut String) {
             out.push_str("-->");
         }
         NodeType::Element { tag_name, attributes, .. } => {
-            if tag_name == FRAGMENT {
+            if tag_name == FRAGMENT || tag_name == DOCUMENT {
                 serialize_children(node, out);
                 return;
             }

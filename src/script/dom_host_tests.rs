@@ -1693,3 +1693,38 @@ fn the_performance_api_records_marks_measures_and_the_navigation() {
         "seen measure:all,mark:a,measure:ab,measure:len,mark:b", "navigation true", "true",
     ]);
 }
+
+#[test]
+fn parsed_documents_own_their_nodes() {
+    let (mut engine, _root, rx) = page("<html><head><title>page</title></head><body><p id='live'></p></body></html>");
+    engine.run_script(r#"
+        class Frame extends HTMLElement {}
+        customElements.define('x-frame', Frame);
+        var made = new DOMParser().parseFromString("\n<!DOCTYPE html>\n<html lang='ko'><head><title> New  one </title></head><body class='b'><x-frame id='f'><i>x</i></x-frame></body></html>", 'text/html');
+        var frame = made.querySelector('x-frame#f');
+        console.log(made instanceof Document, made.nodeType, made.nodeName, made !== document, made.title, made.documentElement.lang || made.documentElement.getAttribute('lang'), made.body.className);
+        console.log(made.documentElement.parentNode === made, made.body.children.length, made.getElementById('f') === frame, made.getElementById('live'), document.getElementById('f'));
+        console.log(frame.ownerDocument === made, frame.firstChild.ownerDocument === made, made.ownerDocument, made.defaultView, frame instanceof Frame);
+        var taken = document.importNode(frame, true);
+        console.log(taken instanceof Frame, taken.ownerDocument === document, taken.firstChild.ownerDocument === document, frame.ownerDocument === made);
+        console.log(frame.cloneNode(true) instanceof Frame, frame.cloneNode(true).ownerDocument === made, made.cloneNode(true).body.innerHTML);
+        frame.remove();
+        console.log(frame.ownerDocument === made, frame.parentNode);
+        document.body.appendChild(frame);
+        console.log(frame.ownerDocument === document, frame instanceof Frame);
+        frame.remove();
+        console.log(frame.ownerDocument === document);
+        var own = made.createElement('b'), svg = made.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        console.log(own.ownerDocument === made, svg.ownerDocument === made, made.adoptNode ? document.adoptNode(own).ownerDocument === document : '');
+        var empty = document.implementation.createHTMLDocument('t');
+        console.log(empty.title, empty.head.innerHTML, empty.body.childNodes.length, document.title);
+        var xml = new DOMParser().parseFromString('<svg viewBox="0 0 1 1"><path d="M0"/></svg>', 'image/svg+xml');
+        console.log(xml.documentElement.nodeName.toLowerCase(), xml.body, xml.querySelectorAll('path').length, xml.contentType);
+        try { new DOMParser().parseFromString('', 'nope'); } catch (error) { console.log(error.name); }
+    "#, "documents.js").unwrap();
+    assert_eq!(logs(&rx), [
+        "true 9 #document true New one ko b", "true 1 true null null", "true true null null false",
+        "true true true true", "false true <x-frame id=\"f\"><i>x</i></x-frame>", "true null", "true true", "true", "true true true",
+        "t <title>t</title> 0 page", "svg null 1 image/svg+xml", "TypeError",
+    ]);
+}

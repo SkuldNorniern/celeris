@@ -454,46 +454,44 @@
     return true;
   }
 
-  // DOMImplementation. A created document is a detached html/head/body
-  // tree with the Document members libraries use to parse markup into it
-  // (jQuery.parseHTML, template engines); its nodes live in this page's
-  // node store, so their ownerDocument is the page document.
-  function createdDocument(html, head, body) {
-    return {
-      nodeType: 9,
-      nodeName: '#document',
-      documentElement: html,
-      head: head,
-      body: body,
-      childNodes: [html],
-      firstChild: html,
-      createElement: function (name) { return document.createElement(name); },
-      createTextNode: function (text) { return document.createTextNode(text); },
-      createComment: function (text) { return document.createComment(text); },
-      createDocumentFragment: function () { return document.createDocumentFragment(); },
-      querySelector: function (selector) { return html.querySelector(selector); },
-      querySelectorAll: function (selector) { return html.querySelectorAll(selector); },
-      getElementsByTagName: function (name) { return html.getElementsByTagName(name); },
-      getElementById: function (id) { return html.querySelector('#' + id); },
-      implementation: document.implementation
-    };
-  }
+  // DOMImplementation. A created document is a document node of its own in the host.
   document.implementation = {
     createHTMLDocument: function (title) {
-      var html = document.createElement('html');
-      var head = document.createElement('head');
-      var body = document.createElement('body');
-      html.appendChild(head);
-      html.appendChild(body);
-      if (title !== undefined) {
-        var element = document.createElement('title');
-        element.textContent = String(title);
-        head.appendChild(element);
-      }
-      return createdDocument(html, head, body);
+      var made = document.__celerisParseDocument('');
+      if (title !== undefined) made.title = title;
+      return made;
+    },
+    createDocument: function (namespace, name) {
+      var made = document.__celerisParseDocument();
+      if (name) made.appendChild(made.createElementNS(namespace, name));
+      return made;
+    },
+    createDocumentType: function (name, publicId, systemId) {
+      return { nodeType: 10, nodeName: String(name), name: String(name), publicId: String(publicId || ''), systemId: String(systemId || '') };
     },
     hasFeature: function () { return true; }
   };
+  // What the page's document has as its own members, for the documents scripts make.
+  (function () {
+    var proto = window.Document.prototype;
+    ['createElementNS', 'createAttribute', 'createAttributeNS', 'createEvent', 'createRange', 'createTreeWalker', 'createNodeIterator',
+      'createProcessingInstruction', 'createCDATASection', 'importNode', 'adoptNode'].forEach(function (name) {
+      proto[name] = function () {
+        if (typeof document[name] !== 'function' || document[name] === proto[name]) throw new TypeError(name + ' is not a function');
+        var made = document[name].apply(document, arguments);
+        if (made && made.nodeType && made.nodeType !== 2 && this !== document) document.__celerisSetOwner(made, this);
+        return made;
+      };
+    });
+    Object.defineProperty(proto, 'implementation', { get: function () { return document.implementation; }, configurable: true });
+    [['readyState', 'complete'], ['compatMode', 'CSS1Compat'], ['characterSet', 'UTF-8'], ['contentType', 'text/html'], ['defaultView', null], ['location', null],
+      ['doctype', null], ['cookie', ''], ['activeElement', null], ['hidden', true], ['visibilityState', 'hidden']].forEach(function (pair) {
+      Object.defineProperty(proto, pair[0], { value: pair[1], writable: true, configurable: true });
+    });
+    ['URL', 'documentURI', 'baseURI'].forEach(function (name) {
+      Object.defineProperty(proto, name, { get: function () { return this === document || name !== 'baseURI' ? location.href : document.baseURI; }, set: function (value) { Object.defineProperty(this, name, { value: value, writable: true, enumerable: true, configurable: true }); }, configurable: true });
+    });
+  })();
 
   document.readyState = 'loading';
 
@@ -633,13 +631,11 @@
     });
   })();
 
-  // Nodes live in one document here, so importing and adopting keep the node as it is.
-  if (typeof document.importNode !== 'function') {
-    document.importNode = function (node, deep) { return node.cloneNode(!!deep); };
-  }
-  if (typeof document.adoptNode !== 'function') {
-    document.adoptNode = function (node) { return node; };
-  }
+  document.adoptNode = function (node) {
+    if (node.parentNode) node.parentNode.removeChild(node);
+    document.__celerisSetOwner(node, document);
+    return node;
+  };
 
   // cloneNode(true) copies a template's content with it: the content is kept beside the template
   // (see web_prelude's `content`), so the host's clone, which copies children, is followed by
