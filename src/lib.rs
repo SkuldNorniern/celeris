@@ -3917,6 +3917,44 @@ window.addEventListener('mousemove', function (e) { console.log('mouse ' + e.cli
         assert!(seen.contains(&"link load rgb(255, 0, 0)".to_string()), "{seen:?}");
     }
 
+    #[tokio::test]
+    async fn links_and_scripts_load_however_they_are_inserted() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html("<html><head></head><body><p id='a'>a</p><p id='b'>b</p><p id='c'>c</p><p id='d'>d</p><p id='e'>e</p><div id='box'></div></body></html>", "https://example.test/").await.unwrap();
+        browser.evaluate_script(
+            r#"function sheet(id) { return '<link rel="stylesheet" href="data:text/css,%23' + id + '%20%7B%20color%3A%20red%20%7D">'; }
+            setTimeout(function () {
+                var other = new DOMParser().parseFromString(sheet('a') + '<script>console.log("parsed ran")<\/script>', 'text/html');
+                document.head.append(...Array.from(other.head.children, function (node) { return document.importNode(node, true); }).filter(function (node) { return node.tagName === 'LINK'; }));
+                document.getElementById('box').innerHTML = '<section>' + sheet('b') + '<script>console.log("markup ran")<\/script></section>';
+                var holder = document.createElement('div'), inner = document.createElement('script');
+                inner.textContent = 'console.log("nested ran")';
+                holder.innerHTML = sheet('c');
+                holder.appendChild(inner);
+                console.log('not in the page yet');
+                document.body.appendChild(holder);
+                document.head.appendChild(holder);
+                var late = document.createElement('link');
+                late.rel = 'stylesheet';
+                document.head.appendChild(late);
+                late.href = 'data:text/css,%23d%20%7B%20color%3A%20red%20%7D';
+                var template = document.createElement('template');
+                template.innerHTML = sheet('e');
+                document.body.appendChild(template);
+            }, 10);"#,
+            "inserted.js",
+        ).unwrap();
+        for _ in 0..120 {
+            browser.pump();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        browser.evaluate_script("console.log(['a', 'b', 'c', 'd', 'e'].map(function (id) { return getComputedStyle(document.getElementById(id)).color === 'rgb(255, 0, 0)'; }).join())", "colours.js").unwrap();
+        let seen: Vec<String> = rx.try_iter().map(|(_, message)| message).collect();
+        assert_eq!(seen, ["not in the page yet", "nested ran", "true,true,true,true,false"]);
+    }
+
     /// Clicks the center of the first box of the element `id`, as a user would.
     async fn click_element(browser: &mut super::Browser, id: &str) -> super::ClickOutcome {
         let list = browser.reflow().unwrap();

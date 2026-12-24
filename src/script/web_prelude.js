@@ -2031,30 +2031,40 @@
       fire(false);
     });
   }
+  // A script runs once, wherever it is moved later.
+  var startedScripts = new WeakSet();
   function insertedNode(child) {
-    if (!child || child.nodeType !== 1) return;
-    var tag = child.tagName ? child.tagName.toUpperCase() : '';
-    if (tag === 'LINK') {
+    if (child.tagName === 'LINK') {
       var rel = (child.getAttribute('rel') || '').toLowerCase().split(/\s+/);
       if (rel.indexOf('stylesheet') >= 0) { if (insertedLive()) insertedLink(child); }
       else insertedOtherLink(child);
       return;
     }
-    if (!insertedLive()) return;
-    if (tag === 'SCRIPT') insertedScript(child);
+    if (!insertedLive() || startedScripts.has(child)) return;
+    // Without an address or text it waits for them.
+    if (!child.getAttribute('src') && !child.textContent) return;
+    startedScripts.add(child);
+    insertedScript(child);
   }
-  var appendToNode = nodeProto.appendChild;
-  nodeProto.appendChild = function (child) {
-    var result = appendToNode.apply(this, arguments);
-    insertedNode(child);
-    return result;
-  };
-  var insertBeforeNode = nodeProto.insertBefore;
-  nodeProto.insertBefore = function (child) {
-    var result = insertBeforeNode.apply(this, arguments);
-    insertedNode(child);
-    return result;
-  };
+  // The host notes the links and scripts that come into the document, however they do. The common
+  // ways ask for their files at once; the engine asks after each task for the rest.
+  function takeInserted() {
+    var list = document.__celerisInserted();
+    for (var i = 0; list && i < list.length; i++) insertedNode(list[i]);
+  }
+  window.__celeris_take_inserted = takeInserted;
+  function withInserted(proto, name) {
+    var native = proto[name];
+    proto[name] = function () {
+      var result = native.apply(this, arguments);
+      takeInserted();
+      return result;
+    };
+  }
+  ['appendChild', 'insertBefore', 'replaceChild'].forEach(function (name) { withInserted(nodeProto, name); });
+  [window.Element, window.DocumentFragment].forEach(function (owner) {
+    ['append', 'prepend'].forEach(function (name) { withInserted(owner.prototype, name); });
+  });
 
   // ---- Tree position ---------------------------------------------------------
   // compareDocumentPosition and friends, for every node kind: a node's chain of
@@ -2152,6 +2162,7 @@
   var plainClone = nodeProto.cloneNode;
   nodeProto.cloneNode = function () {
     var copy = plainClone.apply(this, arguments);
+    if (this.nodeType === 11 && this.__celerisInert) document.__celerisStartable(copy);
     if (!customCount) return copy;
     if (this.nodeType === 9 || this.ownerDocument !== document) return copy;
     var root = this;
@@ -2162,6 +2173,7 @@
     if (node.nodeType === 9) throw new DOMException("Failed to execute 'importNode' on 'Document': The node provided is a document, which may not be imported.", 'NotSupportedError');
     var copy = plainClone.call(node, !!deep);
     document.__celerisSetOwner(copy, document);
+    if (node.nodeType === 11 && node.__celerisInert) document.__celerisStartable(copy);
     return customCount ? upgradeCopy(copy) : copy;
   };
 

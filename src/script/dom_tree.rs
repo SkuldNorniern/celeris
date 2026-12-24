@@ -32,6 +32,28 @@ pub(super) struct Forest<'a> {
     pub layout_touched: bool,
     /// Elements with a custom name that were inserted or removed, once a page defines any.
     pub customs: Option<&'a RefCell<Vec<usize>>>,
+    /// Links and scripts that came into the document, for their files to be loaded.
+    pub loads: Option<&'a RefCell<Vec<Load>>>,
+}
+
+/// An element with a file to load that came into the document.
+pub(super) struct Load {
+    pub node: usize,
+    pub script: bool,
+    /// Whether the element itself was inserted, rather than something around it.
+    pub direct: bool,
+}
+
+/// Adds the links and scripts in `node`'s tree. What a template holds is not part of the page.
+fn loading(node: &Node, direct: bool, out: &mut Vec<Load>) {
+    if node.is_element("template") {
+        return;
+    }
+    let script = node.is_element("script");
+    if script || node.is_element("link") {
+        out.push(Load { node: node.id(), script, direct });
+    }
+    node.children().iter().for_each(|child| loading(child, false, out));
 }
 
 /// Adds the elements with a custom element's name in `node`'s tree, in tree order.
@@ -210,6 +232,11 @@ impl Forest<'_> {
         };
         let index = before.and_then(|before| self.parent_of(before)).map(|(_, index)| index);
         let customs = self.customs;
+        if let Some(loads) = self.loads
+            && self.is_connected(parent)
+        {
+            moved.iter().for_each(|node| loading(node, true, &mut loads.borrow_mut()));
+        }
         let Some(target) = self.get(parent) else {
             for node in moved {
                 self.detach(node);
@@ -238,6 +265,11 @@ impl Forest<'_> {
         if let Some(node) = self.get_ref(id) {
             note_children(node, &mut self.hints.borrow_mut());
             node.children().iter().for_each(|child| self.note_customs(child));
+            if let Some(loads) = self.loads
+                && self.is_connected(id)
+            {
+                node.children().iter().for_each(|child| loading(child, false, &mut loads.borrow_mut()));
+            }
         }
         for node in old {
             self.detach(node);
@@ -495,7 +527,7 @@ mod tests {
         let div = element("div");
         let div_id = div.id();
         detached.insert(div_id, div);
-        let mut forest = Forest { root: &mut root, detached: &mut detached, hints: &hints, mutated: false, layout_touched: false, customs: None };
+        let mut forest = Forest { root: &mut root, detached: &mut detached, hints: &hints, mutated: false, layout_touched: false, customs: None, loads: None };
         forest.insert(body_id, div_id, Some(p_id)).unwrap();
         assert_eq!(forest.parent_of(div_id), Some((body_id, 0)));
         assert_eq!(forest.insert(div_id, body_id, None), Err("HierarchyRequestError"));
@@ -510,7 +542,7 @@ mod tests {
         let ids: Vec<usize> = (0..5).map(|_| { let li = element("li"); let id = li.id(); root.add_child(li); id }).collect();
         let mut detached = super::Detached::new();
         let hints = super::Hints::default();
-        let find = |root: &mut crate::dom::Node, detached: &mut super::Detached, id| Forest { root, detached, hints: &hints, mutated: false, layout_touched: false, customs: None }.parent_of(id).map(|(_, at)| at);
+        let find = |root: &mut crate::dom::Node, detached: &mut super::Detached, id| Forest { root, detached, hints: &hints, mutated: false, layout_touched: false, customs: None, loads: None }.parent_of(id).map(|(_, at)| at);
         assert_eq!(find(&mut root, &mut detached, ids[4]), Some(4));
         root.children_mut().remove(0);
         root.children_mut().swap(0, 3);
@@ -520,7 +552,7 @@ mod tests {
         let wrapper = element("ul");
         let old = std::mem::replace(&mut root, wrapper);
         root.add_child(old);
-        assert!(Forest { root: &mut root, detached: &mut detached, hints: &hints, mutated: false, layout_touched: false, customs: None }.is_connected(ids[2]));
+        assert!(Forest { root: &mut root, detached: &mut detached, hints: &hints, mutated: false, layout_touched: false, customs: None, loads: None }.is_connected(ids[2]));
     }
 
     #[test]

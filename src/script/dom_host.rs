@@ -140,6 +140,10 @@ const TREE_VERSION: u32 = 7036;
 const PARSE_DOCUMENT: u32 = 7037;
 /// Gives a node outside any document to one.
 const SET_OWNER: u32 = 7038;
+/// The links and scripts inserted since the last call, for their files to be loaded.
+const INSERTED: u32 = 7039;
+/// Lets the scripts in a copy of a template's contents run once inserted.
+const STARTABLE: u32 = 7040;
 /// `document.__celerisSetState(hover, active, focus, focusVisible)`: the elements (node ids, 0 for
 /// none) the pointer hovers, the page is pressing and the focus is on, for `:hover`, `:active` and `:focus`.
 const SET_STATE: u32 = 7006;
@@ -283,6 +287,8 @@ pub(super) struct DocumentHost {
     other_documents: std::cell::Cell<bool>,
     /// Roots of detached trees that belong to such a document -> that document.
     owners: RefCell<HashMap<usize, usize>>,
+    /// Links and scripts whose files are to be loaded, as they came into the document.
+    loads: RefCell<Vec<dom_tree::Load>>,
 }
 
 /// The DOM interface prototypes node wrappers are created with.
@@ -566,6 +572,8 @@ impl DocumentHost {
             (TREE_VERSION, "__celerisTreeVersion", 0),
             (PARSE_DOCUMENT, "__celerisParseDocument", 2),
             (SET_OWNER, "__celerisSetOwner", 2),
+            (INSERTED, "__celerisInserted", 0),
+            (STARTABLE, "__celerisStartable", 1),
         ]);
         // The document is a node too: it gets the Node and ParentNode
         // members (not Element's).
@@ -722,6 +730,7 @@ impl DocumentHost {
             loading: RefCell::default(),
             other_documents: std::cell::Cell::new(false),
             owners: RefCell::default(),
+            loads: RefCell::default(),
         }
     }
 
@@ -729,7 +738,7 @@ impl DocumentHost {
         let mut root = self.root.borrow_mut();
         let mut detached = self.detached.borrow_mut();
         let customs = self.customs.borrow().clone();
-        let mut forest = Forest { root: &mut root, detached: &mut detached, hints: &self.node_hints, mutated: false, layout_touched: false, customs: customs.as_deref() };
+        let mut forest = Forest { root: &mut root, detached: &mut detached, hints: &self.node_hints, mutated: false, layout_touched: false, customs: customs.as_deref(), loads: Some(&self.loads) };
         let result = work(&mut forest);
         // Only a forest that handed out a node for mutation can change the layout;
         // queries leave a clean layout alone.
@@ -899,6 +908,11 @@ impl DocumentHost {
             self.owners.borrow_mut().retain(|node, document| !gone.contains(node) && !gone.contains(document));
         }
         stats
+    }
+
+    /// Whether links or scripts came into the document whose files are not asked for yet.
+    pub(super) fn has_loads(&self) -> bool {
+        !self.loads.borrow().is_empty()
     }
 
     /// The `<script>` elements scripts have created, oldest first.
@@ -1101,6 +1115,28 @@ impl DocumentHost {
                 let node = self.node_argument(args, 0)?;
                 let document = self.node_argument(args, 1)?;
                 self.set_owner(node, Some(document));
+                Ok(Value::Undefined)
+            }
+            INSERTED => {
+                let loads = std::mem::take(&mut *self.loads.borrow_mut());
+                if loads.is_empty() {
+                    return Ok(Value::Undefined);
+                }
+                // A script from markup does not run, unless scripts put it there themselves.
+                let created = self.created_scripts.borrow();
+                let ids: Vec<usize> = loads.iter().filter(|load| !load.script || load.direct || created.contains(&load.node)).map(|load| load.node).collect();
+                Ok(if ids.is_empty() { Value::Undefined } else { self.list(ids, false, heap) })
+            }
+            STARTABLE => {
+                let node = self.node_argument(args, 0)?;
+                let scripts = self.with_forest(|forest| {
+                    let mut out = Vec::new();
+                    if let Some(node) = forest.get_ref(node) {
+                        dom_tree::descendants(node, &mut Vec::new(), &|n, _| n.is_element("script"), usize::MAX, &mut out);
+                    }
+                    out
+                });
+                self.created_scripts.borrow_mut().extend(scripts);
                 Ok(Value::Undefined)
             }
             CREATE_ELEMENT | CREATE_TEXT | CREATE_COMMENT | CREATE_FRAGMENT => self.create_kind(binding, args, heap),
@@ -1365,6 +1401,13 @@ impl DocumentHost {
                 let owner = self.other_owner(id);
                 let copy = self.with_forest(|forest| forest.get_ref(id).map(|node| dom_tree::clone_node(node, deep)));
                 let Some(copy) = copy else { return Ok(Value::Null) };
+                if deep {
+                    self.with_forest(|forest| {
+                        if let Some(node) = forest.get_ref(id) {
+                            copied_scripts(node, &copy, &mut self.created_scripts.borrow_mut());
+                        }
+                    });
+                }
                 if copy.is_element(DOCUMENT) {
                     self.other_documents.set(true);
                 } else if owner.is_some() {
@@ -1882,6 +1925,16 @@ impl DocumentHost {
             layout.image_changes.borrow_mut().push((id, source));
             self.loading.borrow_mut().insert(id);
         }
+        // A link or script in the page that gets its address now loads now.
+        if matches!(name, "href" | "rel" | "src") {
+            let load = self.with_forest(|forest| {
+                let node = forest.get_ref(id)?;
+                let script = name == "src" && node.is_element("script");
+                let link = name != "src" && node.is_element("link");
+                ((script || link) && forest.is_connected(id)).then_some(dom_tree::Load { node: id, script, direct: true })
+            });
+            self.loads.borrow_mut().extend(load);
+        }
     }
 
     fn attribute_call(&self, id: usize, binding: u32, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
@@ -2081,6 +2134,14 @@ impl DocumentHost {
             _ => Err(type_error("Illegal invocation")),
         }
     }
+}
+
+/// Copies of scripts that scripts created count as created too.
+fn copied_scripts(node: &Node, copy: &Node, created: &mut Vec<usize>) {
+    if node.is_element("script") && created.contains(&node.id()) {
+        created.push(copy.id());
+    }
+    node.children().iter().zip(copy.children()).for_each(|(node, copy)| copied_scripts(node, copy, created));
 }
 
 fn element_node(tag: &str) -> Node {

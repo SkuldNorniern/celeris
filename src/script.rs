@@ -601,6 +601,11 @@ mod liora_engine {
         /// anything was handled.
         fn flush_inserted(&mut self) -> bool {
             let mut handled = false;
+            if self.document.as_ref().is_some_and(|document| document.has_loads())
+                && let Err(error) = self.run_script("__celeris_take_inserted();", "inserted")
+            {
+                warn_error(&error);
+            }
             for (node, text) in self.web.take_link_sheets() {
                 handled = true;
                 if let Some(layout) = &self.layout {
