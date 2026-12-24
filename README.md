@@ -1,114 +1,39 @@
-# Celeris Browser Engine
+# Celeris
 
-Celeris is a high-performance, ground-up browser engine written in Rust, designed to redefine speed, reliability, and efficiency in web browsing.
+Browser engine written from scratch in Rust. No WebView, no Servo or Chromium parts.
 
-## Features
+It loads a page, runs its scripts, and gives back a display list. It has no window of its own: the browser that embeds it draws the page. [Rune](https://github.com/SkuldNorniern/rune) is that browser.
 
-- **Pure Rust Implementation**: (In development) Built from the ground up in Rust for maximum safety and performance
-- **Modern Architecture**: (In development) Clean separation of concerns with modular design
-- **HTML5 Parser**: (In development) Custom HTML parser with robust error handling
-- **CSS3 Support**: (In development) Advanced CSS parsing and styling engine
-- **Network Stack**: (In development) Custom networking layer with HTTP/HTTPS support
-- **Rendering Engine**: (In development) Headless layout and display-list pipeline; UI and windowing live in the embedding browser
-- **JavaScript**: (In development) Page scripts run on [Liora](https://github.com/SkuldNorniern/liora); DOM bindings are not wired yet
-- **Developer Tools**: (In development) Built-in debugging and logging capabilities
+Status: in development. Many real sites load and work, others still have broken layout or script errors.
 
-## Project Structure
+## What works
 
-```
-src/
-├── css/           # CSS parsing and styling engine
-├── dom/           # DOM tree implementation
-├── html/          # HTML parsing and tokenization
-├── javascript/    # JavaScript engine (WIP)
-├── networking/    # HTTP/HTTPS client implementation
-├── rendering/     # Layout and painting engine
-└── logger.rs      # Logging infrastructure
-```
+- HTML parsing, and CSS with flex, grid, tables, floats, custom properties, media and container queries
+- Page scripts on [Liora](https://github.com/SkuldNorniern/liora), with the DOM, events, `fetch`, workers, modules, IndexedDB and WebSocket
+- Forms, text selection, scrolling, frames
+- HTTP/1.1 over TLS (rustls), cookies, connection reuse, gzip and deflate
+- Layout and styling spread over several threads
 
-## Getting Started
+Not there yet: video playback, web fonts, CSS animations.
 
-### Prerequisites
+## Use
 
-- Rust 1.70 or higher
-- Cargo package manager
+Rust 1.90 or newer.
 
-### Installation
-
-1. Clone the repository:
-```bash
-git clone https://github.com/SkuldNorniern/celeris.git
-cd celeris
-```
-
-2. Build the project:
 ```bash
 cargo build --release
-```
-
-### Usage
-
-Run Celeris with a URL:
-```bash
-cargo run --release
-```
-
-Then enter a URL when prompted, or press Enter to load the default page (example.com).
-
-### Reference shell
-
-`celeris-shell` is a minimal [Aurea](https://github.com/SkuldNorniern/aurea) window for looking at pages rendered by the engine. It is a test harness, not a browser; the engine itself has no GUI.
-
-```bash
 cargo run -p celeris-shell -- https://example.com
 ```
 
-Keys: `Ctrl+L` address, `Enter` go, `Alt+Left/Right` back/forward, `F5` reload, `F12` console/log panel.
+`celeris-shell` is a small [Aurea](https://github.com/SkuldNorniern/aurea) window for looking at pages, only for testing. `Ctrl+L` address, `Enter` go, `Alt+Left/Right` back and forward, `F5` reload, `F12` log panel.
 
-## Configuration
+`CELERIS_PROFILE=1` prints where the load time went.
 
-Celeris can be configured through the `BrowserConfig` struct:
+## Source
 
-```rust
-let config = BrowserConfig {
-    headless: true,  // Run in headless mode
-    debug: true,     // Enable debug output
-};
-```
-
-## Features in Detail
-
-### Networking
-
-- Support for HTTP/1.1 and HTTPS
-- Custom TLS implementation using rustls
-- Efficient async I/O with tokio
-
-### DOM Implementation
-
-- Complete DOM tree representation
-- Efficient node manipulation
-- Event handling system
-
-### CSS Engine
-
-- Selector parsing and matching
-- Style computation and inheritance
-- Specificity calculation
-
-### Rendering Pipeline
-
-- Layout engine with block and inline formatting
-- Painting to an offscreen buffer
-- Support for headless rendering
-
-## Development Status
-
-Celeris is currently in active development. The following features are planned or in progress:
-
-- [ ] Complete JavaScript engine integration
-- [ ] Full CSS3 support
-- [ ] Web Workers support
-- [ ] WebAssembly support
-- [ ] GPU acceleration
-- [ ] Extended developer tools
+- `src/html`, `src/css`, `src/dom` parsing, styles, the tree
+- `src/rendering` layout and display lists
+- `src/script` page scripts and the web APIs
+- `src/networking` HTTP, cookies, WebSocket
+- `src/forms`, `src/storage.rs`, `src/indexed_db.rs` controls and stored data
+- `shell` the test window
