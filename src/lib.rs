@@ -116,6 +116,8 @@ pub struct Browser {
     frame_depth: u32,
     /// The embedder's text measurer, handed on to child frames.
     measure: Option<std::sync::Arc<dyn rendering::TextMeasure>>,
+    /// Whether the user pressed the pointer or a key on the page.
+    acted: bool,
     /// Plays the pages' video and sound.
     media: Option<std::sync::Arc<dyn media::MediaBackend>>,
     /// Where `import()` requests complete: the graphs fetched for them, sent from their tasks.
@@ -383,6 +385,7 @@ impl Browser {
             select_popup: None,
             frame_depth: 0,
             measure: None,
+            acted: false,
             media: None,
             import_tx,
             import_rx,
@@ -552,6 +555,7 @@ impl Browser {
     /// field's form or clicks a link or button, and Space clicks a button on keyup.
     /// Do not also send the typed character through [`Browser::text_input`].
     pub fn key_down(&mut self, key: &str, code: &str, modifiers: Modifiers) -> KeyOutcome {
+        self.acted |= key != "Escape";
         self.key_event("keydown", key, code, modifiers)
     }
 
@@ -1094,6 +1098,19 @@ impl Browser {
         self.media = Some(backend);
     }
 
+    /// The user came to the next page from one of its site they acted on, so it may play sound
+    /// before they act on it.
+    pub fn set_user_active(&mut self) {
+        self.script.set_user_active();
+    }
+
+    /// Whether the user acted on this page, and `url` is of the same site.
+    pub fn user_acted_near(&self, url: &str) -> bool {
+        let host = |url: &str| crate::networking::Uri::parse(url).ok().map(|uri| uri.host().trim_start_matches("www.").to_ascii_lowercase());
+        let Some((here, there)) = self.page.as_ref().and_then(|page| host(&page.base_url)).zip(host(url)) else { return false };
+        self.acted && (here == there || here.ends_with(&format!(".{there}")) || there.ends_with(&format!(".{here}")))
+    }
+
     /// Sets the language of the engine's own strings (control labels and validation messages),
     /// as a BCP 47 tag such as `ko-KR`. Without it the system's first language is used.
     pub fn set_language(&mut self, tag: &str) {
@@ -1294,6 +1311,7 @@ impl Browser {
     /// click). After the page's handlers, a primary press places the caret (or selects the word
     /// for a double click) at the text under the point, unless the press was prevented.
     pub fn pointer_down_clicks(&mut self, x: f32, y: f32, button: u8, clicks: u32) -> PressOutcome {
+        self.acted = true;
         let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
         self.focus_frame = None;
         if button == 0 {
@@ -5019,6 +5037,82 @@ window.__log = log;
         // Scaled 2x about its centre (225, 10): window box -25 + 200 .. (x 175..275), y -10..30 for 50x20 at x 200.
         let b = browser.page.as_ref().unwrap().layout.element_box(scaled).unwrap();
         assert!((b[0] - 175.0).abs() < 0.5 && (b[2] - 100.0).abs() < 0.5 && (b[3] - 40.0).abs() < 0.5, "{b:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_reads_another_origins_file_only_with_its_leave() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let _ = stream.read(&mut [0; 4096]);
+                let body = "window.ran = 'ran'; window.fetch = null;";
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let html = format!("<script>
+            var url = 'http://127.0.0.1:{port}/a.js';
+            fetch(url).catch(function (e) {{ console.log('cors ' + e.name); }});
+            fetch(url, {{ mode: 'no-cors' }}).then(function (r) {{
+                console.log([r.type, r.status, r.url, r.body].join('|'));
+                return r.text();
+            }}).then(function (text) {{
+                console.log('text [' + text + ']');
+                var s = document.createElement('script');
+                s.src = url;
+                s.onload = function () {{ console.log(window.ran); again(); }};
+                document.head.appendChild(s);
+            }});
+            function again() {{
+                var s = document.createElement('script');
+                s.src = url + '?2';
+                s.onload = function () {{ console.log('without fetch'); }};
+                document.head.appendChild(s);
+                var t = document.createElement('script');
+                t.crossOrigin = 'anonymous';
+                t.setAttribute('crossorigin', 'anonymous');
+                t.src = url + '?3';
+                t.onerror = function () {{ console.log('refused'); }};
+                document.head.appendChild(t);
+            }}
+            console.log(typeof window.__celeris_loader + typeof window.__celeris_take_loader);
+        </script>");
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(&html, "http://example.test/page").await.unwrap();
+        let mut logs: Vec<String> = Vec::new();
+        for _ in 0..400 {
+            browser.pump();
+            logs.extend(rx.try_iter().map(|(_, m)| m));
+            if logs.iter().any(|m| m == "refused") && logs.iter().any(|m| m == "without fetch") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        for line in ["undefinedundefined", "cors TypeError", "opaque|0||", "text []", "ran", "without fetch", "refused"] {
+            assert!(logs.iter().any(|m| m == line), "no {line:?} in {logs:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn attributes_and_elements_have_namespaces() {
+        let html = r##"<body><svg id="s"><g id="g"></g></svg><p id="p"></p><script>
+          var SVG = 'http://www.w3.org/2000/svg', XLINK = 'http://www.w3.org/1999/xlink';
+          var u = document.createElementNS(SVG, 'use');
+          u.setAttributeNS(XLINK, 'xlink:href', '#a');
+          console.log([u.namespaceURI === SVG, u.getAttributeNS(XLINK, 'href'), u.hasAttributeNS(null, 'href'), g.namespaceURI === SVG, p.namespaceURI].join(' '));
+          u.removeAttributeNS(XLINK, 'href');
+          console.log(u.getAttributeNames().length + ' ' + u.getAttributeNS(XLINK, 'href'));
+        </script></body>"##.replace("g.namespaceURI", "document.getElementById('g').namespaceURI").replace("p.namespaceURI", "document.getElementById('p').namespaceURI");
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(&html, "https://example.test/ns").await.unwrap();
+        let logs: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert_eq!(logs, ["true #a false true http://www.w3.org/1999/xhtml", "0 null"]);
     }
 
     #[tokio::test]

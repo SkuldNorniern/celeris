@@ -185,11 +185,14 @@
     var event = typeof Ctor === 'function' && Ctor.prototype instanceof Event ? new Ctor('') : new Event('');
     return event;
   };
+  // What `createElementNS` was told, by element.
+  var namespaces = new WeakMap();
   // Namespaced elements are created by their local name; SVG keeps its case.
   document.createElementNS = function (namespace, qualifiedName) {
     var name = String(qualifiedName);
     var local = name.indexOf(':') >= 0 ? name.slice(name.indexOf(':') + 1) : name;
     var element = document.createElement(local);
+    namespaces.set(element, namespace === null || namespace === undefined || namespace === '' ? null : String(namespace));
     return element;
   };
 
@@ -722,7 +725,30 @@
         else throw new DOMException("Failed to execute 'insertAdjacentElement' on 'Element': The value provided ('" + position + "') is not one of the allowed values.", 'SyntaxError');
         return node;
       });
-      accessor(el, 'namespaceURI', function () { return 'http://www.w3.org/1999/xhtml'; });
+      accessor(el, 'namespaceURI', function () {
+        if (namespaces.has(this)) return namespaces.get(this);
+        var root = this.closest('svg,math,foreignobject');
+        if (!root || root.localName.toLowerCase() === 'foreignobject' && root !== this) return 'http://www.w3.org/1999/xhtml';
+        return root.localName === 'math' ? 'http://www.w3.org/1998/Math/MathML' : 'http://www.w3.org/2000/svg';
+      });
+      // Attributes are kept by their written name; a namespace finds the one with a prefix too.
+      var inNamespace = function (element, namespace, local) {
+        local = String(local);
+        if (element.hasAttribute(local)) return local;
+        var names = namespace ? element.getAttributeNames() : [];
+        for (var i = 0; i < names.length; i++) if (names[i].slice(names[i].indexOf(':') + 1) === local.toLowerCase()) return names[i];
+        return null;
+      };
+      def(el, 'setAttributeNS', function (namespace, name, value) { this.setAttribute(name, value); });
+      def(el, 'getAttributeNS', function (namespace, local) {
+        var name = inNamespace(this, namespace, local);
+        return name === null ? null : this.getAttribute(name);
+      });
+      def(el, 'hasAttributeNS', function (namespace, local) { return inNamespace(this, namespace, local) !== null; });
+      def(el, 'removeAttributeNS', function (namespace, local) {
+        var name = inNamespace(this, namespace, local);
+        if (name !== null) this.removeAttribute(name);
+      });
       accessor(el, 'prefix', function () { return null; });
     }
     if (nodeProto) {

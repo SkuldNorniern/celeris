@@ -262,4 +262,25 @@ mod tests {
         }
         assert!(videos.is_empty(), "{videos:?}");
     }
+
+    #[tokio::test]
+    async fn a_page_the_user_acted_on_lets_the_next_of_its_site_play() {
+        let page = "<video id=v></video><script>v = document.getElementById('v'); v.srcObject = new MediaSource(); v.play().catch(function (e) { console.log(e.name); }); console.log('active ' + navigator.userActivation.hasBeenActive);</script>";
+        let mut browser = Browser::new(BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.set_media_backend(Arc::new(Backend::default()));
+        browser.load_html(page, "https://www.example.test/a").await.unwrap();
+        assert!(!browser.user_acted_near("https://example.test/b"));
+        browser.pointer_down(5.0, 5.0);
+        assert!(browser.user_acted_near("https://example.test/b") && browser.user_acted_near("https://m.example.test/"));
+        assert!(!browser.user_acted_near("https://other.test/"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut next = Browser::new(BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        next.set_media_backend(Arc::new(Backend::default()));
+        next.set_console_log_sender(tx);
+        next.set_user_active();
+        next.load_html(page, "https://example.test/b").await.unwrap();
+        next.pump();
+        let logs: Vec<String> = rx.try_iter().map(|(_, text)| text).collect();
+        assert_eq!(logs, ["active true"]);
+    }
 }

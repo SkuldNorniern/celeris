@@ -4,6 +4,8 @@
 // play keeps the behaviour web_prelude.js gave it.
 (function () {
   var proto = window.HTMLMediaElement && window.HTMLMediaElement.prototype;
+  var loadFile = window.__celeris_loader;
+  delete window.__celeris_loader;
   if (!proto || !window.__celeris_media) return;
   var supports = window.__celeris_media_supports;
   var open = window.__celeris_media_open;
@@ -319,7 +321,7 @@
     if (m.source || m.loading || m.player) return;
     m.loading = true;
     fire(m.element, 'loadstart');
-    fetch(m.address).then(function (response) {
+    loadFile(m.address, m.element.getAttribute('crossorigin')).then(function (response) {
       if (!response.ok) throw new Error('status ' + response.status);
       return response.arrayBuffer();
     }).then(function (bytes) {

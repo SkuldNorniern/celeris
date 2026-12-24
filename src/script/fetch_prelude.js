@@ -418,7 +418,8 @@
 
   // Sends `request` (a Request). Resolves to a Response; `cancel` ends it with
   // an AbortError, and nothing from the host is then used.
-  function startRequest(request) {
+  // `raw` gives the engine's own loads what a page may not read.
+  function startRequest(request, raw) {
     var state = { id: 0, cancelled: false, cancel: null, reject: null };
     var promise = new Promise(function (resolve, reject) {
       state.reject = reject;
@@ -435,7 +436,7 @@
         if (encoded && encoded.type && !headers.has('content-type')) headers.set('Content-Type', encoded.type);
         if (!headers.has('accept')) headers.set('Accept', '*/*');
         if (cross || request.method !== 'GET') headers.set('Origin', origin);
-        var id = __celeris_fetch_start(request.url, request.method, request.redirect !== 'manual', request.credentials !== 'omit');
+        var id = __celeris_fetch_start(request.url, request.method, request.redirect !== 'manual', request.credentials === 'include' || !cross && request.credentials !== 'omit');
         state.id = id;
         headers.forEach(function (value, name) { __celeris_fetch_header(id, name, value); });
         if (encoded) __celeris_fetch_body(id, encoded.bytes);
@@ -444,6 +445,7 @@
           cross: cross,
           origin: origin,
           mode: request.mode,
+          raw: raw === true,
           redirect: request.redirect,
           credentials: request.credentials,
           resolve: resolve,
@@ -478,7 +480,7 @@
     if (cross && entry.mode === 'cors') {
       var allowed = headers.get('access-control-allow-origin');
       var ok = allowed === '*' || allowed === entry.origin;
-      if (entry.credentials === 'include' && allowed === '*') ok = false;
+      if (entry.credentials === 'include' && (allowed === '*' || headers.get('access-control-allow-credentials') !== 'true')) ok = false;
       if (!ok) {
         entry.reject(networkError());
         return;
@@ -487,6 +489,14 @@
     var redirected = !!outcome.redirected;
     if (redirected && entry.redirect === 'error') {
       entry.reject(networkError());
+      return;
+    }
+    if (cross && entry.mode === 'no-cors' && !entry.raw) {
+      // The page learns that it arrived, and nothing else.
+      bytesToResponseData(outcome);
+      var opaque = new Response(null, { status: 0, type: 'opaque' });
+      Object.defineProperty(opaque, 'body', { value: null });
+      entry.resolve(opaque);
       return;
     }
     var response = new Response(bytesToResponseData(outcome), {
@@ -514,6 +524,21 @@
       }
     }
   };
+
+  // How the engine loads a file an element names: any origin's, unless its `crossorigin` asks for
+  // the origin's leave.
+  if (window.__celeris_take_loader) {
+    var loader = function (url, crossorigin) {
+      var given = typeof crossorigin === 'string';
+      var credentials = given && crossorigin.toLowerCase() !== 'use-credentials' ? 'same-origin' : 'include';
+      return new Promise(function (done) {
+        done(startRequest(new Request(url, { mode: given ? 'cors' : 'no-cors', credentials: credentials }), true).promise);
+      });
+    };
+    window.__celeris_take_loader(loader);
+    delete window.__celeris_take_loader;
+    window.__celeris_loader = loader;
+  }
 
   window.fetch = function fetch(input, init) {
     var request;

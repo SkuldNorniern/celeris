@@ -159,6 +159,9 @@ pub trait ScriptEngine {
     /// Marks this engine as an iframe's: its page sees a parent window.
     fn set_in_frame(&mut self, _in_frame: bool) {}
 
+    /// The next page may play sound before the user acts on it.
+    fn set_user_active(&mut self) {}
+
     /// Messages the page posted to its parent (node 0) or to one of its frames
     /// (that frame's node), since the last call.
     fn take_frame_messages(&mut self) -> Vec<(u32, String)> {
@@ -320,6 +323,7 @@ mod liora_engine {
         viewport: (u32, u32),
         web: Rc<WebHost>,
         in_frame: bool,
+        user_active: bool,
         watch: std::sync::Arc<super::watchdog::Watch>,
         imports: Rc<RefCell<Vec<(u32, String, String)>>>,
         /// The process's private bytes after the last collection.
@@ -331,6 +335,7 @@ mod liora_engine {
             Self {
                 console: None,
                 in_frame: false,
+                user_active: false,
                 realm: page_realm(),
                 document: None,
                 layout: None,
@@ -817,6 +822,10 @@ impl ScriptEngine for LioraEngine {
             self.web.set_indexed_db(db);
         }
 
+        fn set_user_active(&mut self) {
+            self.user_active = true;
+        }
+
         fn set_in_frame(&mut self, in_frame: bool) {
             self.in_frame = in_frame;
         }
@@ -968,6 +977,7 @@ impl ScriptEngine for LioraEngine {
             let hints = crate::networking::client_hints();
             let environment = [
                 ("__celeris_page_url", Value::String(self.url.as_str().into())),
+                ("__celeris_user_active", Value::Bool(self.user_active)),
                 ("__celeris_in_frame", Value::Bool(self.in_frame)),
                 ("__celeris_user_agent", Value::String(crate::networking::user_agent().into())),
                 ("__celeris_platform", Value::String(crate::networking::navigator_platform().into())),

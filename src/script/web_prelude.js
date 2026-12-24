@@ -1895,6 +1895,9 @@
     insertedFire(element, false);
     insertedFlush();
   }
+  // The loader of fetch_prelude.js: not `fetch`, which the page may replace.
+  var loadFile = null;
+  window.__celeris_take_loader = function (loader) { loadFile = loader; };
   // A module graph is collected here, dependencies before dependents, then handed to
   // the engine one module at a time; the last one carries the element for its event.
   // Every import found is fetched at once, and a module's text is fetched once per page.
@@ -1980,7 +1983,7 @@
     }
     entry.url = new URL(src, document.baseURI).href;
     insertedEnqueue(element, entry);
-    fetch(entry.url).then(function (response) {
+    loadFile(entry.url, element.getAttribute('crossorigin')).then(function (response) {
       if (!response.ok) throw new Error('status ' + response.status);
       return response.text();
     }).then(function (text) {
@@ -1998,7 +2001,7 @@
     var entry = { kind: 'link', node: 0, url: '', text: '', ready: false, sent: false, async: true };
     entry.url = new URL(href, document.baseURI).href;
     insertedEnqueue(element, entry);
-    fetch(entry.url).then(function (response) {
+    loadFile(entry.url, element.getAttribute('crossorigin')).then(function (response) {
       if (!response.ok) throw new Error('status ' + response.status);
       return response.text();
     }).then(function (text) {
@@ -2025,7 +2028,7 @@
     }
     var url;
     try { url = new URL(href, document.baseURI).href; } catch (e) { setTimeout(function () { fire(false); }, 0); return; }
-    fetch(url).then(function (response) {
+    loadFile(url, element.getAttribute('crossorigin')).then(function (response) {
       fire(response.ok);
     }, function () {
       fire(false);
