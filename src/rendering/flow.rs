@@ -1599,7 +1599,7 @@ impl<'a> Context<'a> {
                 if s.display == Display::None {
                     continue;
                 }
-                if escapes(s) && (s.position == Position::Fixed && fixed || s.position == Position::Absolute && !positioned_above) {
+                if s.is_out_of_flow() && (s.position == Position::Fixed && fixed || s.position == Position::Absolute && !positioned_above) {
                     out.push((child, Rc::clone(s)));
                     continue;
                 }
@@ -1975,7 +1975,7 @@ impl<'a> Context<'a> {
 
         if !measure {
             for (child, child_style, static_y) in absolutes {
-                frag.overlays.push(self.absolute_in_flow(child, &child_style, (width, cursor), (x, y + static_y), [0.0; 2]));
+                frag.overlays.push(Self::mark(child, (x, y + static_y), [0.0; 2]));
             }
         }
         (cursor, extent, baseline)
@@ -2009,15 +2009,9 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// An absolutely positioned box, placed within its parent's padding box
-    /// (`cb_w` x `cb_h`), or where it would have been when no inset is set.
-    /// The absolute box itself when it stays in its place in the flow, or else a mark of that
-    /// place for its containing block.
-    fn absolute_in_flow(&self, node: &Node, style: &Style, room: (f32, f32), at: (f32, f32), lean: Lean) -> Frag {
-        if escapes(style) {
-            return Frag { x: at.0, y: at.1, spot: Some((node.id(), lean)), ..Frag::default() };
-        }
-        self.layout_absolute(node, style, room.0, room.1, at.0, at.1, lean)
+    /// The place in the flow of an absolutely positioned box, for its containing block to find.
+    fn mark(node: &Node, at: (f32, f32), lean: Lean) -> Frag {
+        Frag { x: at.0, y: at.1, spot: Some((node.id(), lean)), ..Frag::default() }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2755,7 +2749,7 @@ impl<'a> Context<'a> {
                 if style.is_out_of_flow() {
                     // Without insets it stays where it would have been in the line.
                     if !measure {
-                        let frag = self.absolute_in_flow(node, &style, (width, self.cb_height.get()), (0.0, 0.0), [0.0; 2]);
+                        let frag = Self::mark(node, (0.0, 0.0), [0.0; 2]);
                         out.push(Atom::Placed { frag, under: !style.display.is_inline_level() });
                     }
                     return;
@@ -2926,7 +2920,7 @@ impl<'a> Context<'a> {
                 let lean = if style.column { [across, along] } else { [along, across] };
                 let room = (width, height.unwrap_or(result.0));
                 let at = (x + room.0 * lean[0], y + room.1 * lean[1]);
-                frag.overlays.push(self.absolute_in_flow(child, &s, room, at, lean));
+                frag.overlays.push(Self::mark(child, at, lean));
             }
         }
         result
@@ -3265,7 +3259,7 @@ impl<'a> Context<'a> {
                     _ => 0.0,
                 };
                 let room = (width, height.unwrap_or(content_h));
-                frag.overlays.push(self.absolute_in_flow(child, &s, room, (x, y + room.1 * across), [0.0, across]));
+                frag.overlays.push(Self::mark(child, (x, y + room.1 * across), [0.0, across]));
             }
         }
         (height.unwrap_or(content_h).max(if height.is_some() { 0.0 } else { content_h }), extent, baseline)
@@ -4116,13 +4110,6 @@ fn establishes_context(style: &Style, tag: &str) -> bool {
         || matches!(style.display, Display::InlineBlock | Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid | Display::TableCell | Display::Table)
         || tag == "html"
         || tag == "#document"
-}
-
-/// Whether an out-of-flow box is placed by its containing block rather
-/// than where it would have been: fixed boxes, and absolute ones with an
-/// inset.
-fn escapes(style: &Style) -> bool {
-    style.position == Position::Fixed || (style.position == Position::Absolute && style.inset.iter().any(|i| !i.is_auto()))
 }
 
 fn style_for_text(parent: &Style) -> Style {
@@ -5089,6 +5076,16 @@ mod tests {
         assert_eq!(at("menu"), [230.0, bottom]);
         assert_eq!(at("c"), [390.0, 110.0 + 2.0 + 50.0 + 3.0]);
         assert_eq!(at("page"), [7.0, 110.0 + 62.0 + 50.0]);
+    }
+
+    #[test]
+    fn absolute_boxes_without_an_inset_are_sized_by_their_containing_block() {
+        let html = "<html><body><div id='outer'><section><div id='fill'><i id='in'></i></div></section></div></body></html>";
+        let css = "body{margin:0} #outer{position:relative;width:200px;height:0;padding-top:100px} section{width:50px} #fill{position:absolute;width:100%;height:100%} #in{display:block;height:50%}";
+        let (list, ids) = laid_out(html, css, 400.0);
+        let at = |id: &str| list.element_boxes().iter().find(|(node, _)| *node == ids[id]).map(|b| b.1).unwrap();
+        assert_eq!(at("fill"), [0.0, 100.0, 200.0, 100.0]);
+        assert_eq!(at("in"), [0.0, 100.0, 200.0, 50.0]);
     }
 
     #[test]
