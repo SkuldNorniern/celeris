@@ -536,9 +536,14 @@ mod liora_engine {
         /// can reject more promises.
         fn dispatch_rejections(&mut self) {
             for _ in 0..8 {
-                let events = self.realm.take_rejection_events();
+                let mut events = self.realm.take_rejection_events();
                 if events.is_empty() {
                     return;
+                }
+                // One that got its handler within the same task was never unhandled.
+                while let Some((rejected, handled)) = handled_in_time(&events) {
+                    events.remove(handled);
+                    events.remove(rejected);
                 }
                 let host = ConsoleHost {
                     console: self.console.clone(),
@@ -591,6 +596,16 @@ mod liora_engine {
             }
             took
         }
+    }
+
+    /// The places of a rejection and of the later handler for the same promise.
+    fn handled_in_time(events: &[liora::runtime::RejectionEvent]) -> Option<(usize, usize)> {
+        use liora::runtime::RejectionEvent::{Handled, Unhandled};
+        events.iter().enumerate().find_map(|(at, event)| {
+            let Unhandled { promise, .. } = event else { return None };
+            let later = events[at..].iter().position(|e| matches!(e, Handled { promise: p } if p == promise))?;
+            Some((at, at + later))
+        })
     }
 
     /// How the error of a script refused for memory ends.
