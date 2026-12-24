@@ -354,6 +354,8 @@ pub struct Style {
     pub height: Len,
     /// `width`, `min-width` and `max-width` given as a content size; their `Len` is `auto`.
     pub content_widths: [Option<ContentSize>; 3],
+    /// `height` is one of the content keywords, so insets do not stretch the box.
+    pub content_height: bool,
     pub min_width: Len,
     pub max_width: Len,
     pub min_height: Len,
@@ -533,6 +535,7 @@ impl Style {
             width: Len::Auto,
             height: Len::Auto,
             content_widths: [None; 3],
+            content_height: false,
             min_width: Len::Auto,
             max_width: Len::Auto,
             min_height: Len::Auto,
@@ -2524,7 +2527,10 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                 }
                 match property {
                     "width" | "inline-size" => style.width = l,
-                    "height" | "block-size" => style.height = l,
+                    "height" | "block-size" => {
+                        style.height = l;
+                        style.content_height = k.as_deref().is_some_and(|k| k.ends_with("-content"));
+                    }
                     "min-width" => style.min_width = l,
                     "max-width" => style.max_width = l,
                     "min-height" => style.min_height = l,

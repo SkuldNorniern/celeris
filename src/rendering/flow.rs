@@ -824,7 +824,8 @@ fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
     if let Some(node) = frag.node {
         list.add_hit(node, x, y, frag.w, frag.h);
     }
-    if let (Some(extent), Some(element)) = (frag.scroll_extent, frag.element) {
+    // The overflow of the root and the body is the window's.
+    if let (Some(extent), Some(element), false) = (frag.scroll_extent, frag.element, frag.viewport_clip) {
         list.add_container(element, x, y, frag.w, frag.h, extent);
     }
     for (node, [rx, ry, rw, rh]) in &frag.regions {
@@ -1338,7 +1339,7 @@ impl<'a> Context<'a> {
         if width.is_none() && !shrink {
             width = Some((avail - outer).max(0.0));
         }
-        if width.is_none() && style.is_out_of_flow() {
+        if width.is_none() && style.is_out_of_flow() && tag != "button" {
             // An absolute box with both insets set stretches between them.
             if let (Some(l), Some(r)) = (definite(style.inset[3], cb), definite(style.inset[1], cb)) {
                 width = Some((cb - l - r - outer).max(0.0));
@@ -2017,13 +2018,38 @@ impl<'a> Context<'a> {
     #[allow(clippy::too_many_arguments)]
     fn layout_absolute(&self, node: &Node, style: &Style, cb_w: f32, cb_h: f32, static_x: f32, static_y: f32, lean: Lean) -> Frag {
         let saved = self.cb_height.replace(cb_h);
-        let laid = self.layout_box(node, style, cb_w, cb_w, Sizing::fill(), false);
+        let (l, r) = (definite(style.inset[3], cb_w), definite(style.inset[1], cb_w));
+        let (t, b) = (definite(style.inset[0], cb_h), definite(style.inset[2], cb_h));
+        let mut sizing = Sizing::fill();
+        // With both insets set and no height of its own, the box stretches between them.
+        if let (Some(t), Some(b)) = (t, b)
+            && style.height.is_auto() && !style.content_height && style.aspect_ratio.is_none() && !is_replaced(&tag(node)) && style.display != Display::Table
+        {
+            let margin = resolve_edges(&style.margin, cb_w);
+            sizing.height = Some((cb_h - t - b - margin[0] - margin[2]).max(0.0));
+        }
+        let mut laid = self.layout_box(node, style, cb_w, cb_w, sizing, false);
         self.cb_height.set(saved);
+        // Auto margins share what is left between two insets.
+        if let (Some(t), Some(b)) = (t, b) {
+            let left = cb_h - t - b - laid.frag.h - laid.margin[0] - laid.margin[2];
+            match (laid.auto_margin[0], laid.auto_margin[2]) {
+                (true, true) => laid.margin[0] = left / 2.0,
+                (true, false) => laid.margin[0] = left,
+                _ => {}
+            }
+        }
+        if let (Some(l), Some(r)) = (l, r) {
+            let left = cb_w - l - r - laid.frag.w - laid.margin[1] - laid.margin[3];
+            match (laid.auto_margin[3], laid.auto_margin[1]) {
+                (true, true) => laid.margin[3] = (left / 2.0).max(0.0),
+                (true, false) => laid.margin[3] = left,
+                _ => {}
+            }
+        }
         let mut frag = laid.frag;
         let static_x = static_x - lean[0] * (frag.w + laid.margin[1] + laid.margin[3]);
         let static_y = static_y - lean[1] * (frag.h + laid.margin[0] + laid.margin[2]);
-        let (l, r) = (definite(style.inset[3], cb_w), definite(style.inset[1], cb_w));
-        let (t, b) = (definite(style.inset[0], cb_h), definite(style.inset[2], cb_h));
         frag.x = match (l, r) {
             (Some(l), _) => l + laid.margin[3],
             (None, Some(r)) => cb_w - r - frag.w - laid.margin[1],
@@ -5086,6 +5112,25 @@ mod tests {
         let at = |id: &str| list.element_boxes().iter().find(|(node, _)| *node == ids[id]).map(|b| b.1).unwrap();
         assert_eq!(at("fill"), [0.0, 100.0, 200.0, 100.0]);
         assert_eq!(at("in"), [0.0, 100.0, 200.0, 50.0]);
+    }
+
+    #[test]
+    fn absolute_boxes_stretch_and_centre_between_their_insets() {
+        let html = "<html><body><div id='outer'><div id='fill'><i id='in'></i></div><div id='mid'></div><div id='fit'><p></p></div><button id='btn'>a</button></div></body></html>";
+        let css = "body{margin:0} p{margin:0;height:20px} #outer{position:relative;width:200px;height:100px} #outer div{position:absolute;inset:10px} #fill{margin-top:5px;padding:5px} #in{display:block;height:100%} #mid{width:40px;height:30px;margin:auto} #fit{height:fit-content;margin:auto} #btn{position:absolute;left:0;right:0}";
+        let (list, ids) = laid_out(html, css, 400.0);
+        let at = |id: &str| list.element_boxes().iter().find(|(node, _)| *node == ids[id]).map(|b| b.1).unwrap();
+        assert_eq!(at("fill"), [10.0, 15.0, 180.0, 75.0]);
+        assert_eq!(at("in"), [15.0, 20.0, 170.0, 65.0]);
+        assert_eq!(at("mid"), [80.0, 35.0, 40.0, 30.0]);
+        assert_eq!(at("fit"), [10.0, 40.0, 180.0, 20.0]);
+        assert!(at("btn")[2] < 60.0);
+    }
+
+    #[test]
+    fn a_body_that_scrolls_the_window_is_no_container() {
+        let (list, ids) = laid_out("<html><body><div id='app'></div></body></html>", "body{margin:0;overflow:auto} #app{position:absolute;inset:0}", 400.0);
+        assert!(list.containers().is_empty() && ids.contains_key("app"));
     }
 
     #[test]

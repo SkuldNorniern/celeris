@@ -1512,6 +1512,11 @@ impl DisplayList {
         Some((run.node, run.start + index))
     }
 
+    #[cfg(test)]
+    pub fn containers(&self) -> &[ScrollContainer] {
+        &self.containers
+    }
+
     pub fn add_container(&mut self, node: usize, x: f32, y: f32, width: f32, height: f32, content_height: f32) {
         self.containers.push(ScrollContainer { node, x, y, width, height, content_height });
     }
