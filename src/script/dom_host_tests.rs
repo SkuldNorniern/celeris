@@ -1661,3 +1661,35 @@ fn a_page_that_drops_what_it_makes_stays_small() {
     engine.run_script("console.log(document.querySelectorAll('p').length)", "count.js").unwrap();
     assert_eq!(logs(&rx), ["100"]);
 }
+
+#[test]
+fn the_performance_api_records_marks_measures_and_the_navigation() {
+    let (mut engine, _root, rx) = page("<html><body></body></html>");
+    engine.run_script(r#"
+        performance.clearResourceTimings();
+        performance.setResourceTimingBufferSize(500);
+        performance.addEventListener('resourcetimingbufferfull', function () {});
+        console.log(performance instanceof Performance, performance instanceof EventTarget, String(performance));
+        new PerformanceObserver(function (list) {
+            console.log('seen', list.getEntries().map(function (e) { return e.entryType + ':' + e.name; }).join());
+        }).observe({ entryTypes: ['mark', 'measure', 'paint'] });
+        new PerformanceObserver(function (list) {
+            console.log('navigation', list.getEntries()[0].loadEventEnd > 0);
+        }).observe({ type: 'navigation', buffered: true });
+        performance.mark('a', { startTime: 5, detail: { x: 1 } });
+        performance.mark('b', { startTime: 25 });
+        var m = performance.measure('ab', 'a', 'b');
+        console.log(m.startTime, m.duration, m instanceof PerformanceMeasure, performance.getEntriesByName('a')[0].detail.x);
+        console.log(performance.measure('len', { start: 'a', duration: 7 }).duration, performance.measure('all', 'navigationStart').startTime);
+        try { performance.measure('no', 'missing'); } catch (e) { console.log(e.name); }
+        performance.clearMarks('a');
+        console.log(performance.getEntriesByType('mark').length, performance.getEntriesByType('navigation')[0].type, performance.getEntriesByType('resource').length);
+        console.log(performance.timing.loadEventEnd, JSON.parse(JSON.stringify(performance.timing)).navigationStart === performance.timeOrigin);
+    "#, "performance.js").unwrap();
+    engine.dom_content_loaded().unwrap();
+    engine.run_script("console.log(performance.timing.loadEventEnd > performance.timing.navigationStart)", "after.js").unwrap();
+    assert_eq!(logs(&rx), [
+        "true true [object Performance]", "5 20 true 1", "7 0", "SyntaxError", "1 navigate 0", "0 true",
+        "seen measure:all,mark:a,measure:ab,measure:len,mark:b", "navigation true", "true",
+    ]);
+}

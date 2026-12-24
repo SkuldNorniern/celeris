@@ -348,6 +348,9 @@ mod liora_engine {
     /// `location`, `navigator`, `URL` and the rest of the Web platform pages expect.
     const WEB_PRELUDE: &str = include_str!("script/web_prelude.js");
 
+    /// The clock, marks, measures and the navigation timing.
+    const PERFORMANCE_PRELUDE: &str = include_str!("script/performance_prelude.js");
+
     /// Headers, Blob, FormData, Request, Response, fetch and XMLHttpRequest.
     const FETCH_PRELUDE: &str = include_str!("script/fetch_prelude.js");
 
@@ -970,9 +973,9 @@ impl ScriptEngine for LioraEngine {
             for (name, value) in environment {
                 self.realm.set_global(name, value);
             }
-            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (RANGE_PRELUDE, "range prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude"), (FRAMES_PRELUDE, "frames prelude"), (POINTER_PRELUDE, "pointer prelude"), (SCROLL_PRELUDE, "scroll prelude"), (LAYOUT_PRELUDE, "layout prelude")] {
+            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (PERFORMANCE_PRELUDE, "performance prelude"), (RANGE_PRELUDE, "range prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude"), (FRAMES_PRELUDE, "frames prelude"), (POINTER_PRELUDE, "pointer prelude"), (SCROLL_PRELUDE, "scroll prelude"), (LAYOUT_PRELUDE, "layout prelude")] {
                 if let Err(e) = self.run_native_script(source, origin) {
-                    log::error!(target: "javascript", "{} failed: {}", origin, e);eprintln!("PRELUDE {origin}: {e}");
+                    log::error!(target: "javascript", "{} failed: {}", origin, e);
                     if let Some(console) = &self.console {
                         let _ = console.send(("error".to_string(), e));
                     }

@@ -512,23 +512,6 @@
 
   // ---- time -------------------------------------------------------------------
 
-  var started = Date.now();
-  var marks = [];
-  window.performance = {
-    timeOrigin: started,
-    now: function () { return Date.now() - started; },
-    mark: function (name) { var entry = { name: name, entryType: 'mark', startTime: Date.now() - started, duration: 0 }; marks.push(entry); return entry; },
-    measure: function (name) { return { name: name, entryType: 'measure', startTime: 0, duration: 0 }; },
-    clearMarks: function () { marks = []; },
-    clearMeasures: function () {},
-    getEntries: function () { return marks.slice(); },
-    getEntriesByName: function (name) { return marks.filter(function (m) { return m.name === name; }); },
-    getEntriesByType: function (type) { return type === 'mark' ? marks.slice() : []; },
-    timing: { navigationStart: started, domLoading: started, domInteractive: started, domContentLoadedEventEnd: started, loadEventEnd: started },
-    navigation: { type: 0, redirectCount: 0 },
-    memory: { usedJSHeapSize: 0, totalJSHeapSize: 0, jsHeapSizeLimit: 0 },
-    toJSON: function () { return { timeOrigin: started }; }
-  };
   window.requestIdleCallback = function (callback) {
     return setTimeout(function () { callback({ didTimeout: false, timeRemaining: function () { return 50; } }); }, 1);
   };
@@ -1403,9 +1386,6 @@
   });
   window.MutationObserver = MutationObserver;
   window.WebKitMutationObserver = MutationObserver;
-
-  window.PerformanceObserver = function () { this.observe = function () {}; this.disconnect = function () {}; };
-  window.PerformanceObserver.supportedEntryTypes = [];
 
   // ---- encoding ---------------------------------------------------------------
 
@@ -2434,13 +2414,13 @@
     ['HTMLCollection', null], ['CSSRule', null], ['StyleSheet', null], ['CSSRuleList', null],
     ['CustomElementRegistry', null], ['MutationRecord', null], ['IntersectionObserverEntry', null],
     ['ResizeObserverEntry', null], ['Range', null], ['Selection', null], ['MediaQueryList', 'EventTarget'],
-    ['Navigator', null], ['Location', null], ['Performance', 'EventTarget'], ['Crypto', null], ['SubtleCrypto', null],
+    ['Navigator', null], ['Location', null], ['Crypto', null], ['SubtleCrypto', null],
     ['DOMRect', null], ['DOMRectReadOnly', null], ['DOMMatrix', null], ['DOMParser', null], ['XMLSerializer', null],
     ['EventSource', 'EventTarget'], ['PromiseRejectionEvent', 'Event'], ['DragEvent', 'MouseEvent'],
     ['ClipboardEvent', 'Event'], ['Touch', null], ['Gamepad', null], ['TrustedHTML', null], ['ElementInternals', null],
     ['Path2D', null], ['OffscreenCanvas', 'EventTarget'], ['ImageBitmap', null], ['AudioContext', 'EventTarget'],
     ['MediaSource', 'EventTarget'], ['MediaStream', 'EventTarget'], ['RTCPeerConnection', 'EventTarget'],
-    ['PerformanceEntry', null], ['PerformanceNavigationTiming', 'PerformanceEntry'], ['MessagePort', 'EventTarget'],
+    ['MessagePort', 'EventTarget'],
     ['ServiceWorkerRegistration', 'EventTarget'], ['DOMStringMap', null]
   ].forEach(function (pair) {
     define(window, pair[0], illegalInterface(pair[0], pair[1]));
