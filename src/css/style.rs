@@ -6,7 +6,7 @@ use super::container::{ContainerBox, ContainerCondition, holds as container_quer
 use super::{Declaration, Rule, StyleSheet};
 use crate::rendering::animation::Keyframes;
 use crate::dom::{Node, NodeType};
-use crate::rendering::shadow::{HOST_ATTR, SLOTTED_ATTR};
+use crate::rendering::shadow::{HOST_ATTR, SHADOW_ROOT_TAG, SLOTTED_ATTR};
 
 pub struct StyleEngine {
     stylesheet: StyleSheet,
@@ -1024,7 +1024,6 @@ fn slotted_from(node: &Node, ancestors: &[&Node]) -> Option<usize> {
 
 /// The elements beside `node` and itself, in order: for a node a slot took, the host's own children.
 fn siblings<'a>(node: &Node, parent: &'a Node) -> Vec<&'a Node> {
-    let elements = |node: &'a Node| node.children().iter().filter(|c| matches!(c.node_type(), NodeType::Element { .. }));
     if let Some(scope) = node.get_attribute(SLOTTED_ATTR)
         && parent.get_attribute(HOST_ATTR) == Some(scope)
     {
@@ -1042,7 +1041,7 @@ fn siblings<'a>(node: &Node, parent: &'a Node) -> Vec<&'a Node> {
         out.sort_by_key(|node| node.id());
         return out;
     }
-    elements(parent).collect()
+    parent.children().iter().filter(|c| matches!(c.node_type(), NodeType::Element { .. }) && !c.is_element(SHADOW_ROOT_TAG)).collect()
 }
 
 /// One element's winning declarations, and its `::before`/`::after` ones. `shown_in` is what holds
@@ -1379,7 +1378,7 @@ fn has_selectors(argument: &str) -> (std::rc::Rc<Vec<Selector>>, bool) {
 
 /// Whether `node` or an element below it matches one of `selectors`.
 fn any_matches<'a>(node: &'a Node, path: &mut Vec<&'a Node>, selectors: &[Selector]) -> bool {
-    if !matches!(node.node_type(), NodeType::Element { .. }) {
+    if !matches!(node.node_type(), NodeType::Element { .. }) || node.is_element(SHADOW_ROOT_TAG) {
         return false;
     }
     if selectors.iter().any(|s| matches_selector(node, path, s)) {
@@ -1437,7 +1436,7 @@ fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
         "empty" => node.children().iter().all(|c| match c.node_type() {
             NodeType::Text(t) => t.is_empty(),
             NodeType::Comment(_) => true,
-            NodeType::Element { .. } => false,
+            NodeType::Element { .. } => c.is_element(SHADOW_ROOT_TAG),
         }),
         "checked" => node.get_attribute("checked").is_some() || node.get_attribute("selected").is_some(),
         "disabled" => node.get_attribute("disabled").is_some(),

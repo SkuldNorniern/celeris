@@ -55,7 +55,7 @@
     held.nodes.forEach(function (node) {
       if (node.nodeType !== 1) return;
       if (node.tagName === 'SCRIPT') scripts.push(node);
-      else scripts.push.apply(scripts, node.querySelectorAll('script'));
+      else scripts.push.apply(scripts, Array.from(node.__celerisEvery('script')));
     });
     held = null;
   }

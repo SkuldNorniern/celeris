@@ -135,10 +135,40 @@
     };
   });
 
+  var SHADOW_ROOT = 'CELERIS-SHADOW-ROOT';
+  function treeRoot(node) {
+    while (node.parentNode) node = node.parentNode;
+    return node;
+  }
+  // Whether `node` is in the tree of `root` or in a shadow tree inside it.
+  function holds(root, node) {
+    for (var at = treeRoot(node); at !== root; at = treeRoot(at.__celerisUp)) {
+      if (at.tagName !== SHADOW_ROOT) return false;
+    }
+    return true;
+  }
+  // What stands for `node` where `other` is: the host of the shadow trees `other` is not in.
+  function seenFrom(node, other) {
+    for (;;) {
+      var root = treeRoot(node);
+      if (root.tagName !== SHADOW_ROOT || (other && holds(root, other))) return node;
+      node = root.__celerisUp;
+    }
+  }
+  window.__celeris_seen_from = seenFrom;
+  // The slot of the shadow tree `root` that shows `node`, a child of its host.
+  function slotOf(node, root) {
+    var name = (node.nodeType === 1 && node.getAttribute('slot')) || '';
+    var slots = root.getElementsByTagName('slot');
+    for (var i = 0; i < slots.length; i++) if ((slots[i].getAttribute('name') || '') === name) return slots[i];
+    return null;
+  }
+
   function Event(type, init) {
     this.type = String(type);
     this.bubbles = !!(init && init.bubbles);
     this.cancelable = !!(init && init.cancelable);
+    this.__composed = !!(init && init.composed);
     this.defaultPrevented = false;
     this.target = null;
     this.currentTarget = null;
@@ -168,10 +198,15 @@
     this.detail = detail === undefined ? null : detail;
   };
   Event.prototype.composedPath = function () {
-    var path = [];
-    for (var node = this.target; node; node = node.parentNode) path.push(node);
-    if (path.length && path[path.length - 1] === document) path.push(window);
-    return path;
+    var path = this.__path, current = this.currentTarget;
+    if (!path) return [];
+    // What is in a closed tree is not for those outside it.
+    return path.filter(function (node) {
+      for (var root = treeRoot(node); root && root.tagName === SHADOW_ROOT; root = treeRoot(root.__celerisUp)) {
+        if (root.getAttribute('data-mode') === 'closed' && treeRoot(seenFrom(current, node)) !== root && !holds(root, current)) return false;
+      }
+      return true;
+    });
   };
   Event.prototype.isTrusted = false;
   Event.prototype.eventPhase = 0;
@@ -330,27 +365,46 @@
 
   // Capture runs from the window down, then the target, then bubbling back up.
   function dispatchEvent(event) {
-    event.target = this;
-    var path = [this];
-    var node = this;
+    // Each step of the way with the target as seen from there.
+    var path = [this], targets = [this];
+    var node = this, target = this, start = null, related = event.relatedTarget;
+    if (!related || !related.nodeType || treeRoot(related).tagName !== SHADOW_ROOT) related = null;
     while (node && node !== document && node !== window) {
-      node = node.parentNode;
-      if (node) path.push(node);
+      var up = node.parentNode;
+      if (up) {
+        var shadow = up.__celerisShadow;
+        if (shadow) up = slotOf(node, shadow) || up;
+      } else if (node.tagName === SHADOW_ROOT) {
+        if (!event.__composed && node === (start || (start = treeRoot(this)))) break;
+        up = node.__celerisUp;
+        if (node === treeRoot(target)) target = up;
+        if (event.relatedTarget && event.relatedTarget.nodeType && seenFrom(event.relatedTarget, target) === target) break;
+      }
+      node = up;
+      if (node) { path.push(node); targets.push(target); }
     }
     // An element's load does not reach the window, whose own load means the whole page.
-    if (path[path.length - 1] === document && event.type !== 'load') path.push(window);
+    if (path[path.length - 1] === document && event.type !== 'load') { path.push(window); targets.push(target); }
+    event.__path = path;
     for (var i = path.length - 1; i >= 0 && !event.__stop; i--) {
-      event.eventPhase = i === 0 ? 2 : 1;
+      event.eventPhase = path[i] === targets[i] ? 2 : 1;
+      event.target = targets[i];
+      if (related) event.relatedTarget = seenFrom(related, path[i]);
       event.currentTarget = path[i];
       invokeListeners(path[i], event, true);
     }
     for (i = 0; i < path.length && !event.__stop; i++) {
-      if (i > 0 && !event.bubbles) break;
-      event.eventPhase = i === 0 ? 2 : 3;
+      var own = path[i] === targets[i];
+      if (!own && !event.bubbles) continue;
+      event.eventPhase = own ? 2 : 3;
+      event.target = targets[i];
+      if (related) event.relatedTarget = seenFrom(related, path[i]);
       invoke(path[i], event);
     }
     event.eventPhase = 0;
     event.currentTarget = null;
+    event.target = target;
+    event.__path = null;
     event.__stop = event.__stopNow = false;
     return !event.defaultPrevented;
   }

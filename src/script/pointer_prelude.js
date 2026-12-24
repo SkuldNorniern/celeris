@@ -20,7 +20,7 @@
     var node = element;
     while (node && node.nodeType === 1) {
       if (node.tagName === 'A' && node.getAttribute('href') !== null) return node;
-      node = node.parentNode;
+      node = node.__celerisUp;
     }
     return null;
   }
@@ -45,7 +45,7 @@
     var node = element;
     while (node && node.nodeType === 1) {
       if (isFocusable(node)) return node;
-      node = node.parentNode;
+      node = node.__celerisUp;
     }
     return null;
   }
@@ -56,7 +56,7 @@
     var node = element;
     while (node && node.nodeType === 1) {
       chain.push(node);
-      node = node.parentNode;
+      node = node.__celerisUp;
     }
     return chain;
   }
@@ -72,8 +72,8 @@
     document.__celerisSetState(idOf(hovered), idOf(pressed), idOf(focused), keyboardFocus);
   }
 
-  function fire(target, type, bubbles) {
-    target.dispatchEvent(new Event(type, { bubbles: bubbles, cancelable: false }));
+  function fire(target, type, bubbles, related) {
+    target.dispatchEvent(new FocusEvent(type, { bubbles: bubbles, cancelable: false, composed: true, relatedTarget: related, view: window }));
   }
 
   // Moves focus to `element` (or away from the focused element when null), firing
@@ -86,15 +86,15 @@
     if (composing !== null && composing.target === previous) {
       var ended = composing;
       composing = null;
-      ended.target.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, cancelable: false, data: '' }));
+      ended.target.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, composed: true, cancelable: false, data: '' }));
     }
     if (previous) {
-      fire(previous, 'blur', false);
-      fire(previous, 'focusout', true);
+      fire(previous, 'blur', false, element);
+      fire(previous, 'focusout', true, element);
     }
     if (element) {
-      fire(element, 'focus', false);
-      fire(element, 'focusin', true);
+      fire(element, 'focus', false, previous);
+      fire(element, 'focusin', true, previous);
     }
     publish();
   }
@@ -186,7 +186,7 @@
 
   // The nearest element at or above `element` that does something when clicked.
   function activatable(element) {
-    for (var node = element; node && node.nodeType === 1; node = node.parentNode) {
+    for (var node = element; node && node.nodeType === 1; node = node.__celerisUp) {
       var tag = node.tagName;
       if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'LABEL' || tag === 'SUMMARY') return node;
       if (tag === 'A' && node.hasAttribute('href')) return node;
@@ -351,7 +351,7 @@
 
   var dragItem = null;
   function dragSourceOf(element) {
-    for (var node = element; node && node.nodeType === 1; node = node.parentNode) {
+    for (var node = element; node && node.nodeType === 1; node = node.__celerisUp) {
       var attribute = node.getAttribute('draggable');
       if (attribute === 'true') return node;
       if (attribute !== 'false' && (node.tagName === 'IMG' || (node.tagName === 'A' && node.hasAttribute('href')))) return node;
@@ -520,7 +520,7 @@
   window.__celeris_clipboard_text = '';
   function clipboardEvent(type, target, text) {
     var transfer = new DataTransfer();
-    var event = new Event(type, { bubbles: true, cancelable: true });
+    var event = new Event(type, { bubbles: true, cancelable: true, composed: true });
     event.clipboardData = transfer;
     target.dispatchEvent(event);
     var set = transfer.types.indexOf('text/plain') >= 0;
@@ -694,7 +694,7 @@
     return !!focused && isTextField(focused) && focused.contains(node) && inEditable(node);
   }
   function inEditable(node) {
-    for (var element = node; element; element = element.parentNode) {
+    for (var element = node; element; element = element.__celerisUp) {
       if (element.nodeType !== 1) continue;
       var editable = element.getAttribute('contenteditable');
       if (editable !== null && editable !== 'inherit') return editable !== 'false';
@@ -856,7 +856,7 @@
   // The nearest element that is `a` or contains it and also contains `b`, or null.
   function commonAncestor(a, b) {
     var chain = chainOf(a);
-    for (var node = b; node; node = node.parentNode) {
+    for (var node = b; node; node = node.__celerisUp) {
       if (chain.indexOf(node) >= 0) return node;
     }
     return null;
@@ -912,7 +912,7 @@
     var target = node ? document.__celeris_wrap(node) : null;
     if (!target) return;
     var wheel = new WheelEvent('wheel', {
-      bubbles: true, cancelable: true, clientX: inPage(x) - window.scrollX, clientY: inPage(y) - window.scrollY,
+      bubbles: true, composed: true, cancelable: true, clientX: inPage(x) - window.scrollX, clientY: inPage(y) - window.scrollY,
       deltaX: dx, deltaY: dy, deltaMode: 0, view: window,
     });
     target.dispatchEvent(wheel);
@@ -1100,12 +1100,12 @@
   }
 
   function fireInput(target, data, inputType, isComposing) {
-    target.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: false, data: data, inputType: inputType, isComposing: isComposing }));
+    target.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, cancelable: false, data: data, inputType: inputType, isComposing: isComposing }));
   }
 
   // beforeinput: cancelable, sent before the edit. Returns false when the page prevented it.
   function beforeInput(target, inputType, data) {
-    var event = new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: data, inputType: inputType, isComposing: false });
+    var event = new InputEvent('beforeinput', { bubbles: true, composed: true, cancelable: true, data: data, inputType: inputType, isComposing: false });
     target.dispatchEvent(event);
     return !event.defaultPrevented;
   }
@@ -1280,7 +1280,7 @@
   }
 
   function moveFocus(backward) {
-    var list = Array.prototype.filter.call(document.querySelectorAll('*'), tabbable);
+    var list = Array.prototype.filter.call(document.__celerisEvery('*'), tabbable);
     if (!list.length) return;
     var index = list.indexOf(focused);
     var next;
@@ -1304,7 +1304,7 @@
   function keyEvent(type, target, key, code, mods) {
     var code2 = keyCodeOf(key);
     var event = new KeyboardEvent(type, {
-      bubbles: true, cancelable: true, key: key, code: code,
+      bubbles: true, composed: true, cancelable: true, key: key, code: code,
       altKey: (mods & 1) !== 0, ctrlKey: (mods & 2) !== 0, metaKey: (mods & 4) !== 0, shiftKey: (mods & 8) !== 0,
       repeat: false, isComposing: composing !== null, keyCode: code2, which: code2,
     });
@@ -1326,7 +1326,7 @@
     var options = Array.prototype.slice.call(select.querySelectorAll('option'));
     if (index < 0 || index >= options.length || options[index].disabled) return false;
     options.forEach(function (option, i) { option.selected = i === index; });
-    select.dispatchEvent(new Event('input', { bubbles: true }));
+    select.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     select.dispatchEvent(new Event('change', { bubbles: true }));
     return true;
   };
@@ -1355,7 +1355,7 @@
         // Enter while composing commits the composition; it does not submit the form.
         var ended = composing;
         composing = null;
-        ended.target.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, cancelable: false, data: '' }));
+        ended.target.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, composed: true, cancelable: false, data: '' }));
       } else if (key === 'Enter') {
         if (tag === 'A' && target.hasAttribute('href')) __celeris_key_activate = idOf(target);
         else if (isButton) __celeris_key_activate = idOf(target);
@@ -1481,7 +1481,7 @@
 
   function beginComposition(target) {
     composing = { target: target, base: valueOf(target) };
-    target.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, cancelable: false, data: '' }));
+    target.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, composed: true, cancelable: false, data: '' }));
   }
 
   // IME composition: each update replaces the composing text after the text the field had
@@ -1494,7 +1494,7 @@
     var state = composing;
     var data = text || '';
     if (phase === 'end') composing = null;
-    state.target.dispatchEvent(new CompositionEvent(phase === 'end' ? 'compositionend' : 'compositionupdate', { bubbles: true, cancelable: false, data: data }));
+    state.target.dispatchEvent(new CompositionEvent(phase === 'end' ? 'compositionend' : 'compositionupdate', { bubbles: true, composed: true, cancelable: false, data: data }));
     if (isTextField(state.target)) {
       setValue(state.target, state.base + data);
       var end = (state.base + data).length;
@@ -1504,8 +1504,15 @@
     publish();
   };
 
+  Object.defineProperty(window.ShadowRoot.prototype, 'activeElement', {
+    configurable: true, enumerable: true,
+    get: function () {
+      var seen = focused && window.__celeris_seen_from(focused, this);
+      return seen && seen.getRootNode() === this ? seen : null;
+    },
+  });
   Object.defineProperty(document, 'activeElement', {
     configurable: true,
-    get: function () { return focused || document.body; },
+    get: function () { return focused ? window.__celeris_seen_from(focused, document) : document.body; },
   });
 })();

@@ -1800,7 +1800,7 @@
     if (!root || root.nodeType !== 1) return;
     var entry = entryFor(root);
     if (entry) upgradeElement(root, entry);
-    var all = root.querySelectorAll('*');
+    var all = root.__celerisEvery('*');
     for (var i = 0; i < all.length; i++) {
       var inner = entryFor(all[i]);
       if (inner) upgradeElement(all[i], inner);
@@ -1868,7 +1868,7 @@
       if (!customCount++) document.__celerisCustoms();
       var waiting = customWaiting[name] || [];
       delete customWaiting[name];
-      var existing = document.querySelectorAll(name);
+      var existing = document.__celerisEvery(name);
       for (var i = 0; i < existing.length; i++) if (!inTemplate(existing[i])) upgradeElement(existing[i], entry);
       for (var j = 0; j < waiting.length; j++) waiting[j](ctor);
     },
@@ -2168,8 +2168,11 @@
   nodeProto.isSameNode = function (other) { return other === this; };
   nodeProto.getRootNode = function (options) {
     var n = this, composed = !!(options && options.composed);
-    while (n.parentNode && (composed || n.tagName !== SHADOW_ROOT_TAG)) n = n.parentNode;
-    return n.tagName === SHADOW_ROOT_TAG ? dressed(n) : n;
+    for (;;) {
+      while (n.parentNode) n = n.parentNode;
+      if (!composed || n.tagName !== SHADOW_ROOT_TAG) return n;
+      n = n.__celerisUp;
+    }
   };
   nodeProto.isEqualNode = function (other) {
     if (!other || other.nodeType !== this.nodeType || other.nodeName !== this.nodeName) return false;
@@ -2258,23 +2261,23 @@
   // and its own style and script elements belong to the page.
   var SHADOW_ROOT_TAG = 'CELERIS-SHADOW-ROOT';
   function shadowRootOf(host) {
-    var child = host.firstChild;
-    while (child) {
-      if (child.tagName === SHADOW_ROOT_TAG) return dressed(child);
-      child = child.nextSibling;
-    }
-    return null;
+    return host.__celerisShadow;
   }
-  // Gives the element that stands for a shadow root what a shadow root has.
-  function dressed(root) {
-    if (Object.prototype.hasOwnProperty.call(root, 'host')) return root;
-    var has = { host: root.parentNode, mode: root.getAttribute('data-mode'), nodeType: 11, nodeName: '#document-fragment',
-      delegatesFocus: root.hasAttribute('data-delegates'), slotAssignment: 'named', clonable: false, serializable: false };
-    for (var name in has) Object.defineProperty(root, name, { value: has[name], configurable: true });
-    Object.defineProperty(root, 'adoptedStyleSheets', adoptedProperty);
-    Object.defineProperty(root, 'styleSheets', { configurable: true, get: function () { return Array.prototype.map.call(this.querySelectorAll('style'), styleSheetOf); } });
-    return root;
-  }
+  // What a shadow root has besides what every node with children has.
+  (function (proto) {
+    var has = {
+      host: function () { return this.__celerisUp; },
+      mode: function () { return this.getAttribute('data-mode'); },
+      delegatesFocus: function () { return this.hasAttribute('data-delegates'); },
+      slotAssignment: function () { return 'named'; },
+      clonable: function () { return false; },
+      serializable: function () { return false; },
+      styleSheets: function () { return Array.prototype.map.call(this.querySelectorAll('style'), styleSheetOf); }
+    };
+    for (var name in has) Object.defineProperty(proto, name, { get: has[name], enumerable: true, configurable: true });
+    Object.defineProperty(proto, 'adoptedStyleSheets', adoptedProperty);
+    proto.getElementById = window.DocumentFragment.prototype.getElementById;
+  })(window.ShadowRoot.prototype);
   // The nodes a slot shows: its host's children that name it, the first such slot only.
   function assignedTo(slot, flat) {
     var root = slot.getRootNode(), out = [];
@@ -2289,7 +2292,7 @@
       } else out.push(node);
     }
     for (var child = root.host.firstChild; child; child = child.nextSibling) {
-      if (child.nodeType === 1 ? child.tagName !== SHADOW_ROOT_TAG && (child.getAttribute('slot') || '') === name : child.nodeType === 3 && name === '') add(child);
+      if (child.nodeType === 1 ? (child.getAttribute('slot') || '') === name : child.nodeType === 3 && name === '') add(child);
     }
     if (flat && !out.length) {
       for (var own = slot.firstChild; own; own = own.nextSibling) if (own.nodeType === 1 || own.nodeType === 3) add(own);
@@ -2352,7 +2355,7 @@
       var scale = window.devicePixelRatio || 1;
       if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) return null;
       var hit = document.__celerisNodeAt((x + window.scrollX) * scale, (y + window.scrollY) * scale);
-      if (hit) return hit;
+      if (hit) return window.__celeris_seen_from(hit, document);
       var all = document.querySelectorAll('*');
       for (var i = all.length - 1; i >= 0; i--) {
         var b = box(all[i]);
@@ -2371,6 +2374,16 @@
     };
   })();
 
+  window.ShadowRoot.prototype.elementFromPoint = function (x, y) {
+    var scale = window.devicePixelRatio || 1;
+    if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) return null;
+    var hit = document.__celerisNodeAt((x + window.scrollX) * scale, (y + window.scrollY) * scale);
+    return hit && window.__celeris_seen_from(hit, this);
+  };
+  window.ShadowRoot.prototype.elementsFromPoint = function (x, y) {
+    var hit = this.elementFromPoint(x, y);
+    return hit ? [hit].concat(document.elementsFromPoint(x, y).filter(function (other) { return other !== hit; })) : [];
+  };
   window.Element.prototype.attachShadow = function (init) {
     if (!init || (init.mode !== 'open' && init.mode !== 'closed')) {
       throw new TypeError("Failed to execute 'attachShadow': mode must be 'open' or 'closed'");
@@ -2389,7 +2402,7 @@
     root.setAttribute('data-mode', init.mode);
     if (init.delegatesFocus) root.setAttribute('data-delegates', '');
     this.insertBefore(root, this.firstChild);
-    return dressed(root);
+    return root;
   };
   Object.defineProperty(window.Element.prototype, 'shadowRoot', {
     configurable: true,
@@ -2422,10 +2435,9 @@
   // the host; these two have no nodes of their own yet.
   define(window, 'HTMLDocument', window.Document);
   function ShadowRoot() { throw new TypeError('Illegal constructor'); }
-  ShadowRoot.prototype = Object.create(DocumentFragment.prototype);
+  ShadowRoot.prototype = window.ShadowRoot.prototype;
   ShadowRoot.prototype.constructor = ShadowRoot;
   define(window, 'ShadowRoot', ShadowRoot);
-  Object.defineProperty(ShadowRoot.prototype, 'adoptedStyleSheets', adoptedProperty);
   [ShadowRoot, window.DocumentFragment].forEach(function (type) {
     Object.defineProperty(type, Symbol.hasInstance, { configurable: true, value: function (value) {
       return (this === type && !!value && value.tagName === SHADOW_ROOT_TAG) || Function.prototype[Symbol.hasInstance].call(this, value);

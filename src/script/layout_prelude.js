@@ -22,7 +22,7 @@
   define('offsetParent', function () {
     if (!this.__celerisHasBox() || rootOf(this) || this === document.body) return null;
     if (getComputedStyle(this).getPropertyValue('position') === 'fixed') return null;
-    for (var node = this.parentElement; node && node !== document.body; node = node.parentElement) {
+    for (var node = this.__celerisUp; node && node !== document.body && node.nodeType === 1; node = node.__celerisUp) {
       if (getComputedStyle(node).getPropertyValue('position') !== 'static') return node;
     }
     return document.body || null;

@@ -260,7 +260,10 @@ impl Forest<'_> {
     /// since scripts may still hold and re-insert them.
     pub fn replace_children(&mut self, id: usize, children: Vec<Node>) {
         let Some(node) = self.get(id) else { return };
-        let old = std::mem::replace(node.children_mut(), children);
+        let mut old = std::mem::replace(node.children_mut(), children);
+        if old.first().is_some_and(is_shadow) {
+            node.children_mut().insert(0, old.remove(0));
+        }
         old.iter().for_each(|child| self.note_customs(child));
         if let Some(node) = self.get_ref(id) {
             note_children(node, &mut self.hints.borrow_mut());
@@ -288,6 +291,16 @@ impl Forest<'_> {
         }
     }
 
+    /// Ancestors of `id` in the tree it is in, outermost first: up to its shadow root.
+    pub fn tree_ancestors(&self, id: usize) -> Vec<&Node> {
+        if self.get_ref(id).is_some_and(is_shadow) {
+            return Vec::new();
+        }
+        let mut path = self.ancestors(id);
+        let start = path.iter().rposition(|node| is_shadow(node)).unwrap_or(0);
+        path.split_off(start)
+    }
+
     /// Ancestors of `id`, outermost first.
     pub fn ancestors(&self, id: usize) -> Vec<&Node> {
         let Some(place) = self.place(id) else { return Vec::new() };
@@ -301,6 +314,20 @@ impl Forest<'_> {
     }
 }
 
+/// Whether `node` stands for a shadow root. It is its host's first child here, which pages are not
+/// to see: they read `light`.
+pub(super) fn is_shadow(node: &Node) -> bool {
+    matches!(node.node_type(), NodeType::Element { tag_name, .. } if tag_name == crate::rendering::shadow::SHADOW_ROOT_TAG)
+}
+
+/// The children of `node` without its shadow root.
+pub(super) fn light(node: &Node) -> &[Node] {
+    match node.children() {
+        [first, rest @ ..] if is_shadow(first) => rest,
+        all => all,
+    }
+}
+
 pub(super) fn is_fragment(node: &Node) -> bool {
     matches!(node.node_type(), NodeType::Element { tag_name, .. } if tag_name == FRAGMENT)
 }
@@ -309,7 +336,7 @@ pub(super) fn is_fragment(node: &Node) -> bool {
 pub(super) fn clone_node(node: &Node, deep: bool) -> Node {
     let mut copy = Node::new(node.node_type().clone());
     if deep {
-        for child in node.children() {
+        for child in light(node) {
             copy.add_child(clone_node(child, true));
         }
     }
@@ -321,7 +348,7 @@ pub(super) fn text_content(node: &Node, out: &mut String) {
         NodeType::Text(text) => out.push_str(text),
         NodeType::Comment(_) => {}
         NodeType::Element { .. } => {
-            for child in node.children() {
+            for child in light(node) {
                 text_content(child, out);
             }
         }
@@ -347,6 +374,20 @@ fn escape(text: &str, attribute: bool, out: &mut String) {
 
 /// Markup for `node`, as `outerHTML` gives it.
 pub(crate) fn serialize(node: &Node, out: &mut String) {
+    write_markup(node, false, out);
+}
+
+/// Markup for `node`, with the shadow roots in it.
+pub(crate) fn serialize_all(node: &Node, out: &mut String) {
+    write_markup(node, true, out);
+}
+
+fn write_markup(node: &Node, shadows: bool, out: &mut String) {
+    let inside = |out: &mut String| {
+        for child in if shadows { node.children() } else { light(node) } {
+            write_markup(child, shadows, out);
+        }
+    };
     match node.node_type() {
         NodeType::Text(text) => escape(text, false, out),
         NodeType::Comment(text) => {
@@ -356,7 +397,7 @@ pub(crate) fn serialize(node: &Node, out: &mut String) {
         }
         NodeType::Element { tag_name, attributes, .. } => {
             if tag_name == FRAGMENT || tag_name == DOCUMENT {
-                serialize_children(node, out);
+                inside(out);
                 return;
             }
             out.push('<');
@@ -377,7 +418,7 @@ pub(crate) fn serialize(node: &Node, out: &mut String) {
                 text_content(node, &mut raw);
                 out.push_str(&raw);
             } else {
-                serialize_children(node, out);
+                inside(out);
             }
             out.push_str("</");
             out.push_str(tag_name);
@@ -387,7 +428,7 @@ pub(crate) fn serialize(node: &Node, out: &mut String) {
 }
 
 pub(super) fn serialize_children(node: &Node, out: &mut String) {
-    for child in node.children() {
+    for child in light(node) {
         serialize(child, out);
     }
 }
@@ -421,24 +462,25 @@ pub(super) fn matches_any(node: &Node, ancestors: &[&Node], selectors: &[Selecto
 }
 
 /// Element descendants of `node` (not `node` itself) in document order
-/// that `keep` accepts, up to `limit`.
+/// that `keep` accepts, up to `limit`; those in shadow trees too when `shadows`.
 pub(super) fn descendants<'a>(
     node: &'a Node,
     ancestors: &mut Vec<&'a Node>,
     keep: &dyn Fn(&Node, &[&Node]) -> bool,
     limit: usize,
+    shadows: bool,
     out: &mut Vec<usize>,
 ) {
     ancestors.push(node);
-    for child in node.children() {
+    for child in if shadows { node.children() } else { light(node) } {
         if out.len() >= limit {
             break;
         }
         if matches!(child.node_type(), NodeType::Element { .. }) {
-            if keep(child, ancestors) {
+            if !(shadows && is_shadow(child)) && keep(child, ancestors) {
                 out.push(child.id());
             }
-            descendants(child, ancestors, keep, limit, out);
+            descendants(child, ancestors, keep, limit, shadows, out);
         }
     }
     ancestors.pop();

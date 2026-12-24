@@ -417,6 +417,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shadow_trees_are_apart_from_the_page_and_events_are_retargeted() {
+        let mut browser = crate::Browser::new(crate::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let html = "<html><body><div id=h><i id=l>light</i></div><script>
+            var h = document.getElementById('h'), root = h.attachShadow({ mode: 'open' });
+            root.innerHTML = '<!--c--><p id=p><button id=b>x</button></p><slot id=s></slot>';
+            var b = root.getElementById('b'), l = document.getElementById('l');
+            console.log(h.firstChild === l, h.childNodes.length, h.children.length, h.childElementCount, h.lastChild === l, l.previousSibling, h.textContent, h.innerHTML);
+            console.log(document.getElementById('b'), document.querySelector('p'), document.querySelectorAll('*').length, h.contains(b), root.contains(b), b.isConnected, b.closest('div'), l.matches(':first-child'));
+            console.log(root.parentNode, root.host === h, root.firstChild.parentElement, b.getRootNode() === root, root.nodeName, root instanceof ShadowRoot, root.nodeType);
+            var w = document.createTreeWalker(document.body, NodeFilter.SHOW_COMMENT); console.log(w.nextNode());
+            console.log(h.cloneNode(true).outerHTML);
+            var seen = [], note = function (name) { return function (e) { seen.push(name + ':' + e.target.id + ':' + e.eventPhase); }; };
+            [[b, 'b'], [root, 'root'], [h, 'h'], [document, 'doc']].forEach(function (at) { at[0].addEventListener('e', note(at[1])); });
+            b.dispatchEvent(new Event('e', { bubbles: true, composed: true })); console.log(seen.join(' ')); seen = [];
+            b.dispatchEvent(new Event('e', { bubbles: true })); console.log(seen.join(' ')); seen = [];
+            b.dispatchEvent(new Event('e', { composed: true })); console.log(seen.join(' ')); seen = [];
+            root.getElementById('s').addEventListener('e', note('slot'));
+            l.dispatchEvent(new Event('e', { bubbles: true })); console.log(seen.join(' '));
+            h.addEventListener('q', function (e) { console.log(e.composedPath().map(function (n) { return n.id || n.nodeName || 'window'; }).join(' ')); });
+            b.dispatchEvent(new Event('q', { bubbles: true, composed: true }));
+            b.focus(); console.log(document.activeElement.id, root.activeElement.id);
+            h.innerHTML = '<u>new</u>'; h.prepend(document.createElement('s')); console.log(h.shadowRoot === root, h.innerHTML, root.firstChild.nodeType);
+        </script></body></html>";
+        browser.load_html(html, "https://example.test/page").await.unwrap();
+        for _ in 0..3 {
+            browser.pump();
+        }
+        let said: Vec<String> = rx.try_iter().map(|line| line.1).collect();
+        let wanted = [
+            "true 1 1 1 true null light <i id=\"l\">light</i>",
+            "null null 6 false true true null true",
+            "null true null true #document-fragment true 11",
+            "null",
+            "<div id=\"h\"><i id=\"l\">light</i></div>",
+            "b:b:2 root:b:3 h:h:2 doc:h:3",
+            "b:b:2 root:b:3",
+            "b:b:2 h:h:2",
+            "slot:l:3 root:l:3 h:l:3 doc:l:3",
+            "b p #document-fragment h BODY HTML #document window",
+            "h b",
+            "true <s></s><u>new</u> 8",
+        ];
+        assert_eq!(said, wanted);
+    }
+
+    #[tokio::test]
     async fn slots_hide_style_and_place_what_they_hold() {
         let mut browser = crate::Browser::new(crate::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
         let html = "<html><head><style>x-a > b { color: rgb(1,0,0) } x-a > :nth-child(2) { color: rgb(2,0,0) } nav b { color: rgb(9,9,9) }</style></head><body style='margin:0'><x-a><template shadowrootmode=open><style>

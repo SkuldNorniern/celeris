@@ -586,7 +586,7 @@
 
   // Elements written with `autoplay` start once the page is there.
   function startWritten() {
-    Array.prototype.forEach.call(document.querySelectorAll('video[autoplay],audio[autoplay]'), function (element) {
+    Array.prototype.forEach.call(Array.prototype.concat.call([], Array.from(document.__celerisEvery('video')), Array.from(document.__celerisEvery('audio'))).filter(function (element) { return element.autoplay; }), function (element) {
       if (!playing.get(element)) startSoon(element);
     });
   }

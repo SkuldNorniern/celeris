@@ -116,7 +116,7 @@
   }
   // The element of the frame with this node, if it is still in the page.
   function frameElement(node) {
-    return Array.prototype.find.call(document.querySelectorAll('iframe'), function (frame) { return frame.__celeris_node() === node; });
+    return Array.prototype.find.call(document.__celerisEvery('iframe'), function (frame) { return frame.__celeris_node() === node; });
   }
   // The address at the other end of a link, when a page of this origin is there.
   function addressOf(node) {

@@ -125,7 +125,7 @@
   }, function (on) { this.setAttribute('translate', on ? 'yes' : 'no'); });
   method(element, 'checkVisibility', function (options) {
     if (!this.isConnected || getComputedStyle(this).display === 'contents') return false;
-    for (var at = this; at && at.nodeType === 1; at = at.parentNode) {
+    for (var at = this; at && at.nodeType === 1; at = at.__celerisUp) {
       var style = getComputedStyle(at);
       if (style.display === 'none') return false;
       if (options && (options.opacityProperty || options.checkOpacity) && Number(style.opacity) === 0) return false;

@@ -781,7 +781,7 @@ impl Browser {
     pub fn document_html(&self) -> Option<String> {
         let page = self.page.as_ref()?;
         let mut out = String::new();
-        script::dom_tree::serialize(&page.root.borrow(), &mut out);
+        script::dom_tree::serialize_all(&page.root.borrow(), &mut out);
         Some(out)
     }
 

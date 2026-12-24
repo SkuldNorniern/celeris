@@ -5,6 +5,7 @@
 //!
 //! Events live in JavaScript (`dom_prelude.js`): listeners are plain JS
 //! functions and the host fires an event by running one line of script.
+use crate::rendering::shadow::SHADOW_ROOT_TAG;
 use liora::runtime::JsStr;
 
 use super::dom_tree::{self, DOCUMENT, FRAGMENT, Forest};
@@ -112,6 +113,12 @@ const WRAP_NODE: u32 = 7001;
 const NODE_AT: u32 = 7031;
 /// `document.__celerisShowMedia(node, player, width, height)`: the element shows the player's picture.
 const SHOW_MEDIA: u32 = 7041;
+/// `getElementsByTagName` that looks into shadow trees too.
+const EVERY: u32 = 7042;
+/// The element that stands for a host's shadow root.
+const SHADOW: u32 = 7043;
+/// The element above, going from a shadow tree to its host.
+const UP: u32 = 7044;
 /// `element.__celerisDeclared(property)`: its computed value, unless that is the initial one.
 const DECLARED: u32 = 7002;
 /// `element.__celerisIsInvalid()`: whether the element fails a form constraint.
@@ -376,6 +383,7 @@ const HTML_INTERFACES: &[(&str, &[&str])] = &[
     ("HTMLTrackElement", &["track"]),
     ("HTMLUListElement", &["ul"]),
     ("HTMLVideoElement", &["video"]),
+    ("ShadowRoot", &[SHADOW_ROOT_TAG]),
 ];
 
 /// Tags that are `HTMLElement` itself rather than `HTMLUnknownElement`.
@@ -432,8 +440,11 @@ impl DocumentHost {
             (CONTAINS, "contains", 1),
             (CLONE_NODE, "cloneNode", 1),
             (HAS_CHILD_NODES, "hasChildNodes", 0),
+            (EVERY, "__celerisEvery", 1),
         ]);
         accessors(heap, node_proto, &[
+            ("__celerisShadow", SHADOW, None),
+            ("__celerisUp", UP, None),
             ("textContent", TEXT_GET, Some(TEXT_SET)),
             ("nodeName", NODE_NAME, None),
             ("nodeType", NODE_TYPE, None),
@@ -595,6 +606,7 @@ impl DocumentHost {
             (QUERY_SELECTOR, "querySelector", 1),
             (QUERY_SELECTOR_ALL, "querySelectorAll", 1),
             (BY_TAG, "getElementsByTagName", 1),
+            (EVERY, "__celerisEvery", 1),
             (BY_CLASS, "getElementsByClassName", 1),
             (CONTAINS, "contains", 1),
             (APPEND_CHILD, "appendChild", 1),
@@ -796,7 +808,7 @@ impl DocumentHost {
                         break;
                     }
                 }
-                left.extend(node.children().iter().rev());
+                left.extend(dom_tree::light(node).iter().rev());
             }
         }
         match found[..] {
@@ -1075,7 +1087,7 @@ impl DocumentHost {
         let root_id = self.root.borrow().id();
         match binding {
             // A document has no owner document, parent or siblings.
-            OWNER_DOCUMENT | PARENT_NODE | PARENT_ELEMENT | NEXT_SIBLING | PREVIOUS_SIBLING | DATA_GET => Ok(Value::Null),
+            OWNER_DOCUMENT | PARENT_NODE | PARENT_ELEMENT | NEXT_SIBLING | PREVIOUS_SIBLING | DATA_GET | SHADOW | UP => Ok(Value::Null),
             NODE_TYPE => Ok(Value::Int(9)),
             NODE_NAME => Ok(Value::String(JsStr::from("#document".to_string()))),
             IS_CONNECTED => Ok(Value::Bool(true)),
@@ -1230,7 +1242,7 @@ impl DocumentHost {
                 let scripts = self.with_forest(|forest| {
                     let mut out = Vec::new();
                     if let Some(node) = forest.get_ref(node) {
-                        dom_tree::descendants(node, &mut Vec::new(), &|n, _| n.is_element("script"), usize::MAX, &mut out);
+                        dom_tree::descendants(node, &mut Vec::new(), &|n, _| n.is_element("script"), usize::MAX, true, &mut out);
                     }
                     out
                 });
@@ -1259,7 +1271,7 @@ impl DocumentHost {
                 let other = self.node_argument(args, 0)?;
                 Ok(Value::Bool(self.with_forest(|forest| forest.is_connected(other))))
             }
-            QUERY_SELECTOR | QUERY_SELECTOR_ALL | BY_TAG | BY_CLASS => {
+            QUERY_SELECTOR | QUERY_SELECTOR_ALL | BY_TAG | BY_CLASS | EVERY => {
                 // The document's own element is a match candidate too.
                 let found = self.search(root_id, binding, args, heap, true)?;
                 Ok(found)
@@ -1376,7 +1388,7 @@ impl DocumentHost {
             if node.is_element(tag) {
                 return Some(root);
             }
-            dom_tree::descendants(node, &mut Vec::new(), &|n, _| n.is_element(tag), 1, &mut out);
+            dom_tree::descendants(node, &mut Vec::new(), &|n, _| n.is_element(tag), 1, false, &mut out);
             out.first().copied()
         })
     }
@@ -1404,7 +1416,7 @@ impl DocumentHost {
         let tag = query.to_ascii_lowercase();
         let classes: Vec<String> = query.split_whitespace().map(str::to_string).collect();
         let keep = |node: &Node, ancestors: &[&Node]| match binding {
-            BY_TAG => tag == "*" || node.is_element(&tag),
+            BY_TAG | EVERY => tag == "*" || node.is_element(&tag),
             BY_CLASS => {
                 let have = node.get_attribute("class").unwrap_or("");
                 !classes.is_empty() && classes.iter().all(|c| have.split_whitespace().any(|h| h == c))
@@ -1415,11 +1427,11 @@ impl DocumentHost {
         let ids = self.with_forest(|forest| {
             let mut out = Vec::new();
             let Some(node) = forest.get_ref(scope) else { return out };
-            let mut ancestors = forest.ancestors(scope);
+            let mut ancestors = forest.tree_ancestors(scope);
             if include_scope && keep(node, &ancestors) {
                 out.push(scope);
             }
-            dom_tree::descendants(node, &mut ancestors, &keep, limit.saturating_sub(out.len()).max(usize::from(out.is_empty())), &mut out);
+            dom_tree::descendants(node, &mut ancestors, &keep, limit.saturating_sub(out.len()).max(usize::from(out.is_empty())), binding == EVERY, &mut out);
             out.truncate(limit);
             out
         });
@@ -1475,7 +1487,7 @@ impl DocumentHost {
             }
             APPEND | PREPEND => {
                 let first = if binding == PREPEND {
-                    self.with_forest(|forest| forest.get_ref(id).and_then(|n| n.children().first().map(Node::id)))
+                    self.with_forest(|forest| forest.get_ref(id).and_then(|n| dom_tree::light(n).first().map(Node::id)))
                 } else {
                     None
                 };
@@ -1491,7 +1503,8 @@ impl DocumentHost {
                     _ => return Ok(Value::Bool(false)),
                 };
                 Ok(Value::Bool(self.with_forest(|forest| {
-                    forest.contains(id, other)
+                    // A shadow tree is no part of its host's tree.
+                    id == other || forest.tree_ancestors(other).iter().any(|node| node.id() == id)
                 })))
             }
             CLONE_NODE => {
@@ -1513,13 +1526,13 @@ impl DocumentHost {
                 }
                 Ok(self.create(copy, heap))
             }
-            QUERY_SELECTOR | QUERY_SELECTOR_ALL | BY_TAG | BY_CLASS => self.search(id, binding, args, heap, false),
+            QUERY_SELECTOR | QUERY_SELECTOR_ALL | BY_TAG | BY_CLASS | EVERY => self.search(id, binding, args, heap, false),
             MATCHES | CLOSEST => {
                 let query = string_argument(args, 0)?;
                 let selectors = dom_tree::parse_selectors(&query)
                     .ok_or_else(|| dom_exception(heap, "SyntaxError", &format!("'{query}' is not a valid selector"), 12))?;
                 let found = self.with_forest(|forest| {
-                    let ancestors = forest.ancestors(id);
+                    let ancestors = forest.tree_ancestors(id);
                     let node = forest.get_ref(id)?;
                     if dom_tree::matches_any(node, &ancestors, &selectors) {
                         return Some(id);
@@ -1527,7 +1540,7 @@ impl DocumentHost {
                     if binding == MATCHES {
                         return None;
                     }
-                    (0..ancestors.len()).rev().find_map(|i| {
+                    (0..ancestors.len()).rev().filter(|i| !dom_tree::is_shadow(ancestors[*i])).find_map(|i| {
                         dom_tree::matches_any(ancestors[i], &ancestors[..i], &selectors).then(|| ancestors[i].id())
                     })
                 });
@@ -1545,7 +1558,7 @@ impl DocumentHost {
             CREATE_ELEMENT | CREATE_TEXT | CREATE_COMMENT | CREATE_FRAGMENT | BODY | HEAD | DOCUMENT_ELEMENT | TITLE_GET | TITLE_SET => {
                 self.other_document_call(id, binding, args, heap)
             }
-            HAS_CHILD_NODES => Ok(Value::Bool(self.with_forest(|forest| forest.get_ref(id).is_some_and(|n| !n.children().is_empty())))),
+            HAS_CHILD_NODES => Ok(Value::Bool(self.with_forest(|forest| forest.get_ref(id).is_some_and(|n| !dom_tree::light(n).is_empty())))),
             NOTHING => Ok(Value::Undefined),
             DECLARED => {
                 let property = string_argument(args, 0)?;
@@ -1698,13 +1711,14 @@ impl DocumentHost {
             TAG_NAME | NODE_NAME => Ok(self.with_forest(|forest| match forest.get_ref(id).map(Node::node_type) {
                 Some(NodeType::Element { tag_name, .. }) if tag_name == FRAGMENT => Value::String(FRAGMENT.into()),
                 Some(NodeType::Element { tag_name, .. }) if tag_name == DOCUMENT => Value::String(DOCUMENT.into()),
+                Some(NodeType::Element { tag_name, .. }) if binding == NODE_NAME && tag_name == SHADOW_ROOT_TAG => Value::String("#document-fragment".into()),
                 Some(NodeType::Element { tag_name, .. }) => Value::String(JsStr::from(tag_name.to_ascii_uppercase())),
                 Some(NodeType::Text(_)) if binding == NODE_NAME => Value::String("#text".into()),
                 Some(NodeType::Comment(_)) if binding == NODE_NAME => Value::String("#comment".into()),
                 _ => Value::Undefined,
             })),
             NODE_TYPE => Ok(Value::Int(self.with_forest(|forest| match forest.get_ref(id) {
-                Some(node) if dom_tree::is_fragment(node) => 11,
+                Some(node) if dom_tree::is_fragment(node) || dom_tree::is_shadow(node) => 11,
                 Some(node) if node.is_element(DOCUMENT) => 9,
                 Some(node) => match node.node_type() {
                     NodeType::Element { .. } => 1,
@@ -1718,8 +1732,26 @@ impl DocumentHost {
                     let parent = binding == PARENT_NODE && !self.root_is_document();
                     return Ok(if parent { Value::Object(self.document) } else { Value::Null });
                 }
-                let parent = self.with_forest(|forest| forest.parent_of(id).map(|(parent, _)| parent));
+                let parent = self.with_forest(|forest| {
+                    if forest.get_ref(id).is_some_and(dom_tree::is_shadow) {
+                        return None;
+                    }
+                    let (parent, _) = forest.parent_of(id)?;
+                    let element = |node: &Node| !dom_tree::is_shadow(node) && !dom_tree::is_fragment(node) && !node.is_element(DOCUMENT);
+                    (binding == PARENT_NODE || forest.get_ref(parent).is_some_and(element)).then_some(parent)
+                });
                 Ok(self.wrap(parent, heap))
+            }
+            UP => {
+                let parent = self.with_forest(|forest| {
+                    let (parent, _) = forest.parent_of(id)?;
+                    if forest.get_ref(parent).is_some_and(dom_tree::is_shadow) { forest.parent_of(parent).map(|(host, _)| host) } else { Some(parent) }
+                });
+                Ok(self.wrap(parent, heap))
+            }
+            SHADOW => {
+                let root = self.with_forest(|forest| forest.get_ref(id)?.children().first().filter(|child| dom_tree::is_shadow(child)).map(Node::id));
+                Ok(self.wrap(root, heap))
             }
             CHILDREN | CHILD_NODES => {
                 // The array is kept until the tree changes, so reading children in a loop allocates nothing.
@@ -1734,7 +1766,7 @@ impl DocumentHost {
                     forest
                         .get_ref(id)
                         .map(|node| {
-                            node.children()
+                            dom_tree::light(node)
                                 .iter()
                                 .filter(|c| binding == CHILD_NODES || matches!(c.node_type(), NodeType::Element { .. }))
                                 .map(Node::id)
@@ -1748,7 +1780,7 @@ impl DocumentHost {
             }
             FIRST_CHILD | LAST_CHILD | FIRST_ELEMENT | LAST_ELEMENT => {
                 let found = self.with_forest(|forest| {
-                    let children = forest.get_ref(id)?.children();
+                    let children = dom_tree::light(forest.get_ref(id)?);
                     let wanted = |c: &&Node| matches!(binding, FIRST_CHILD | LAST_CHILD) || matches!(c.node_type(), NodeType::Element { .. });
                     if matches!(binding, FIRST_CHILD | FIRST_ELEMENT) {
                         children.iter().find(wanted).map(Node::id)
@@ -1762,18 +1794,21 @@ impl DocumentHost {
                 let found = self.with_forest(|forest| {
                     let (parent, index) = forest.parent_of(id)?;
                     let siblings = forest.get_ref(parent)?.children();
+                    if dom_tree::is_shadow(&siblings[index]) {
+                        return None;
+                    }
                     let elements_only = matches!(binding, NEXT_ELEMENT | PREVIOUS_ELEMENT);
                     let ok = |c: &&Node| !elements_only || matches!(c.node_type(), NodeType::Element { .. });
                     if matches!(binding, NEXT_SIBLING | NEXT_ELEMENT) {
                         siblings[index + 1..].iter().find(ok).map(Node::id)
                     } else {
-                        siblings[..index].iter().rev().find(ok).map(Node::id)
+                        siblings[..index].iter().rev().filter(|c| !dom_tree::is_shadow(c)).find(ok).map(Node::id)
                     }
                 });
                 Ok(self.wrap(found, heap))
             }
             ELEMENT_COUNT => Ok(Value::Int(self.with_forest(|forest| {
-                forest.get_ref(id).map_or(0, |n| n.children().iter().filter(|c| matches!(c.node_type(), NodeType::Element { .. })).count() as i32)
+                forest.get_ref(id).map_or(0, |n| dom_tree::light(n).iter().filter(|c| matches!(c.node_type(), NodeType::Element { .. })).count() as i32)
             }))),
             STYLE => Ok(self.companion(id, heap, &self.style_of, &self.styles, self.style_proto)),
             CLASS_LIST => Ok(self.companion(id, heap, &self.class_list_of, &self.class_lists, self.class_proto)),
@@ -2132,7 +2167,7 @@ impl DocumentHost {
                 (parent, index + usize::from(position == "afterend"))
             } else {
                 let Some(node) = forest.get_ref(id) else { return };
-                (id, if position == "afterbegin" { 0 } else { node.children().len() })
+                (id, if position == "afterbegin" { node.children().len() - dom_tree::light(node).len() } else { node.children().len() })
             };
             if let Some(parent) = forest.get(parent) {
                 for (offset, node) in nodes.into_iter().enumerate() {
@@ -2255,7 +2290,7 @@ fn copied_scripts(node: &Node, copy: &Node, created: &mut Vec<usize>) {
     if node.is_element("script") && created.contains(&node.id()) {
         created.push(copy.id());
     }
-    node.children().iter().zip(copy.children()).for_each(|(node, copy)| copied_scripts(node, copy, created));
+    dom_tree::light(node).iter().zip(copy.children()).for_each(|(node, copy)| copied_scripts(node, copy, created));
 }
 
 fn element_node(tag: &str) -> Node {
@@ -2322,5 +2357,5 @@ fn find_id<'a>(node: &'a Node, id: &str) -> Option<&'a Node> {
     if node.get_attribute("id") == Some(id) {
         return Some(node);
     }
-    node.children().iter().find_map(|child| find_id(child, id))
+    dom_tree::light(node).iter().find_map(|child| find_id(child, id))
 }
