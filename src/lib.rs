@@ -5910,6 +5910,17 @@ document.addEventListener('wheel', function (e) { if (e.target.id === 'np') e.pr
     }
 
     #[tokio::test]
+    async fn handlers_written_in_the_markup_run_and_can_be_read() {
+        let (mut browser, rx) = page_with_log(r#"<html><body onload="console.log('loaded', this === window, event.type)">
+<form id=f><input id=n name=n value=7 onclick="console.log(id, value, n.value, title, this === n); return false"><b id=x onclick="console.log('x')"></b></form>
+<script>document.title = 'doc';</script></body></html>"#).await;
+        assert_eq!(logged(&rx), ["loaded true load"]);
+        let read = page_log(&mut browser, &rx, "var n = document.getElementById('n'), x = document.getElementById('x'); n.click(); x.click(); console.log(typeof x.onclick, typeof document.body.onload, document.body.onload === window.onload, x.onfocus); \
+x.onclick = null; x.click(); document.body.onresize = function () { console.log('resized', this === window); }; window.dispatchEvent(new Event('resize')); console.log(typeof window.onresize);");
+        assert_eq!(read, ["n 7 7  true", "x", "function function true null", "resized true", "function"]);
+    }
+
+    #[tokio::test]
     async fn setting_location_goes_there() {
         let (mut browser, rx) = page_with_log("<html></html>").await;
         for (script, to) in [

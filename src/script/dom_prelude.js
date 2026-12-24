@@ -271,16 +271,24 @@
     console.error('Uncaught ' + text + (frames ? ' [' + frames + ']' : ' [no stack]'));
   }
 
+  // The events whose handlers on the body element are the window's own.
+  var windowEvents = /^(blur|error|focus|load|resize|scroll|afterprint|beforeprint|beforeunload|hashchange|languagechange|message|messageerror|offline|online|pagehide|pageshow|popstate|storage|unload)$/;
+  function isWindowEvent(target, type) {
+    return target !== window && (target.tagName === 'BODY' || target.tagName === 'FRAMESET') && target.ownerDocument === document && windowEvents.test(type);
+  }
+
   // `onload="..."` and the other event-handler content attributes: when the element has no handler
   // property set, the attribute's text is compiled as a function of `event` (cached by its source).
+  // The names in it are looked for on the element, its form and the document first.
   var attributeHandlers = {};
   function attributeHandler(target, type) {
+    if (target === window) target = windowEvents.test(type) ? document.body : null;
     if (!target || typeof target.getAttribute !== 'function') return null;
     var source = target.getAttribute('on' + type);
     if (source === null || source === '') return null;
     if (!Object.prototype.hasOwnProperty.call(attributeHandlers, source)) {
       try {
-        attributeHandlers[source] = new Function('event', source);
+        attributeHandlers[source] = new Function('event', 'with (document) with (this.form || {}) with (this) {' + source + '\n}');
       } catch (error) {
         report(error);
         attributeHandlers[source] = null;
@@ -288,6 +296,8 @@
     }
     return attributeHandlers[source];
   }
+  // For the `on...` properties, which web_prelude installs.
+  window.__celeris_handler_source = { of: attributeHandler, isWindowEvent: isWindowEvent };
 
   function invokeListeners(target, event, capture) {
     var types = listeners.get(target);
@@ -308,8 +318,8 @@
 
   function invoke(target, event) {
     event.currentTarget = target;
-    var handler = target['on' + event.type];
-    if (typeof handler !== 'function') handler = attributeHandler(target, event.type);
+    var name = 'on' + event.type;
+    var handler = isWindowEvent(target, event.type) ? null : name in target ? target[name] : attributeHandler(target, event.type);
     if (typeof handler === 'function') {
       try {
         if (handler.call(target, event) === false) event.preventDefault();

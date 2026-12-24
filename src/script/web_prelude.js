@@ -252,6 +252,8 @@
       }
       return target.__celeris_handlers;
     }
+    var source = window.__celeris_handler_source;
+    delete window.__celeris_handler_source;
     function install(proto, type) {
       var name = 'on' + type;
       var own = Object.getOwnPropertyDescriptor(proto, name);
@@ -261,12 +263,14 @@
         configurable: true,
         enumerable: true,
         get: function () {
-          var handler = slotsOf(this)[name];
-          return typeof handler === 'function' ? handler : null;
+          if (source.isWindowEvent(this, type)) return window[name];
+          var handler = Object.prototype.hasOwnProperty.call(this, '__celeris_handlers') ? this.__celeris_handlers[name] : undefined;
+          return handler === undefined ? source.of(this, type) : handler;
         },
         set: function (value) {
           // Dispatch (dom_prelude `invoke`) calls `this['on' + type]` before the listeners, so the slot only stores.
-          slotsOf(this)[name] = typeof value === 'function' ? value : null;
+          if (source.isWindowEvent(this, type)) window[name] = value;
+          else slotsOf(this)[name] = typeof value === 'function' ? value : null;
         }
       });
     }
