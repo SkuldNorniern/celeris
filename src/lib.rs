@@ -154,6 +154,7 @@ async fn gather_module_graph(manager: std::sync::Arc<networking::NetworkManager>
             targets.push(target.clone());
             resolved.insert(specifier, target);
         }
+        let source = patch_script(&url, std::borrow::Cow::Owned(source)).into_owned();
         Ok((script::ModuleSource { url, source, resolved }, targets))
     }
     let map = std::sync::Arc::new(map);
