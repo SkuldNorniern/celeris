@@ -306,14 +306,25 @@
     }
   });
 
+  // Scrolls to what a fragment names; `#` and `#top` name the top of the page.
+  function toFragment(hash) {
+    var name = hash.slice(1);
+    try { name = decodeURIComponent(name); } catch (e) {}
+    var target = name === '' ? null : document.getElementById(name) || document.querySelector('a[name="' + name.replace(/["\\]/g, '\\$&') + '"]');
+    if (target) target.scrollIntoView();
+    else if (/^(top)?$/i.test(name)) window.scrollTo(0, 0);
+  }
+
   function navigate(target, replace) {
     var next;
     try { next = new URL(String(target), current.href); } catch (e) {
       throw new DOMException("Failed to execute 'assign' on 'Location': '" + target + "' is not a valid URL.", 'SyntaxError');
     }
-    // A change of fragment alone stays in this document.
-    if (next.hash !== '' && next.href.split('#')[0] === current.href.split('#')[0] && next.href !== current.href) {
+    // An address with a fragment stays in this document when the rest is the same.
+    if (next.href.indexOf('#') >= 0 && next.href.split('#')[0] === current.href.split('#')[0]) {
       var oldUrl = current.href;
+      toFragment(next.hash);
+      if (next.href === oldUrl) return;
       setDocumentUrl(next.href);
       entries = entries.slice(0, index + 1);
       if (replace) entries[index] = { state: null, url: next.href };
@@ -336,6 +347,12 @@
         if (name === 'href') { navigate(value, false); return; }
         var next = new URL(current.href);
         next[name] = value;
+        if (name === 'hash') {
+          // Setting the fragment it has does nothing, and a fragment is never a reason to load.
+          if (next.hash === current.hash) return;
+          navigate(next.href.split('#')[0] + '#' + next.hash.slice(1), false);
+          return;
+        }
         navigate(next.href, false);
       },
       enumerable: true,
@@ -362,8 +379,15 @@
   location.reload = function () { __celeris_navigate(current.href, true); };
   location.toString = function () { return current.href; };
   location.valueOf = function () { return location; };
-  window.location = location;
-  document.location = location;
+  // `location = url` goes there; the object itself is never replaced.
+  [window, document].forEach(function (holder) {
+    delete holder.location;
+    Object.defineProperty(holder, 'location', {
+      get: function () { return location; },
+      set: function (url) { navigate(url, false); },
+      enumerable: true, configurable: false
+    });
+  });
   setDocumentUrl(current.href);
   document.domain = current.hostname;
   document.referrer = typeof __celeris_referrer === 'string' ? __celeris_referrer : '';
@@ -545,7 +569,7 @@
     var href = url === undefined || url === '' ? 'about:blank' : new URL(String(url), document.baseURI).href;
     var name = target === undefined ? '_blank' : String(target);
     if (name === '_self' || name === '_parent' || name === '_top') {
-      __celeris_navigate(href, false);
+      location.assign(href);
       return window;
     }
     __celeris_open_tab(href, false);

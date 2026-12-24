@@ -508,6 +508,7 @@
       if (link && activatable(clickTarget) === link) {
         var href = new URL(link.getAttribute('href'), document.baseURI).href;
         if (opensNewTab(link.getAttribute('target'))) __celeris_click_open = href;
+        else if (/#/.test(href) && href.split('#')[0] === location.href.split('#')[0]) location.assign(href);
         else __celeris_click_navigate = href;
       }
     }
@@ -1041,7 +1042,7 @@
     if (control.tagName === 'A') {
       var href = new URL(control.getAttribute('href'), document.baseURI).href;
       if (opensNewTab(control.getAttribute('target'))) __celeris_open_tab(href, false);
-      else __celeris_navigate(href, false);
+      else location.assign(href);
     } else if (control.tagName === 'LABEL') {
       var named = control.getAttribute('for');
       var labelled = named === null ? control.querySelector('button,input,select,textarea') : document.getElementById(named);

@@ -5910,6 +5910,23 @@ document.addEventListener('wheel', function (e) { if (e.target.id === 'np') e.pr
     }
 
     #[tokio::test]
+    async fn setting_location_goes_there() {
+        let (mut browser, rx) = page_with_log("<html></html>").await;
+        for (script, to) in [
+            ("window.location = '/a';", "https://example.test/a"),
+            ("location = 'b?x=1';", "https://example.test/b?x=1"),
+            ("document.location = 'https://b.test/';", "https://b.test/"),
+            ("(function () { 'use strict'; window['location'] = '/d'; })();", "https://example.test/d"),
+            ("top.location = '/e';", "https://example.test/e"),
+        ] {
+            browser.evaluate_script(script, "probe").unwrap();
+            let requests = browser.take_page_requests();
+            assert!(requests.iter().any(|r| matches!(r, super::PageRequest::Navigate { url, .. } if url == to)), "{script} {requests:?}");
+        }
+        assert_eq!(page_log(&mut browser, &rx, "console.log(typeof location, location === window.location, document.location === location);"), ["object true true"]);
+    }
+
+    #[tokio::test]
     async fn the_document_scrolls_with_scroll_to_scroll_by_into_view_and_fragments() {
         let html = r##"<html><body style="margin:0">
 <div style="height:2000px">top</div>
@@ -5940,6 +5957,12 @@ console.log('start ' + window.scrollY + ' ' + window.pageYOffset);
 
         browser.scroll_to(0.0, 99999.0);
         assert!(browser.scroll_offset().1 < 99999.0, "scrolling clamps to the page");
+
+        browser.evaluate_script("var changes = 0; onhashchange = function () { changes++; }; location.hash = 'target'; location.hash = '#target'; location = location.href; console.log(location.hash, scrollY); location.href = '#'; console.log('[' + location.hash + ']', scrollY, location.href); setTimeout(function () { console.log(changes); }, 5);", "probe").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        browser.pump();
+        assert_eq!(messages(&rx), ["#target 2000", "[] 0 https://example.test/page#", "2"]);
+        assert!(!browser.take_page_requests().iter().any(|r| matches!(r, super::PageRequest::Navigate { .. })), "a fragment never loads the page again");
 
         browser.load_html(html, "https://example.test/page#target").await.unwrap();
         assert_eq!(browser.scroll_offset().1, 2000.0, "a fragment opens at its element");
