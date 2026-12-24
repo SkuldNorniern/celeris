@@ -2415,6 +2415,10 @@
   ].forEach(function (pair) {
     define(window, pair[0], illegalInterface(pair[0], pair[1]));
   });
+  if (window.__celeris_attr_prototype) {
+    Object.setPrototypeOf(window.__celeris_attr_prototype, Attr.prototype);
+    delete window.__celeris_attr_prototype;
+  }
   // No media can be fed from script yet, so no type is supported.
   window.MediaSource.isTypeSupported = function isTypeSupported() { return false; };
   function elementConstructor(name, tag) {

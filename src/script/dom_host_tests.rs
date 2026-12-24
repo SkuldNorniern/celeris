@@ -1544,6 +1544,13 @@ fn attributes_are_iterable() {
 }
 
 #[test]
+fn attribute_nodes_are_removed_and_set() {
+    let (mut engine, _root, rx) = fixture();
+    engine.run_script("var p = document.getElementById('target'); p.setAttribute('data-x', '1'); var kept = p.attributes[1]; var list = p.attributes; while (list.length) p.removeAttributeNode(list[0]), list = p.attributes; var a = document.createAttribute('title'); a.value = 'hi'; p.setAttributeNode(a); a.value = 'yo'; console.log(kept.value, kept.ownerElement, p.getAttributeNames().join(), p.getAttribute('title'), a.ownerElement === p, a instanceof Attr);", "attr-node.js").unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "1 null title yo true true");
+}
+
+#[test]
 fn custom_elements_leave_and_join_in_step_with_the_tree() {
     let (mut engine, _root, rx) = fixture();
     engine.run_script(r#"

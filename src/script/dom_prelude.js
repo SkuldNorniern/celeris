@@ -506,6 +506,56 @@
   // was written since (the host's attribute version changes on every write), and item() and
   // getNamedItem() are shared methods on one prototype, so a read allocates nothing once cached.
   var NamedNodeMapProto = {};
+  // An Attr: a name and a value, which writes through while an element holds it.
+  var AttrProto = window.__celeris_attr_prototype = {};
+  function attrValue(attr) {
+    return attr.__owner && attr.__owner.hasAttribute(attr.name) ? attr.__owner.getAttribute(attr.name) : attr.__value;
+  }
+  var valueProperty = {
+    configurable: true,
+    enumerable: true,
+    get: function () { return attrValue(this); },
+    set: function (value) {
+      this.__value = String(value);
+      if (this.__owner) this.__owner.setAttribute(this.name, this.__value);
+    }
+  };
+  ['value', 'nodeValue', 'textContent'].forEach(function (name) { Object.defineProperty(AttrProto, name, valueProperty); });
+  Object.defineProperty(AttrProto, 'ownerElement', { configurable: true, enumerable: true, get: function () { return this.__owner && this.__owner.hasAttribute(this.name) ? this.__owner : null; } });
+  AttrProto.specified = true;
+  AttrProto.nodeType = 2;
+  AttrProto.namespaceURI = AttrProto.prefix = null;
+  function makeAttr(name, value, owner) {
+    var attr = Object.create(AttrProto);
+    attr.name = attr.nodeName = attr.localName = name;
+    Object.defineProperty(attr, '__owner', { value: owner, writable: true });
+    Object.defineProperty(attr, '__value', { value: value, writable: true });
+    return attr;
+  }
+  document.createAttribute = function (name) { return makeAttr(String(name).toLowerCase(), '', null); };
+  function attributeMethod(name, run) {
+    Object.defineProperty(elementProto, name, { value: run, writable: true, enumerable: true, configurable: true });
+  }
+  attributeMethod('getAttributeNode', function (name) { return this.attributes.getNamedItem(String(name).toLowerCase()); });
+  attributeMethod('setAttributeNode', function (attr) {
+    if (attr.__owner && attr.__owner !== this) throw new DOMException('The attribute is in use by another element', 'InUseAttributeError');
+    var old = this.getAttributeNode(attr.name), value = attr.value;
+    if (old === attr) return attr;
+    if (old) detachAttr(old);
+    attr.__owner = this;
+    this.setAttribute(attr.name, value);
+    return old;
+  });
+  function detachAttr(attr) {
+    attr.__value = attr.value;
+    attr.__owner = null;
+  }
+  attributeMethod('removeAttributeNode', function (attr) {
+    if (!attr || attr.__owner !== this || !this.hasAttribute(attr.name)) throw new DOMException('The node provided is not an attribute of this element', 'NotFoundError');
+    detachAttr(attr);
+    this.removeAttribute(attr.name);
+    return attr;
+  });
   Object.defineProperty(NamedNodeMapProto, 'item', {
     value: function (index) { return this.__entries[index] || null; }
   });
@@ -514,6 +564,14 @@
       var entries = this.__entries;
       for (var j = 0; j < entries.length; j++) if (entries[j].name === name) return entries[j];
       return null;
+    }
+  });
+  Object.defineProperty(NamedNodeMapProto, 'setNamedItem', { value: function (attr) { return this.__element.setAttributeNode(attr); } });
+  Object.defineProperty(NamedNodeMapProto, 'removeNamedItem', {
+    value: function (name) {
+      var attr = this.getNamedItem(name);
+      if (!attr) throw new DOMException("No item with name '" + name + "' was found", 'NotFoundError');
+      return this.__element.removeAttributeNode(attr);
     }
   });
   Object.defineProperty(NamedNodeMapProto, 'length', {
@@ -536,7 +594,7 @@
       var entries = [];
       for (var i = 0; i < names.length; i++) {
         var value = this.getAttribute(names[i]);
-        var attr = { name: names[i], localName: names[i], nodeName: names[i], nodeValue: value, value: value, specified: true, nodeType: 2 };
+        var attr = cached && cached.getNamedItem(names[i]) || makeAttr(names[i], value, this);
         entries.push(attr);
         map[i] = attr;
         if (!(names[i] in map)) map[names[i]] = attr;
@@ -545,6 +603,7 @@
       // `length` as 0 (repro in the commit notes), and pages turn this map into arrays with them.
       Object.defineProperty(map, 'length', { value: entries.length });
       Object.defineProperty(map, '__entries', { value: entries });
+      Object.defineProperty(map, '__element', { value: this });
       Object.defineProperty(map, '__version', { value: version });
       Object.defineProperty(this, '__celerisAttrMap', { value: map, configurable: true, writable: true });
       return map;
