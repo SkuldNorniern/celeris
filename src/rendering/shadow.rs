@@ -3,7 +3,7 @@
 //! A host element keeps its shadow root as a `celeris-shadow-root` child (the
 //! page script creates it). Before the cascade, the tree is composed: each
 //! host's light children are replaced by its shadow tree, and each `<slot>`
-//! in that tree is replaced by the light children assigned to it. A slot
+//! in that tree holds the light children assigned to it. A slot
 //! with nothing assigned keeps its own children as fallback content.
 
 use std::borrow::Cow;
@@ -103,6 +103,26 @@ fn scope_selector(selector: &Selector, scope: usize) -> Vec<Selector> {
         Selector::new(components)
     };
     let id = scope.to_string();
+    // `slot.a::slotted(b)`: what is assigned to the slot is right inside it.
+    if let Some(at) = selector.components.iter().rposition(|c| matches!(c, SelectorComponent::PseudoElement(name) if name.starts_with("slotted("))).filter(|at| *at > 0) {
+        let mut before = selector.components[..at].to_vec();
+        if matches!(before.last(), Some(SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent | SelectorComponent::Sibling)) {
+            before.push(SelectorComponent::Universal);
+        }
+        let slots = scope_selector(&Selector::new(before), scope);
+        let taken = scope_selector(&Selector::new(selector.components[at..].to_vec()), scope);
+        return slots
+            .iter()
+            .flat_map(|slot| {
+                taken.iter().map(|taken| {
+                    let mut components = slot.components.clone();
+                    components.push(SelectorComponent::Child);
+                    components.extend(taken.components.iter().cloned());
+                    Selector::new(components)
+                })
+            })
+            .collect();
+    }
     match selector.components.split_first() {
         Some((SelectorComponent::PseudoClass(name), rest)) if name == "host" => {
             vec![scoped(SelectorComponent::Attribute(HOST_ATTR.into(), Some(id)), rest)]
@@ -201,8 +221,8 @@ fn emit_children<'n, 'o>(node: &'n Node, tree: Option<&'o Tree<'n, 'o>>, names: 
     }
 }
 
-/// Adds `node` of `tree` to `out`; in place of a slot, what is assigned to it. `slotted` is the
-/// tree whose slot took the node.
+/// Adds `node` of `tree` to `out`; a slot holds what is assigned to it. `slotted` is the tree
+/// whose slot took the node.
 fn emit<'n, 'o>(node: &'n Node, tree: Option<&'o Tree<'n, 'o>>, slotted: Option<usize>, names: &'o Names, out: &mut Node) {
     crate::stack::grow(|| {
         if let (Some(within), Some("slot")) = (tree, tag(node)) {
@@ -212,14 +232,20 @@ fn emit<'n, 'o>(node: &'n Node, tree: Option<&'o Tree<'n, 'o>>, slotted: Option<
                 NodeType::Text(_) => name.is_empty(),
                 _ => false,
             }).peekable();
+            let mut slot = node.without_children();
+            set(&mut slot, SCOPE_ATTR, within.scope);
+            if let Some(slotted) = slotted {
+                set(&mut slot, SLOTTED_ATTR, slotted);
+            }
             if assigned.peek().is_none() {
                 for child in node.children() {
-                    emit(child, tree, slotted, names, out);
+                    emit(child, tree, None, names, &mut slot);
                 }
             }
             for child in assigned {
-                emit(child, within.outer, Some(within.scope), names, out);
+                emit(child, within.outer, Some(within.scope), names, &mut slot);
             }
+            out.add_child(slot);
             return;
         }
         let mut shown = node.without_children();
@@ -293,8 +319,9 @@ mod tests {
         let page = element("div", &[], vec![host]);
         let composed = compose(&page, &Names::new());
         let host = &composed.children()[0];
-        assert_eq!(names(host), ["header", "i"]);
-        assert_eq!(names(&host.children()[0]), ["b"]);
+        assert_eq!(names(host), ["header", "slot"]);
+        assert_eq!(names(&host.children()[1]), ["i"]);
+        assert_eq!(names(&host.children()[0].children()[0]), ["b"]);
     }
 
     #[test]
@@ -382,9 +409,33 @@ mod tests {
         let page = element("div", &[], vec![host]);
         let composed = compose(&page, &Names::new());
         let main = &composed.children()[0].children()[0].children()[0];
-        assert_eq!(names(main), ["div", "b"]);
-        assert_eq!(names(&main.children()[0]), ["i"]);
-        assert!(main.children()[0].get_attribute(SCOPE_ATTR).is_some(), "light children keep the scope of their own tree");
+        let slot = &main.children()[0];
+        assert_eq!(names(slot), ["div", "slot"]);
+        assert_eq!(names(&slot.children()[0].children()[0]), ["i"]);
+        assert_eq!(names(&slot.children()[1]), ["b"]);
+        assert!(slot.children()[0].get_attribute(SCOPE_ATTR).is_some(), "light children keep the scope of their own tree");
+    }
+
+    #[tokio::test]
+    async fn slots_hide_style_and_place_what_they_hold() {
+        let mut browser = crate::Browser::new(crate::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let html = "<html><head><style>x-a > b { color: rgb(1,0,0) } x-a > :nth-child(2) { color: rgb(2,0,0) } nav b { color: rgb(9,9,9) }</style></head><body style='margin:0'><x-a><template shadowrootmode=open><style>
+            nav { display: flex; color: rgb(3,0,0) } slot[name=w]::slotted(u) { color: rgb(4,0,0) } .q ::slotted(s) { color: rgb(5,0,0) } slot.off { display: none }
+            </style><nav><slot></slot><slot name=h hidden></slot><slot name=o class=off></slot></nav><p class=q><slot name=w></slot><slot name=n>fallback</slot></p></template><b>one</b><i>two</i><em>three</em><b slot=h>hid</b><b slot=o>off</b><u slot=w>under</u><s slot=w>struck</s></x-a></body></html>";
+        let (list, _) = browser.load_html(html, "https://example.test/page").await.unwrap();
+        let texts: Vec<(String, u8, f32, f32)> = list
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                crate::rendering::DisplayItem::Text { content, color, x, y, .. } => Some((content.trim().to_string(), color.r, *x, *y)),
+                _ => None,
+            })
+            .collect();
+        let of = |word: &str| texts.iter().find(|t| t.0 == word).cloned().unwrap_or_else(|| panic!("{word} in {texts:?}"));
+        assert_eq!([of("one").1, of("two").1, of("three").1, of("under").1, of("struck").1], [1, 2, 3, 4, 5]);
+        assert!(texts.iter().all(|t| t.0 != "hid" && t.0 != "off"), "{texts:?}");
+        assert!(of("one").3 == of("two").3 && of("two").2 > of("one").2, "the slotted ones are items of the flex box: {texts:?}");
+        of("fallback");
     }
 
     #[tokio::test]

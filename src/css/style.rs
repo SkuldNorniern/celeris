@@ -6,6 +6,7 @@ use super::container::{ContainerBox, ContainerCondition, holds as container_quer
 use super::{Declaration, Rule, StyleSheet};
 use crate::rendering::animation::Keyframes;
 use crate::dom::{Node, NodeType};
+use crate::rendering::shadow::{HOST_ATTR, SLOTTED_ATTR};
 
 pub struct StyleEngine {
     stylesheet: StyleSheet,
@@ -948,8 +949,18 @@ fn cascade_parallel(root: &Node, index: &Matching<'_>, shared: &mut Shared, out:
             break;
         }
         let (node, ancestors) = units.swap_remove(largest);
-        cascade_element(node, &ancestors, &Names::of(&ancestors), index, shared, out);
-        let mut path = ancestors;
+        let names = Names::of(&ancestors);
+        let mut path = match slotted_from(node, &ancestors) {
+            Some(host) => {
+                let light = ancestors[..=host].to_vec();
+                cascade_element(node, &light, &ancestors, &names, index, shared, out);
+                light
+            }
+            None => {
+                cascade_element(node, &ancestors, &ancestors, &names, index, shared, out);
+                ancestors
+            }
+        };
         path.push(node);
         units.extend(
             node.children()
@@ -984,7 +995,18 @@ fn cascade_node<'a>(node: &'a Node, ancestors: &mut Vec<&'a Node>, names: &Names
         return;
     }
     crate::stack::grow(|| {
-        cascade_element(node, ancestors, names, index, shared, out);
+        if let Some(host) = slotted_from(node, ancestors) {
+            // It is styled where the page put it: inside the host, not inside the slot.
+            let mut light = ancestors[..=host].to_vec();
+            cascade_element(node, &light, ancestors, names, index, shared, out);
+            light.push(node);
+            let names = Names::of(&light);
+            for child in node.children() {
+                cascade_node(child, &mut light, &names, index, shared, out);
+            }
+            return;
+        }
+        cascade_element(node, ancestors, ancestors, names, index, shared, out);
         ancestors.push(node);
         let names = names.and(node);
         for child in node.children() {
@@ -994,11 +1016,42 @@ fn cascade_node<'a>(node: &'a Node, ancestors: &mut Vec<&'a Node>, names: &Names
     });
 }
 
-/// One element's winning declarations, and its `::before`/`::after` ones.
-fn cascade_element(node: &Node, ancestors: &[&Node], names: &Names, matching: &Matching<'_>, shared: &mut Shared, out: &mut Cascade) {
+/// Where in `ancestors` the host is whose slot holds `node`, for a node a slot took.
+fn slotted_from(node: &Node, ancestors: &[&Node]) -> Option<usize> {
+    let scope = node.get_attribute(SLOTTED_ATTR)?;
+    ancestors.iter().rposition(|a| a.get_attribute(HOST_ATTR) == Some(scope))
+}
+
+/// The elements beside `node` and itself, in order: for a node a slot took, the host's own children.
+fn siblings<'a>(node: &Node, parent: &'a Node) -> Vec<&'a Node> {
+    let elements = |node: &'a Node| node.children().iter().filter(|c| matches!(c.node_type(), NodeType::Element { .. }));
+    if let Some(scope) = node.get_attribute(SLOTTED_ATTR)
+        && parent.get_attribute(HOST_ATTR) == Some(scope)
+    {
+        fn collect<'a>(node: &'a Node, scope: &str, out: &mut Vec<&'a Node>) {
+            for child in node.children() {
+                if child.get_attribute(SLOTTED_ATTR) == Some(scope) {
+                    out.push(child);
+                } else {
+                    collect(child, scope, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        collect(parent, scope, &mut out);
+        out.sort_by_key(|node| node.id());
+        return out;
+    }
+    elements(parent).collect()
+}
+
+/// One element's winning declarations, and its `::before`/`::after` ones. `shown_in` is what holds
+/// the element where it is shown, which differs from its ancestors when a slot took it.
+fn cascade_element(node: &Node, ancestors: &[&Node], shown_in: &[&Node], names: &Names, matching: &Matching<'_>, shared: &mut Shared, out: &mut Cascade) {
     let NodeType::Element { tag_name, .. } = node.node_type() else {
         return;
     };
+    let apart = ancestors.len() != shown_in.len();
     // The rules that match, for the element itself and for its generated boxes.
     let mut own: Vec<&Candidate> = Vec::new();
     let mut boxes: [Vec<&Candidate>; 3] = Default::default();
@@ -1007,13 +1060,13 @@ fn cascade_element(node: &Node, ancestors: &[&Node], names: &Names, matching: &M
             continue;
         }
         if let Some(conditions) = &candidate.containers {
-            if !conditions.iter().all(|condition| container_holds(condition, ancestors, matching.sizes)) {
+            if !conditions.iter().all(|condition| container_holds(condition, shown_in, matching.sizes)) {
                 continue;
             }
         }
         match candidate.pseudo.as_ref() {
             Some((pseudo, rest)) => {
-                if matches_components(node, ancestors, rest) {
+                if matches_components(node, if apart && of_slot(rest) { shown_in } else { ancestors }, rest) {
                     boxes[match pseudo {
                         Pseudo::Before => 0,
                         Pseudo::After => 1,
@@ -1023,7 +1076,8 @@ fn cascade_element(node: &Node, ancestors: &[&Node], names: &Names, matching: &M
                 }
             }
             None => {
-                if matches_selector(node, ancestors, matching.rule(candidate).0) {
+                let selector = matching.rule(candidate).0;
+                if matches_selector(node, if apart && of_slot(&selector.components) { shown_in } else { ancestors }, selector) {
                     own.push(candidate);
                 }
             }
@@ -1071,6 +1125,11 @@ fn cascade_element(node: &Node, ancestors: &[&Node], names: &Names, matching: &M
         in_order(winners)
     });
     out.insert(node.id(), Arc::clone(list));
+}
+
+/// Whether a selector is a `::slotted()` one, which looks at the slot around the element.
+fn of_slot(components: &[SelectorComponent]) -> bool {
+    components.iter().any(|c| matches!(c, SelectorComponent::Attribute(name, _) if name == SLOTTED_ATTR))
 }
 
 /// Whether a container condition holds for the nearest ancestor that is a matching container.
@@ -1350,8 +1409,8 @@ fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
     // The element's place among its siblings (those of its type), and how many there are.
     let position = |same_type: bool, from_end: bool| -> Option<(usize, usize)> {
         let (mut count, mut at) = (0, None);
-        for child in ancestors.last()?.children() {
-            if matches!(child.node_type(), NodeType::Element { .. }) && (!same_type || child.is_element(tag)) {
+        for child in siblings(node, ancestors.last()?) {
+            if (!same_type || child.is_element(tag)) {
                 if child.id() == node.id() {
                     at = Some(count);
                 }
@@ -1467,12 +1526,8 @@ fn matches_components(node: &Node, ancestors: &[&Node], components: &[SelectorCo
             .any(|i| matches_components(ancestors[i], &ancestors[..i], &components[..split])),
         SelectorComponent::Adjacent | SelectorComponent::Sibling => {
             let Some(parent) = ancestors.last() else { return false };
-            let mut earlier: Vec<&Node> = parent
-                .children()
-                .iter()
-                .take_while(|c| c.id() != node.id())
-                .filter(|c| matches!(c.node_type(), NodeType::Element { .. }))
-                .collect();
+            let mut earlier = siblings(node, parent);
+            earlier.truncate(earlier.iter().position(|c| c.id() == node.id()).unwrap_or(0));
             if components[split] == SelectorComponent::Adjacent {
                 earlier = earlier.pop().into_iter().collect();
             }

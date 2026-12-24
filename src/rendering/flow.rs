@@ -197,9 +197,8 @@ pub fn picked_sources(root: &Node, media: &crate::css::style::Media) -> HashMap<
 /// viewport and returns what to paint.
 pub fn layout(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewport: Viewport, images: &ImageSizes, frames: &Frames, scrolls: &HashMap<usize, f32>) -> DisplayList {
     // `::before` / `::after` boxes become real children of a copy of the
-    // tree, styled by their own cascade entries; `display: contents`
-    // elements are replaced by their children in that copy.
-    if cascade.keys().any(|key| is_pseudo_key(*key)) || cascade.values().any(|own| is_contents(own)) {
+    // tree, styled by their own cascade entries.
+    if cascade.keys().any(|key| is_pseudo_key(*key)) {
         let mut styled = cascade.clone();
         let tree = profile::part(profile::GENERATED, || with_generated_content(root, cascade, &mut styled, &mut Counters::default()));
         return layout_tree(&tree, &styled, measure, viewport, images, frames, scrolls);
@@ -223,12 +222,7 @@ fn with_generated_content(node: &Node, cascade: &Cascade, out: &mut Cascade, cou
     let before = generated(node, Pseudo::Before, cascade, out, counters);
     copy.children_mut().extend(before);
     for child in node.children() {
-        let built = with_generated_content(child, cascade, out, counters);
-        if cascade.get(&child.id()).is_some_and(|own| is_contents(own)) {
-            splice_contents(built, cascade, out, copy.children_mut());
-        } else {
-            copy.children_mut().push(built);
-        }
+        copy.children_mut().push(with_generated_content(child, cascade, out, counters));
     }
     let after = generated(node, Pseudo::After, cascade, out, counters);
     copy.children_mut().extend(after);
@@ -291,45 +285,6 @@ impl Counters {
     fn values(&self, name: &str) -> Vec<i32> {
         self.open.get(name).filter(|open| !open.is_empty()).map_or_else(|| vec![0], |open| open.iter().map(|(_, n)| *n).collect())
     }
-}
-
-/// Whether an element's winning declarations make it `display: contents`.
-fn is_contents(own: &[crate::css::rules::Declaration]) -> bool {
-    own.iter()
-        .rev()
-        .find(|d| d.property.eq_ignore_ascii_case("display"))
-        .is_some_and(|d| matches!(&d.value, crate::css::values::Value::Keyword(k) if k.eq_ignore_ascii_case("contents")))
-}
-
-/// Moves a `display: contents` element's children into `into`. They still
-/// inherit what the element declared: its inherited declarations go ahead of
-/// each child element's own.
-fn splice_contents(element: Node, cascade: &Cascade, out: &mut Cascade, into: &mut Vec<Node>) {
-    let inherited: Vec<crate::css::rules::Declaration> = cascade
-        .get(&element.id())
-        .map(|own| own.iter().filter(|d| inherits(&d.property)).cloned().collect())
-        .unwrap_or_default();
-    let mut element = element;
-    for child in std::mem::take(element.children_mut()) {
-        if !inherited.is_empty() && matches!(child.node_type(), NodeType::Element { .. }) {
-            let own = out.get(&child.id()).cloned().unwrap_or_default();
-            out.insert(child.id(), Arc::new(inherited.iter().chain(own.iter()).cloned().collect()));
-        }
-        into.push(child);
-    }
-}
-
-/// Properties a child takes from its parent when it does not set them.
-fn inherits(property: &str) -> bool {
-    let p = property.to_ascii_lowercase();
-    p.starts_with("--")
-        || p.starts_with("font")
-        || p.starts_with("list-style")
-        || matches!(
-            p.as_str(),
-            "color" | "line-height" | "text-align" | "text-transform" | "text-indent" | "visibility" | "white-space"
-                | "letter-spacing" | "word-spacing" | "cursor" | "direction" | "quotes" | "text-decoration-color"
-        )
 }
 
 /// What `content` generates: `None` for `none`/`normal` (no box), else the
@@ -1066,11 +1021,11 @@ impl<'a> Context<'a> {
         let own = list.map_or(&[][..], |own| own.as_slice());
         let mut style = profile::part(profile::STYLES, || computed::compute(node, own, parent, self.viewport));
         if style.display == Display::Contents {
-            style.display = Display::Block;
-            style.margin = [Len::ZERO; 4];
-            style.padding = [Len::ZERO; 4];
-            style.border = [0.0; 4];
-            style.background = None;
+            // It has no box: only what its children inherit is left of it.
+            style = Style { display: Display::Contents, is_item: style.is_item, ..style.inherit() };
+            if is_replaced(&tag(node)) || node.is_element("br") {
+                style.display = Display::None;
+            }
         }
         style.font_line = self.font_line(&style, parent);
         // One that comes out as it was before stays the same style, so what inherits from it does too.
@@ -1564,13 +1519,34 @@ impl<'a> Context<'a> {
         (height.unwrap_or(used), count as f32 * pitch - gap, baseline)
     }
 
+    /// What is laid out in `node`: its children, with those of a `display: contents` element in
+    /// that element's place. Each comes with the style it inherits from when that is not `style`.
+    fn inside<'n>(&self, node: &'n Node, style: &Style) -> Vec<(&'n Node, Option<Rc<Style>>)> {
+        let mut out = Vec::with_capacity(node.children().len());
+        self.inside_into(node, style, None, &mut out);
+        out
+    }
+
+    fn inside_into<'n>(&self, node: &'n Node, style: &Style, above: Option<&Rc<Style>>, out: &mut Vec<(&'n Node, Option<Rc<Style>>)>) {
+        for child in node.children() {
+            if matches!(child.node_type(), NodeType::Element { .. }) {
+                let own = self.style(child, above.map_or(style, Rc::as_ref));
+                if own.display == Display::Contents {
+                    self.inside_into(child, style, Some(&own), out);
+                    continue;
+                }
+            }
+            out.push((child, above.cloned()));
+        }
+    }
+
     /// A block's top margin once it is joined with its first child's.
     fn top_margin(&self, node: &Node, style: &Style, cb: f32) -> f32 {
         let own = resolve_edges(&style.margin, cb)[0];
         if !joins_top(style) || establishes_context(style, &tag(node)) {
             return own;
         }
-        for child in node.children() {
+        for (child, _) in self.inside(node, style) {
             match child.node_type() {
                 NodeType::Text(text) if !text.trim().is_empty() => return own,
                 NodeType::Element { .. } => {}
@@ -1776,7 +1752,7 @@ impl<'a> Context<'a> {
         for child in node.children() {
             if matches!(child.node_type(), NodeType::Element { .. }) {
                 let own = self.style(child, style.map_or(base, Rc::as_ref));
-                if self.holds_blocks(child, &own) {
+                if own.display == Display::Contents || self.holds_blocks(child, &own) {
                     self.flow_children(child, Some(&own), base, out);
                     continue;
                 }
@@ -1789,7 +1765,7 @@ impl<'a> Context<'a> {
         let plain = style.display == Display::Inline && !style.float && style.position == Position::Static && style.background.is_none() && style.border == [0.0; 4];
         plain
             && !matches!(tag(node).as_str(), "a" | "br" | "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" | "input" | "select" | "textarea" | "button" | "meter" | "progress")
-            && node.children().iter().any(|child| {
+            && self.inside(node, style).into_iter().any(|(child, _)| {
                 matches!(child.node_type(), NodeType::Element { .. }) && {
                     let own = self.style(child, style);
                     own.display != Display::None && !own.is_out_of_flow() && (own.float || !own.display.is_inline_level() || self.holds_blocks(child, &own))
@@ -2788,6 +2764,12 @@ impl<'a> Context<'a> {
                 if style.display == Display::None {
                     return;
                 }
+                if style.display == Display::Contents {
+                    for child in node.children() {
+                        self.atoms(child, &style, href, owners, out, boxes, width, measure, node.id());
+                    }
+                    return;
+                }
                 if style.is_out_of_flow() {
                     // Without insets it stays where it would have been in the line.
                     if !measure {
@@ -2962,9 +2944,9 @@ impl<'a> Context<'a> {
     fn layout_flex(&self, node: &Node, style: &Style, width: f32, height: Option<f32>, measure: bool, frag: &mut Frag, x: f32, y: f32) -> (f32, f32, Option<f32>) {
         let mut items: Vec<(&Node, Rc<Style>)> = Vec::new();
         let mut absolutes = Vec::new();
-        for child in node.children() {
+        for (child, above) in self.inside(node, style) {
             match child.node_type() {
-                NodeType::Text(t) if !t.trim().is_empty() => items.push((child, Rc::new(style_for_text(style)))),
+                NodeType::Text(t) if !t.trim().is_empty() => items.push((child, Rc::new(style_for_text(above.as_deref().unwrap_or(style))))),
                 NodeType::Element { .. } => {
                     let s = self.style(child, style);
                     if s.display == Display::None {
@@ -3018,9 +3000,9 @@ impl<'a> Context<'a> {
     fn layout_grid(&self, node: &Node, style: &Style, width: f32, height: Option<f32>, measure: bool, frag: &mut Frag, x: f32, y: f32) -> (f32, f32, Option<f32>) {
         let mut items: Vec<(&Node, Rc<Style>)> = Vec::new();
         let mut absolutes = Vec::new();
-        for child in node.children() {
+        for (child, above) in self.inside(node, style) {
             match child.node_type() {
-                NodeType::Text(t) if !t.trim().is_empty() => items.push((child, Rc::new(style_for_text(style)))),
+                NodeType::Text(t) if !t.trim().is_empty() => items.push((child, Rc::new(style_for_text(above.as_deref().unwrap_or(style))))),
                 NodeType::Element { .. } => {
                     let s = self.style(child, style);
                     if s.display == Display::None {
@@ -3202,7 +3184,7 @@ impl<'a> Context<'a> {
                 || style.position != Position::Static
                 || style.clip_shape.is_some()
                 || matches!(tag(node).as_str(), "button" | "input" | "select" | "textarea")
-                || node.children().iter().any(|child| {
+                || self.inside(node, style).into_iter().any(|(child, _)| {
                     matches!(child.node_type(), NodeType::Element { .. })
                         && self.style(child, style).height.has_percent()
                 }))
@@ -3648,7 +3630,7 @@ impl<'a> Context<'a> {
     /// Whether a block has cells or rows of a table and nothing else: they make up a table no element stands for.
     fn holds_only_cells(&self, node: &Node, style: &Style) -> bool {
         let mut found = false;
-        for child in node.children() {
+        for (child, _) in self.inside(node, style) {
             match child.node_type() {
                 NodeType::Element { .. } => {
                     let own = self.style(child, style);
@@ -3675,7 +3657,7 @@ impl<'a> Context<'a> {
         let mut captions: Vec<(&Node, Rc<Style>)> = Vec::new();
         // Widths the page gives columns (`<col>`, or the first row's cells in a fixed table).
         let mut given: Vec<Option<f32>> = Vec::new();
-        for child in node.children() {
+        for (child, _) in self.inside(node, style) {
             if !matches!(child.node_type(), NodeType::Element { .. }) {
                 continue;
             }
@@ -3698,14 +3680,14 @@ impl<'a> Context<'a> {
                 continue;
             }
             match s.display {
-                Display::TableRow => rows.push(TableRow::of(child, Rc::clone(&s))),
+                Display::TableRow => rows.push(self.table_row(child, Rc::clone(&s))),
                 Display::TableGroup => {
-                    for row in child.children().iter().filter(|row| matches!(row.node_type(), NodeType::Element { .. })) {
+                    for (row, _) in self.inside(child, &s).into_iter().filter(|(row, _)| matches!(row.node_type(), NodeType::Element { .. })) {
                         let rs = self.style(row, &s);
                         if rs.display == Display::TableRow {
                             // A group's background shows behind its rows.
                             let behind = s.background.filter(|_| rs.background.is_none());
-                            rows.push(TableRow::of(row, if behind.is_some() { Rc::new(Style { background: behind, ..(*rs).clone() }) } else { rs }));
+                            rows.push(self.table_row(row, if behind.is_some() { Rc::new(Style { background: behind, ..(*rs).clone() }) } else { rs }));
                         }
                     }
                 }
@@ -4007,12 +3989,17 @@ impl<'a> Context<'a> {
         cells
     }
 
+    fn table_row<'n>(&self, node: &'n Node, style: Rc<Style>) -> TableRow<'n> {
+        let cells = self.inside(node, &style).into_iter().map(|(cell, _)| cell).filter(|c| matches!(c.node_type(), NodeType::Element { .. })).collect();
+        TableRow { node: Some(node), cells, style }
+    }
+
     /// A row outside a table: cells side by side.
     #[allow(clippy::too_many_arguments)]
     fn layout_row(&self, node: &Node, style: &Style, width: f32, measure: bool, frag: &mut Frag, x: f32, y: f32) -> (f32, f32, Option<f32>) {
         let mut cx = 0.0f32;
         let mut h = 0.0f32;
-        for child in node.children() {
+        for (child, _) in self.inside(node, style) {
             if !matches!(child.node_type(), NodeType::Element { .. }) {
                 continue;
             }
@@ -4036,13 +4023,6 @@ struct TableRow<'n> {
     node: Option<&'n Node>,
     cells: Vec<&'n Node>,
     style: Rc<Style>,
-}
-
-impl<'n> TableRow<'n> {
-    fn of(node: &'n Node, style: Rc<Style>) -> Self {
-        let cells = node.children().iter().filter(|c| matches!(c.node_type(), NodeType::Element { .. })).collect();
-        Self { node: Some(node), cells, style }
-    }
 }
 
 /// The style of a row no element makes: the table's, for its cells to inherit from.
