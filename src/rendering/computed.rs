@@ -737,7 +737,7 @@ impl Style {
 
     /// A child's starting point: inherited properties from `self`, the rest
     /// initial.
-    fn inherit(&self) -> Self {
+    pub fn inherit(&self) -> Self {
         Style {
             color: self.color,
             families: self.families.clone(),
@@ -860,6 +860,26 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
         }
         style.vars = Rc::new(vars);
     }
+    // What the browser's own rules give, for `revert`.
+    let plain = own.iter().any(|d| reset(&d.value) == Some(Reset::Revert)).then(|| style.clone());
+    let source = |reset: Reset, property: &str| match reset {
+        Reset::Unset if is_inherited(property) => Cow::Borrowed(parent),
+        Reset::Revert => plain.as_ref().map_or_else(|| Cow::Owned(Style::initial()), Cow::Borrowed),
+        _ => Cow::Owned(Style::initial()),
+    };
+    // `all` undoes what is declared before it.
+    let mut own = own;
+    if let Some(at) = own.iter().rposition(|d| d.property.eq_ignore_ascii_case("all")) {
+        let vars = Rc::clone(&style.vars);
+        match reset(&own[at].value) {
+            Some(Reset::Initial) => style = Style { font_line: style.font_line, ..Style::initial() },
+            Some(Reset::Unset) => style = parent.inherit(),
+            Some(Reset::Revert) => style = plain.clone().unwrap_or(style),
+            None => {}
+        }
+        style.vars = vars;
+        own = &own[at + 1..];
+    }
     // `em` means the element's own font size, wherever it is declared.
     let is_font = |p: &str| p.eq_ignore_ascii_case("font") || p.eq_ignore_ascii_case("font-size");
     for first in [true, false] {
@@ -873,6 +893,18 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
                 plain @ (Value::Keyword(_) | Value::Length(..) | Value::Color(_) | Value::String(_) | Value::None) => Cow::Borrowed(plain),
                 value => Cow::Owned(substitute(value, &style.vars, 0)),
             };
+            if let Some(reset) = reset(&value) {
+                if property.starts_with("border") && property.ends_with("color") {
+                    apply(&property, &Value::Keyword("currentcolor".into()), &mut style, parent, viewport);
+                    continue;
+                }
+                if take_one(&property, &mut style, &source(reset, &property)) {
+                    if let Some((bit, _)) = holds(&property, &value) {
+                        style.holds &= !bit;
+                    }
+                    continue;
+                }
+            }
             apply(&property, &value, &mut style, parent, viewport);
         }
     }
@@ -880,7 +912,8 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
         style.display = Display::None;
     }
     // An inline box is not transformed.
-    if style.display == Display::Inline && !parent.display.is_flex() && !parent.display.is_grid() && !style.float && !style.is_out_of_flow() {
+    let in_items = parent.display.is_flex() || parent.display.is_grid() || (parent.display == Display::Contents && parent.is_item);
+    if style.display == Display::Inline && !in_items && !style.float && !style.is_out_of_flow() {
         style.holds = 0;
     }
     if style.animations.as_ref().is_some_and(|lists| lists.names.iter().all(|name| name.eq_ignore_ascii_case("none"))) {
@@ -894,7 +927,7 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
             other => other,
         };
     }
-    style.is_item = parent.display.is_flex() || parent.display.is_grid();
+    style.is_item = in_items;
     // The lines of the text around it do not enter a box that is no part of that text.
     let apart = style.float || style.is_out_of_flow() || matches!(style.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid);
     if apart && (parent.underline || parent.strike) && !own.iter().any(|d| d.property.starts_with("text-decoration")) {
@@ -2268,6 +2301,7 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
         "col" | "colgroup" => Display::None,
         "dialog" if node.get_attribute("open").is_none() => Display::None,
         "dialog" => Display::Block,
+        "slot" => Display::Contents,
         _ => Display::Inline,
     };
     if tag == "input" && node.get_attribute("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")) {
@@ -2635,6 +2669,37 @@ fn items(k: &str) -> Option<Items> {
     })
 }
 
+/// Whether an element takes the property from its parent when nothing sets it.
+fn is_inherited(property: &str) -> bool {
+    matches!(
+        property,
+        "color" | "font" | "font-size" | "font-family" | "font-weight" | "font-style" | "line-height" | "text-align"
+            | "white-space" | "text-transform" | "visibility" | "pointer-events" | "list-style" | "list-style-type"
+            | "word-break" | "overflow-wrap" | "word-wrap" | "text-indent" | "letter-spacing" | "list-style-position"
+            | "white-space-collapse" | "text-wrap" | "text-wrap-mode" | "border-collapse" | "border-spacing" | "caption-side"
+    )
+}
+
+/// `initial`, `unset` and `revert` (with `revert-layer`).
+#[derive(Clone, Copy, PartialEq)]
+enum Reset {
+    Initial,
+    Unset,
+    Revert,
+}
+
+fn reset(value: &Value) -> Option<Reset> {
+    let Value::Keyword(word) = value else { return None };
+    let is = |known: &str| word.eq_ignore_ascii_case(known);
+    if is("initial") {
+        Some(Reset::Initial)
+    } else if is("unset") {
+        Some(Reset::Unset)
+    } else {
+        (is("revert") || is("revert-layer")).then_some(Reset::Revert)
+    }
+}
+
 /// The bit of `Style::holds` for a property, and whether its value sets it.
 fn holds(property: &str, value: &Value) -> Option<(u8, bool)> {
     let text = || value.css_text().to_ascii_lowercase();
@@ -2662,15 +2727,8 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
     let font = style.font_size;
     let len = |v: &Value| length(v, font, viewport);
     let k = keyword(value);
-    // `unset` inherits the properties that inherit anyway.
-    let inherited = matches!(
-        property,
-        "color" | "font" | "font-size" | "font-family" | "font-weight" | "font-style" | "line-height" | "text-align"
-            | "white-space" | "text-transform" | "visibility" | "pointer-events" | "list-style" | "list-style-type"
-            | "word-break" | "overflow-wrap" | "word-wrap" | "text-indent" | "letter-spacing" | "list-style-position"
-    );
-    if k.as_deref() == Some("inherit") || (k.as_deref() == Some("unset") && inherited) {
-        inherit_one(property, style, parent);
+    if k.as_deref() == Some("inherit") {
+        take_one(property, style, parent);
         return;
     }
     match property {
@@ -3438,56 +3496,163 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
     }
 }
 
-fn inherit_one(property: &str, style: &mut Style, parent: &Style) {
+/// Gives `style` the value `property` has in `from`; false for a property this does not know.
+fn take_one(property: &str, style: &mut Style, from: &Style) -> bool {
     match property {
-        "color" => style.color = parent.color,
-        "font-size" => style.font_size = parent.font_size,
-        "font-family" => style.families = parent.families.clone(),
-        "font-weight" => style.weight = parent.weight,
-        "line-height" => style.line_height = parent.line_height,
-        "display" => style.display = parent.display,
-        "background-color" => style.background = parent.background,
+        "color" => style.color = from.color,
+        "font-size" => style.font_size = from.font_size,
+        "font-family" => style.families = from.families.clone(),
+        "font-weight" => style.weight = from.weight,
+        "line-height" => style.line_height = from.line_height,
+        "display" => {
+            style.display = from.display;
+            style.caption = from.caption;
+        }
+        "background-color" => style.background = from.background,
         "background" => {
-            style.background = parent.background;
-            style.layers = parent.layers.clone();
+            style.background = from.background;
+            style.layers = from.layers.clone();
+            style.background_image = from.background_image.clone();
         }
-        "border-radius" => style.radii = parent.radii,
-        "width" => style.width = parent.width,
-        "height" => style.height = parent.height,
+        "border-radius" => style.radii = from.radii,
+        "width" | "inline-size" => {
+            style.width = from.width;
+            style.content_widths[0] = from.content_widths[0];
+        }
+        "height" | "block-size" => {
+            style.height = from.height;
+            style.content_height = from.content_height;
+        }
         "text-decoration" | "text-decoration-line" => {
-            style.underline = parent.underline;
-            style.strike = parent.strike;
+            style.underline = from.underline;
+            style.strike = from.strike;
         }
-        "font-style" => style.italic = parent.italic,
+        "font-style" => style.italic = from.italic,
         "font" => {
-            style.italic = parent.italic;
-            style.weight = parent.weight;
-            style.font_size = parent.font_size;
-            style.line_height = parent.line_height;
-            style.families = parent.families.clone();
+            style.italic = from.italic;
+            style.weight = from.weight;
+            style.font_size = from.font_size;
+            style.line_height = from.line_height;
+            style.families = from.families.clone();
         }
         "text-align" => {
-            style.align = parent.align;
-            style.center_blocks = parent.center_blocks;
+            style.align = from.align;
+            style.center_blocks = from.center_blocks;
         }
         "white-space" | "white-space-collapse" | "text-wrap" | "text-wrap-mode" => {
-            style.pre = parent.pre;
-            style.line_breaks = parent.line_breaks;
-            style.nowrap = parent.nowrap;
+            style.pre = from.pre;
+            style.line_breaks = from.line_breaks;
+            style.nowrap = from.nowrap;
         }
-        "word-break" => style.word_break = parent.word_break,
-        "overflow-wrap" | "word-wrap" => style.overflow_wrap = parent.overflow_wrap,
-        "text-transform" => style.uppercase = parent.uppercase,
-        "visibility" => style.visible = parent.visible,
+        "word-break" => style.word_break = from.word_break,
+        "overflow-wrap" | "word-wrap" => style.overflow_wrap = from.overflow_wrap,
+        "text-transform" => style.uppercase = from.uppercase,
+        "visibility" => style.visible = from.visible,
         "list-style" | "list-style-type" => {
-            style.list_style = parent.list_style;
-            style.list_text = parent.list_text.clone();
+            style.list_style = from.list_style;
+            style.list_text = from.list_text.clone();
         }
-        "list-style-position" => style.list_inside = parent.list_inside,
-        "text-indent" => style.text_indent = parent.text_indent,
-        "letter-spacing" => style.tracking = parent.tracking,
-        _ => {}
+        "list-style-position" => style.list_inside = from.list_inside,
+        "text-indent" => style.text_indent = from.text_indent,
+        "letter-spacing" => style.tracking = from.tracking,
+        "position" => style.position = from.position,
+        "inset" => style.inset = from.inset,
+        "float" => { style.float = from.float; style.float_right = from.float_right; }
+        "clear" => style.clear = from.clear,
+        "z-index" => style.z_index = from.z_index,
+        "pointer-events" => style.no_pointer = from.no_pointer,
+        "opacity" => style.opacity = from.opacity,
+        "transform" => { style.translate = from.translate; style.transform_ops = from.transform_ops.clone(); }
+        "translate" => style.translate = from.translate,
+        "transform-origin" => style.transform_origin = from.transform_origin,
+        "min-width" | "min-inline-size" => style.min_width = from.min_width,
+        "max-width" | "max-inline-size" => style.max_width = from.max_width,
+        "min-height" | "min-block-size" => style.min_height = from.min_height,
+        "max-height" | "max-block-size" => style.max_height = from.max_height,
+        "box-sizing" => style.border_box = from.border_box,
+        "margin" => style.margin = from.margin,
+        "padding" => style.padding = from.padding,
+        "border" => { style.border = from.border; style.border_color = from.border_color; }
+        "border-width" | "border-style" => style.border = from.border,
+        "box-shadow" | "-webkit-box-shadow" => style.shadows = from.shadows.clone(),
+        "object-fit" => style.fit = from.fit,
+        "object-position" => style.fit_position = from.fit_position,
+        "aspect-ratio" => style.aspect_ratio = from.aspect_ratio,
+        "background-image" => { style.layers = from.layers.clone(); style.background_image = from.background_image.clone(); }
+        "mask" | "-webkit-mask" => { style.mask_image = from.mask_image.clone(); style.mask_size = from.mask_size; style.mask_position = from.mask_position; }
+        "mask-image" | "-webkit-mask-image" => style.mask_image = from.mask_image.clone(),
+        "overflow" | "overflow-x" | "overflow-y" => { style.overflow_hidden = from.overflow_hidden; style.overflow_scroll = from.overflow_scroll; }
+        "clip-path" | "-webkit-clip-path" => style.clip_shape = from.clip_shape.clone(),
+        "columns" => { style.columns = from.columns; style.column_width = from.column_width; }
+        "column-count" => style.columns = from.columns,
+        "column-width" => style.column_width = from.column_width,
+        "table-layout" => style.table_fixed = from.table_fixed,
+        "caption-side" => style.caption_below = from.caption_below,
+        "border-collapse" => style.collapse = from.collapse,
+        "border-spacing" => style.cell_spacing = from.cell_spacing,
+        "text-overflow" => style.ellipsis = from.ellipsis,
+        "-webkit-line-clamp" | "line-clamp" => style.line_clamp = from.line_clamp,
+        "vertical-align" => { style.vertical_middle = from.vertical_middle; style.line_align = from.line_align; style.rise = from.rise; }
+        "flex-direction" => { style.column = from.column; style.reverse = from.reverse; }
+        "flex-wrap" => style.wrap = from.wrap,
+        "flex-flow" => { style.column = from.column; style.reverse = from.reverse; style.wrap = from.wrap; }
+        "justify-content" => style.justify = from.justify,
+        "align-content" => style.align_content = from.align_content,
+        "place-content" => { style.justify = from.justify; style.align_content = from.align_content; }
+        "align-items" => style.align_items = from.align_items,
+        "align-self" => style.align_self = from.align_self,
+        "justify-items" => style.justify_items = from.justify_items,
+        "justify-self" => style.justify_self = from.justify_self,
+        "place-items" => { style.align_items = from.align_items; style.justify_items = from.justify_items; }
+        "place-self" => { style.align_self = from.align_self; style.justify_self = from.justify_self; }
+        "gap" | "grid-gap" => { style.row_gap = from.row_gap; style.column_gap = from.column_gap; }
+        "row-gap" | "grid-row-gap" => style.row_gap = from.row_gap,
+        "column-gap" | "grid-column-gap" => style.column_gap = from.column_gap,
+        "flex" => { style.grow = from.grow; style.shrink = from.shrink; style.basis = from.basis; }
+        "flex-grow" => style.grow = from.grow,
+        "flex-shrink" => style.shrink = from.shrink,
+        "flex-basis" => style.basis = from.basis,
+        "order" => style.order = from.order,
+        "grid-template-areas" => style.grid_areas = from.grid_areas.clone(),
+        "grid-template" => { style.grid_rows = from.grid_rows.clone(); style.grid_columns = from.grid_columns.clone(); style.grid_areas = from.grid_areas.clone(); }
+        "grid-template-columns" => style.grid_columns = from.grid_columns.clone(),
+        "grid-template-rows" => style.grid_rows = from.grid_rows.clone(),
+        "grid-auto-flow" | "grid-auto-columns" | "grid-auto-rows" => style.grid_auto = from.grid_auto.clone(),
+        "grid" => { style.grid_rows = from.grid_rows.clone(); style.grid_columns = from.grid_columns.clone(); style.grid_areas = from.grid_areas.clone(); style.grid_auto = from.grid_auto.clone(); }
+        "grid-column" => style.grid_column = from.grid_column.clone(),
+        "grid-row" => style.grid_row = from.grid_row.clone(),
+        "grid-area" => { style.grid_row = from.grid_row.clone(); style.grid_column = from.grid_column.clone(); }
+        "animation" => style.animations = from.animations.clone(),
+        "transition" => style.transitions = from.transitions.clone(),
+        _ => {
+            let sides: &[usize] = match property.trim_start_matches(|c: char| c != '-').trim_start_matches('-') {
+                "inline" => &[1, 3],
+                "block" => &[0, 2],
+                name => match side(name.strip_suffix("-width").or(name.strip_suffix("-style")).unwrap_or(name)) {
+                    Some(0) => &[0],
+                    Some(1) => &[1],
+                    Some(2) => &[2],
+                    Some(_) => &[3],
+                    None if matches!(property, "top" | "right" | "bottom" | "left") => &[],
+                    None => return false,
+                },
+            };
+            if let Some(i) = side(property) {
+                style.inset[i] = from.inset[i];
+                return true;
+            }
+            for &i in sides {
+                match property.split('-').next() {
+                    Some("margin") => style.margin[i] = from.margin[i],
+                    Some("padding") => style.padding[i] = from.padding[i],
+                    Some("inset") => style.inset[i] = from.inset[i],
+                    Some("border") => style.border[i] = from.border[i],
+                    _ => return false,
+                }
+            }
+        }
     }
+    true
 }
 
 /// `italic bold 14px/1.5 Arial, sans-serif`.
@@ -3547,6 +3712,21 @@ mod tests {
             Len::Fixed { px, .. } => assert!((px - 22.0 * 16.0 / 14.4).abs() < 0.01, "{px}"),
             Len::Auto | Len::Limits(_) => panic!("auto"),
         }
+    }
+
+    #[test]
+    fn initial_unset_revert_and_all_undo_what_was_declared() {
+        let style = |css: &str| style_of(css, "<html><body><p id=p><button id=t>x</button></p></body></html>");
+        let plain = style("");
+        assert!(plain.background.is_some() && plain.border[0] > 0.0);
+        let bare = style("p { color: #010203; padding: 9px } button { background-color: initial; border: initial; margin-top: 4px; margin: unset; color: inherit; padding: inherit; width: 5px; width: unset }");
+        assert_eq!((bare.background, bare.border, bare.margin, bare.width), (None, [0.0; 4], [Len::ZERO; 4], Len::Auto));
+        assert_eq!((bare.color.b, bare.padding[0]), (3, Len::px(9.0)));
+        let back = style("button { background-color: red } #t { background-color: revert; border: revert }");
+        assert_eq!((back.background, back.border), (plain.background, plain.border));
+        let all = style("p { color: #010203 } button { width: 9px; color: red } #t { all: unset; height: 7px }");
+        assert_eq!((all.background, all.border, all.width, all.height, all.color.b, all.display), (None, [0.0; 4], Len::Auto, Len::px(7.0), 3, Display::Inline));
+        assert_eq!(style("button { all: revert }").background, plain.background);
     }
 
     fn style_of(css: &str, html: &str) -> Style {
