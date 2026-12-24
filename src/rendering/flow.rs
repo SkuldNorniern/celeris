@@ -1389,6 +1389,7 @@ impl<'a> Context<'a> {
             d if d.is_grid() => self.layout_grid(node, style, content_w, explicit_h, sizing.measure, &mut frag, content_x, content_y),
             Display::Table => self.layout_table(node, style, content_w, explicit_h, sizing.measure, &mut frag, content_x, content_y),
             Display::TableRow => self.layout_row(node, style, content_w, sizing.measure, &mut frag, content_x, content_y),
+            _ if self.holds_only_cells(node, style) => self.layout_table(node, &Style { width: Len::Auto, ..style.clone() }, content_w, explicit_h, sizing.measure, &mut frag, content_x, content_y),
             _ => {
                 let joins = in_flow && !new_context;
                 let top = joins && joins_top(style);
@@ -1716,6 +1717,19 @@ impl<'a> Context<'a> {
             out.push(DisplayItem::ClipRound { x: 0.0, y: 0.0, width: w, height: h, radii });
         }
         let before = out.len();
+        // Sides alike but for missing ones between square corners: an outline that goes on past the clip there.
+        let drawn: Vec<usize> = (0..4).filter(|side| style.border[*side] > 0.0).collect();
+        if rounded
+            && let Some(&first) = drawn.first()
+            && drawn.iter().all(|side| style.border[*side] == style.border[first] && c[*side] == c[first])
+            && (0..4).all(|side| style.border[side] > 0.0 || (radii[side] == 0.0 && radii[(side + 1) % 4] == 0.0))
+        {
+            let width_of = style.border[first];
+            let past = |side: usize| if style.border[side] > 0.0 { 0.0 } else { width_of };
+            out.push(DisplayItem::RoundedBox { x: -past(3), y: -past(0), width: w + past(1) + past(3), height: h + past(0) + past(2), radii, fill: None, border: width_of, border_color: fade(c[first]) });
+            out.push(DisplayItem::Unclip);
+            return;
+        }
         if t > 0.0 {
             out.push(rect(0.0, 0.0, w, t, fade(c[0])));
         }
@@ -3814,6 +3828,28 @@ impl<'a> Context<'a> {
         sizes
     }
 
+    /// Whether a block has cells or rows of a table and nothing else: they make up a table no element stands for.
+    fn holds_only_cells(&self, node: &Node, style: &Style) -> bool {
+        let mut found = false;
+        for child in node.children() {
+            match child.node_type() {
+                NodeType::Element { .. } => {
+                    let own = self.style(child, style);
+                    if own.display == Display::None {
+                        continue;
+                    }
+                    if !matches!(own.display, Display::TableCell | Display::TableRow | Display::TableGroup) || own.float || own.is_out_of_flow() {
+                        return false;
+                    }
+                    found = true;
+                }
+                NodeType::Text(text) if !text.trim().is_empty() => return false,
+                _ => {}
+            }
+        }
+        found
+    }
+
     /// Rows of a table, cells sized by their content.
     #[allow(clippy::too_many_arguments)]
     fn layout_table(&self, node: &Node, style: &Style, width: f32, height: Option<f32>, measure: bool, frag: &mut Frag, x: f32, y: f32) -> (f32, f32, Option<f32>) {
@@ -3913,14 +3949,23 @@ impl<'a> Context<'a> {
         let spacing_total = spacing * (columns as f32 + 1.0);
         let sum_max: f32 = max_w.iter().sum();
         let sum_min: f32 = min_w.iter().sum();
-        let table_w = if measure || style.width.is_auto() { (sum_max + spacing_total).min(width) } else { width };
+        // A column asking for a share of the table has it as wide as makes that share enough.
+        let grown = if measure || !style.width.is_auto() {
+            0.0
+        } else {
+            cells.iter().filter(|c| c.across == 1 && c.style.width.has_percent()).fold(0.0f32, |grown, c| {
+                let share = definite(c.style.width, 1.0).unwrap_or(0.0);
+                if share > 0.0 { grown.max(max_w[c.column] / share) } else { grown }
+            })
+        };
+        let table_w = if measure || style.width.is_auto() { (sum_max.max(grown) + spacing_total).min(width) } else { width };
         let room = (table_w - spacing_total).max(0.0);
         let widths: Vec<f32> = if fixed_table {
             let open = given.iter().filter(|w| w.is_none()).count();
             let share = (room - given.iter().flatten().sum::<f32>()).max(0.0) / open.max(1) as f32;
             given.iter().map(|w| w.unwrap_or(share)).collect()
         } else if sum_max <= room {
-            if style.width.is_auto() || columns == 0 {
+            if (style.width.is_auto() && grown <= sum_max) || columns == 0 {
                 max_w
             } else {
                 // Columns without a width of their own take the spare room.
@@ -4973,6 +5018,24 @@ mod tests {
         let (gx, gy) = text_at(&items, "Go");
         assert!(gx > sx + 50.0, "button after the field: {:?}", texts(&items));
         assert!((sy - gy).abs() < 6.0);
+    }
+
+    #[test]
+    fn cells_without_a_table_share_a_row_and_a_small_share_leaves_the_rest() {
+        let css = "body{margin:0} .c{display:table-cell} .s{width:1%;white-space:nowrap} input{width:100%;box-sizing:border-box;border:0;padding:0}";
+        let items = render("<div style='width:500px'><div class='c'><input></div> <span class='c s'>Go</span></div><p>after</p>", css, 600.0);
+        let (x, y) = text_at(&items, "Go");
+        assert!(x > 440.0 && y < 30.0, "the button ends the row: {x}, {y}");
+    }
+
+    #[test]
+    fn a_missing_side_leaves_the_round_corners_of_the_others() {
+        let items = render("<div></div>", "div{width:100px;height:40px;border:1px solid red;border-right:none;border-radius:20px 0 0 20px}", 400.0);
+        let ring = items.iter().find_map(|i| match i {
+            DisplayItem::RoundedBox { width, border, radii, .. } => Some((*width, *border, *radii)),
+            _ => None,
+        });
+        assert_eq!(ring, Some((102.0, 1.0, [20.0, 0.0, 0.0, 20.0])));
     }
 
     #[test]
