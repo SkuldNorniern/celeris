@@ -2,6 +2,7 @@ mod css;
 mod stack;
 mod dom;
 mod forms;
+mod frames;
 mod locale;
 mod html;
 mod images;
@@ -94,8 +95,18 @@ pub struct Browser {
     for_parent: Vec<String>,
     /// Whether the page prefers a dark colour scheme.
     dark: bool,
-    /// Where the held primary press began: a drag from it extends the selection.
+    /// Where the held primary press began.
     pressing: Option<(f32, f32)>,
+    /// The held press began at text that can be selected: a drag from it extends the selection.
+    selecting: bool,
+    /// Where in the window the pointer of a held press is.
+    held_at: (f32, f32),
+    /// The frame a held press began in, the frame under the pointer, the one with the keyboard and
+    /// the one whose select popup is open.
+    press_frame: Option<usize>,
+    over_frame: Option<usize>,
+    focus_frame: Option<usize>,
+    select_frame: Option<usize>,
     /// The held press has moved far enough to be a drag, not a click.
     dragging: bool,
     /// The `<select>` whose popup is open (its node id), until a choice is made.
@@ -292,6 +303,8 @@ struct Page {
     /// The browsers running those documents, by iframe node: they keep their
     /// timers and scripts going, and their changes repaint the frame.
     child_frames: std::collections::HashMap<usize, Browser>,
+    /// Links followed inside frames, to load there.
+    frame_links: Vec<(usize, String)>,
     /// What relative URLs in the page resolve against: its address, or its `<base href>`.
     base_url: String,
     /// The page's address.
@@ -357,6 +370,12 @@ impl Browser {
             for_parent: Vec::new(),
             dark: false,
             pressing: None,
+            selecting: false,
+            held_at: (0.0, 0.0),
+            press_frame: None,
+            over_frame: None,
+            focus_frame: None,
+            select_frame: None,
             dragging: false,
             select_popup: None,
             frame_depth: 0,
@@ -504,28 +523,12 @@ impl Browser {
     pub async fn click(&mut self, x: f32, y: f32) -> ClickOutcome {
         let Some(list) = self.reflow() else { return ClickOutcome::default() };
         let Some(node) = list.node_at((x, y)) else { return ClickOutcome::default() };
-        // A click in an iframe belongs to the frame's own document.
-        let frame = self.page.as_mut().and_then(|page| page.child_frames.remove(&node));
-        if let Some(mut child) = frame {
-            let region = list.hits().iter().find(|h| h.node == node).copied();
-            let outcome = match region {
-                Some(region) => Box::pin(child.click(x - region.x, y - region.y)).await,
-                None => ClickOutcome::default(),
-            };
-            // The frame follows its own link; its queued navigation is taken here.
-            child.take_page_requests();
-            if let Some(url) = outcome.navigate.clone() {
-                let _ = Box::pin(child.load_url(&url)).await;
-            }
-            let reflowed = child.reflow();
-            if let Some(page) = self.page.as_mut() {
-                if let Some(list) = reflowed {
-                    page.layout.frames.borrow_mut().insert(node, std::sync::Arc::new(list));
-                    page.layout.mark_dirty();
-                }
-                page.child_frames.insert(node, child);
-            }
-            return ClickOutcome { node: Some(node), default_prevented: outcome.default_prevented, navigate: None };
+        // A click in an iframe belongs to the frame's own document, which follows its own links.
+        if self.frame_under((x, y)) == Some(node) {
+            self.pointer_down(x, y);
+            let outcome = self.pointer_up(x, y);
+            self.follow_frame_links().await;
+            return outcome;
         }
         let result = self.script.dispatch_click(node as u32, x, y);
         // The default action runs on the element the click fired on, and only if a click fired.
@@ -556,7 +559,7 @@ impl Browser {
     /// Committed text that did not come from key events, such as a paste. It is typed
     /// into the focused text field, at its end.
     pub fn text_input(&mut self, text: &str) {
-        if self.page.is_none() {
+        if self.page.is_none() || self.in_focused_frame(|child| child.text_input(text)).is_some() {
             return;
         }
         self.script.run_host_call(&format!("__celeris_text({});", crate::indexed_db::json_string(text)));
@@ -579,7 +582,7 @@ impl Browser {
     }
 
     fn ime_call(&mut self, phase: &str, text: &str) {
-        if self.page.is_none() {
+        if self.page.is_none() || self.in_focused_frame(|child| child.ime_call(phase, text)).is_some() {
             return;
         }
         let call = format!("__celeris_composition({}, {});", crate::indexed_db::json_string(phase), crate::indexed_db::json_string(text));
@@ -589,6 +592,9 @@ impl Browser {
     fn key_event(&mut self, kind: &str, key: &str, code: &str, modifiers: Modifiers) -> KeyOutcome {
         if self.page.is_none() {
             return KeyOutcome::default();
+        }
+        if let Some(outcome) = self.in_focused_frame(|child| child.key_event(kind, key, code, modifiers)) {
+            return outcome;
         }
         let call = format!(
             "__celeris_key({}, {}, {}, {});",
@@ -627,7 +633,7 @@ impl Browser {
             let url = url::Url::parse_with_base(&href, url::Url::parse(&page.base_url).ok().as_ref()).ok()?.to_string();
             Some((url, opens_new_tab(element.get_attribute("target"))))
         });
-        if !self.script.dispatch_event(node, "click") {
+        if !self.script_click(node) {
             return;
         }
         self.control_default(node);
@@ -674,6 +680,7 @@ impl Browser {
             self.scan_images(false);
         }
         ran |= self.apply_images(false);
+        ran |= self.scroll_with_drag();
         let mut repainted = Vec::new();
         if let Some(page) = self.page.as_mut() {
             // Messages between this page and its frames, delivered synchronously. Those for the page
@@ -693,7 +700,7 @@ impl Browser {
                 for text in std::mem::take(&mut child.for_parent) {
                     ran |= self.script.deliver_frame_message(*node as u32, &text);
                 }
-                if touched && let Some(list) = child.reflow() {
+                if touched && let Some(list) = child.frame_list() {
                     repainted.push((*node, std::sync::Arc::new(list)));
                 }
             }
@@ -887,17 +894,42 @@ impl Browser {
         if find_node(&page.root.borrow(), node).is_none() {
             return false;
         }
-        if !self.script.dispatch_event(node, "click") {
+        if !self.script_click(node) {
             return true;
         }
         self.control_default(node);
         true
     }
 
-    /// The default action of a click on `node` that no listener prevented: a checkbox
-    /// flips, a radio is selected, a submit control submits its form, and a label
-    /// activates its control.
+    /// Clicks `node` as the user does without the pointer. Returns whether its default action
+    /// goes on.
+    fn script_click(&mut self, node: usize) -> bool {
+        self.script.run_host_call(&format!("__celeris_activate({node});"));
+        !self.script.host_flag("__celeris_click_prevented")
+    }
+
+    /// The nearest element at or above `node` that does something when clicked: a click on the
+    /// icon in a button is a click on the button. `None` when that is disabled.
+    fn activatable(&self, node: usize) -> Option<usize> {
+        let page = self.page.as_ref()?;
+        let root = page.root.borrow();
+        let mut current = Some(node);
+        while let Some(id) = current {
+            let element = find_node(&root, id)?;
+            let tag = element.tag_name().unwrap_or("").to_ascii_lowercase();
+            if matches!(tag.as_str(), "input" | "button" | "select" | "textarea" | "label" | "summary") || tag == "a" && element.get_attribute("href").is_some() {
+                return (tag == "label" || element.get_attribute("disabled").is_none()).then_some(id);
+            }
+            current = parent_of(&root, id);
+        }
+        None
+    }
+
+    /// The default action of a click on `node` that no listener prevented: a submit control
+    /// submits its form, a select opens, and a label activates its control. A checkbox or radio
+    /// has changed with the click itself, where scripts run.
     fn control_default(&mut self, node: usize) {
+        let Some(node) = self.activatable(node) else { return };
         let Some(page) = self.page.as_ref() else { return };
         let kind = {
             let root = page.root.borrow();
@@ -907,14 +939,8 @@ impl Browser {
             (tag, kind)
         };
         match (kind.0.as_str(), kind.1.as_str()) {
-            ("input", "checkbox") => {
-                self.toggle_checked(node, None);
-                self.script.dispatch_event(node, "change");
-            }
-            ("input", "radio") => {
-                self.toggle_checked(node, Some(true));
-                self.script.dispatch_event(node, "change");
-            }
+            ("input", "checkbox") if !self.config.enable_javascript => self.toggle_checked(node, None),
+            ("input", "radio") if !self.config.enable_javascript => self.toggle_checked(node, Some(true)),
             ("input", "submit" | "image") | ("button", "submit" | "") => {
                 self.submit(node);
             }
@@ -924,31 +950,8 @@ impl Browser {
                     self.activate(control);
                 }
             }
-            (tag, _) if !matches!(tag, "input" | "button" | "select" | "textarea" | "a") => {
-                // A click on something inside a label activates the label's control.
-                if let Some(label) = self.enclosing_label(node) {
-                    if let Some(control) = self.label_control(label) {
-                        self.activate(control);
-                    }
-                }
-            }
             _ => {}
         }
-    }
-
-    /// The nearest `<label>` above `node`, if any.
-    fn enclosing_label(&self, node: usize) -> Option<usize> {
-        let page = self.page.as_ref()?;
-        let root = page.root.borrow();
-        let mut current = parent_of(&root, node);
-        while let Some(id) = current {
-            let element = find_node(&root, id)?;
-            if element.is_element("label") {
-                return Some(id);
-            }
-            current = parent_of(&root, id);
-        }
-        None
     }
 
     /// Submits the form `node` belongs to (pressing Enter in a field, or a
@@ -969,7 +972,8 @@ impl Browser {
             self.script.run_host_call(&format!("__celeris_focus_node({first});"));
             return true;
         }
-        if !self.script.dispatch_event(form, "submit") {
+        self.script.run_host_call(&format!("__celeris_submit_event({form}, {node});"));
+        if self.script.host_flag("__celeris_submit_prevented") {
             return true;
         }
         self.navigate_form(form, node)
@@ -1037,8 +1041,9 @@ impl Browser {
         if form == 0 {
             return;
         }
+        let submitter = self.script.host_number("__celeris_form_submitter");
         self.script.run_host_call("__celeris_form_request = 0;");
-        self.navigate_form(form, form);
+        self.navigate_form(form, submitter);
     }
 
     /// Asks the host for the popup of a `<select>`: its options in order (optgroups included) and
@@ -1089,6 +1094,9 @@ impl Browser {
     /// option, and `input` and `change` fire. Returns false when no popup is open or the index
     /// is not a choosable option.
     pub fn select_choose(&mut self, index: usize) -> bool {
+        if let Some(frame) = self.select_frame.take() {
+            return self.in_frame(frame, (0.0, 0.0), |child, _, _| child.select_choose(index)).unwrap_or(false);
+        }
         let Some(node) = self.select_popup.take() else { return false };
         self.script.run_host_call(&format!("__celeris_select_ok = __celeris_select_index({node}, {index});"));
         self.script.host_flag("__celeris_select_ok")
@@ -1131,28 +1139,96 @@ impl Browser {
     /// leaves get mouseover, mouseout, mouseenter and mouseleave, the element under it
     /// gets pointermove and mousemove, and `:hover` follows it on the next reflow.
     pub fn pointer_move(&mut self, x: f32, y: f32) {
-        let node = self.page.as_ref().and_then(|page| page.layout.painted_hit((x, y))).unwrap_or(0);
-        self.script.run_host_call(&format!("__celeris_pointer_move({node}, {x}, {y});"));
-        // A drag from a press in text extends the selection to the text under the pointer.
-        if let Some((from_x, from_y)) = self.pressing {
-            if !self.dragging && (x - from_x).hypot(y - from_y) < DRAG_START {
+        let scroll = self.scroll_offset();
+        self.held_at = (x - scroll.0, y - scroll.1);
+        // The frame a press began in hears the whole drag; else the one under the pointer does.
+        let frame = self.press_frame.or_else(|| if self.pressing.is_some() { None } else { self.frame_under((x, y)) });
+        if let Some(left) = self.over_frame.filter(|left| Some(*left) != frame) {
+            self.in_frame(left, (0.0, 0.0), |child, _, _| child.pointer_move(-1.0, -1.0));
+        }
+        self.over_frame = frame;
+        if let Some(frame) = frame {
+            self.in_frame(frame, (x, y), |child, x, y| child.pointer_move(x, y));
+            if self.press_frame.is_some() {
                 return;
             }
-            self.dragging = true;
-            if let Some((text, offset)) = self.hit_text(x, y) {
-                self.script.run_host_call(&format!("__celeris_extend_selection({text}, {offset});"));
-            }
         }
+        let out = self.pressing.is_some() && self.out_of_view((x, y));
+        let node = self.page.as_ref().filter(|_| !out).and_then(|page| page.layout.painted_hit((x, y))).unwrap_or(0);
+        self.script.run_host_call(&format!("__celeris_pointer_move({node}, {x}, {y});"));
+        let Some((from_x, from_y)) = self.pressing else { return };
+        if !self.dragging && (x - from_x).hypot(y - from_y) < DRAG_START {
+            return;
+        }
+        self.dragging = true;
+        self.extend_selection((x, y));
+    }
+
+    /// A drag from a press in text extends the selection to the text nearest the pointer.
+    fn extend_selection(&mut self, point: (f32, f32)) {
+        if !self.selecting || self.script.host_flag("__celeris_pointer_holds") {
+            return;
+        }
+        let nearest = self.page.as_ref().and_then(|page| page.layout.nearest_text(point));
+        if let Some((text, offset)) = self.hit_text(point.0, point.1).or(nearest) {
+            self.script.run_host_call(&format!("__celeris_extend_selection({text}, {offset});"));
+        }
+    }
+
+    /// Whether a point of the page is outside the window.
+    fn out_of_view(&self, (x, y): (f32, f32)) -> bool {
+        let scroll = self.scroll_offset();
+        let (x, y) = (x - scroll.0, y - scroll.1);
+        x < 0.0 || y < 0.0 || x >= self.viewport.0 as f32 || y >= self.viewport.1 as f32
+    }
+
+    /// While a selection is dragged past the top or bottom of the window the page scrolls that
+    /// way, faster the further out the pointer is.
+    fn scroll_with_drag(&mut self) -> bool {
+        if !self.is_dragging() {
+            return false;
+        }
+        let y = self.held_at.1;
+        let past = if y < 0.0 { y } else { (y - self.viewport.1 as f32).max(0.0) };
+        if past == 0.0 {
+            return false;
+        }
+        let before = self.scroll_offset();
+        self.scroll_to(before.0, before.1 + (past * 0.3).clamp(-40.0, 40.0));
+        let after = self.scroll_offset();
+        if after == before {
+            return false;
+        }
+        self.extend_selection((self.held_at.0 + after.0, y + after.1));
+        true
     }
 
     /// Whether a held press is being dragged, so the selection may have changed with the last move.
     pub fn is_dragging(&self) -> bool {
-        self.dragging
+        self.dragging && self.selecting
+    }
+
+    /// The modifier keys that are down, for the mouse events that follow.
+    pub fn set_pointer_modifiers(&mut self, modifiers: Modifiers) {
+        let call = format!("__celeris_modifiers({});", modifiers.bits());
+        self.script.run_host_call(&call);
+        if let Some(page) = self.page.as_mut() {
+            for child in page.child_frames.values_mut() {
+                child.script.run_host_call(&call);
+            }
+        }
     }
 
     /// A wheel turn of `(dx, dy)` at `(x, y)`: the element under it gets a wheel event,
     /// and unless a listener prevents it the document scrolls by that amount.
     pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> WheelOutcome {
+        // A frame scrolls first; the page does once the frame is at its end.
+        if let Some(frame) = self.frame_under((x, y))
+            && let Some(outcome) = self.in_frame(frame, (x, y), |child, x, y| child.wheel(x, y, dx, dy))
+            && (outcome.prevented || outcome.scrolled)
+        {
+            return outcome;
+        }
         let node = self.page.as_ref().and_then(|page| page.layout.painted_hit((x, y))).unwrap_or(0);
         self.script.run_host_call(&format!("__celeris_wheel({node}, {x}, {y}, {dx}, {dy});"));
         if self.script.host_flag("__celeris_wheel_prevented") {
@@ -1209,18 +1285,36 @@ impl Browser {
     /// for a double click) at the text under the point, unless the press was prevented.
     pub fn pointer_down_clicks(&mut self, x: f32, y: f32, button: u8, clicks: u32) -> PressOutcome {
         let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
-        let prevented = self.script.dispatch_pointer_down(node as u32, x, y, button);
+        self.focus_frame = None;
+        if button == 0 {
+            self.dragging = false;
+            self.selecting = false;
+        }
+        if let Some(frame) = self.frame_under((x, y)) {
+            // The page's own focus ends: the keyboard is the frame's now.
+            self.script.run_host_call("if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();");
+            self.press_frame = Some(frame);
+            self.focus_frame = Some(frame);
+            let outcome = self.in_frame(frame, (x, y), |child, x, y| child.pointer_down_clicks(x, y, button, clicks));
+            return outcome.unwrap_or(PressOutcome { prevented: false });
+        }
+        let prevented = self.script.dispatch_pointer_down(node as u32, x, y, button, clicks);
         if !prevented && button == 0 {
             // Text that cannot be selected keeps the selection as it is.
-            let (text, offset) = self.hit_text(x, y).unwrap_or((0, 0));
+            let hit = self.hit_text(x, y);
+            let (text, offset) = hit.unwrap_or((0, 0));
             let kept = self.page.as_ref().is_some_and(|page| page.layout.is_unselectable(text) || page.layout.is_unselectable(node));
             if !kept {
                 self.script.run_host_call(&format!("__celeris_place_caret({text}, {offset}, {clicks});"));
+                // A drag from beside the text selects from the text nearest the press.
+                if hit.is_none() && let Some((text, offset)) = self.page.as_ref().and_then(|page| page.layout.nearest_text((x, y))) {
+                    self.script.run_host_call(&format!("__celeris_anchor({text}, {offset});"));
+                }
+                self.selecting = true;
             }
         }
         if button == 0 {
-            self.pressing = (!prevented).then_some((x, y));
-            self.dragging = false;
+            self.pressing = Some((x, y));
         }
         PressOutcome { prevented }
     }
@@ -1229,6 +1323,11 @@ impl Browser {
     /// there. The page draws no menu itself; `link` is the absolute address of the nearest
     /// link, for the embedder's menu.
     pub fn context_menu(&mut self, x: f32, y: f32) -> ContextMenuOutcome {
+        if let Some(frame) = self.frame_under((x, y))
+            && let Some(outcome) = self.in_frame(frame, (x, y), |child, x, y| child.context_menu(x, y))
+        {
+            return outcome;
+        }
         let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
         let (prevented, link) = self.script.dispatch_context_menu(node as u32, x, y);
         ContextMenuOutcome { prevented, link }
@@ -1245,11 +1344,17 @@ impl Browser {
     /// [`Browser::pointer_up`] for the given button. Only the primary button clicks; another
     /// button's release sends auxclick instead, and its outcome has no navigation or target.
     pub fn pointer_up_button(&mut self, x: f32, y: f32, button: u8) -> ClickOutcome {
+        if let Some(frame) = self.press_frame.take()
+            && let Some(outcome) = self.in_frame(frame, (x, y), |child, x, y| child.pointer_up_button(x, y, button))
+        {
+            return ClickOutcome { node: Some(frame), default_prevented: outcome.default_prevented, navigate: None };
+        }
         let pressed = if button == 0 { self.pressing.take() } else { None };
+        let out = self.dragging && self.out_of_view((x, y));
         if button == 0 {
             self.dragging = false;
         }
-        let node = self.page.as_ref().and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
+        let node = self.page.as_ref().filter(|_| !out).and_then(|page| page.layout.hit_test((x, y))).unwrap_or(0);
         let mut result = self.script.dispatch_pointer_up(node as u32, x, y, button);
         // A page whose scripts were stopped still has working links.
         if result.refused
@@ -1274,6 +1379,12 @@ impl Browser {
     /// inside a field this is the whole field. `None` when nothing is focused or the element
     /// is not laid out.
     pub fn caret_rect(&self) -> Option<[f32; 4]> {
+        if let Some(child) = self.focused_frame() {
+            let [x, y, width, height] = child.caret_rect()?;
+            let region = self.page.as_ref()?.layout.painted_region(self.focus_frame?)?;
+            let scroll = child.scroll_offset();
+            return Some([x + region.x - scroll.0, y + region.y - scroll.1, width, height]);
+        }
         self.sync_field_caret();
         let page = self.page.as_ref()?;
         let node = self.script.host_number("__celeris_focused");
@@ -1296,7 +1407,7 @@ impl Browser {
     /// Whether a text field or text area holds the caret: keys typed then go to the field,
     /// and the arrows and Space do not scroll the page.
     pub fn text_field_focused(&self) -> bool {
-        self.caret_position().is_some()
+        self.focused_frame().map_or_else(|| self.caret_position().is_some(), Browser::text_field_focused)
     }
 
     /// The caret position (text node or field, and character offset) when the selection is collapsed.
@@ -1312,6 +1423,9 @@ impl Browser {
     /// or cut carries the text to put on the clipboard (the page may have changed it through its copy
     /// event). A paste asks the embedder to read the clipboard and call `text_input`.
     pub fn take_clipboard_request(&mut self) -> Option<ClipboardRequest> {
+        if let Some(request) = self.in_focused_frame(Browser::take_clipboard_request) {
+            return request;
+        }
         let kind = self.script.host_text("__celeris_clipboard_kind");
         if kind.is_empty() {
             return None;
@@ -1327,6 +1441,9 @@ impl Browser {
 
     /// The text the selection covers, for copy and cut (empty when nothing is selected).
     pub fn selected_text(&self) -> String {
+        if let Some(child) = self.focused_frame() {
+            return child.selected_text();
+        }
         self.script.host_text("__celeris_selected_text")
     }
 
@@ -1335,7 +1452,11 @@ impl Browser {
     /// when none does.
     pub fn cursor_at(&self, x: f32, y: f32) -> String {
         let Some(page) = self.page.as_ref() else { return "auto".to_string() };
-        let Some(mut node) = page.layout.hit_test((x, y)) else { return "auto".to_string() };
+        let Some(mut node) = page.layout.painted_hit((x, y)) else { return "auto".to_string() };
+        if let (Some(child), Some(region)) = (page.child_frames.get(&node), page.layout.painted_region(node)) {
+            let scroll = child.scroll_offset();
+            return child.cursor_at(x - region.x + scroll.0, y - region.y + scroll.1);
+        }
         loop {
             if let Some(cursor) = page.layout.computed_text(node, "cursor") {
                 return cursor;
@@ -2436,6 +2557,51 @@ mod tests {
         assert!(clip.is_some() && text.is_some() && clip < text, "{items:?}");
     }
 
+    #[tokio::test]
+    async fn the_pointer_keys_and_links_work_inside_a_frame() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buffer = [0; 2048];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                let next = String::from_utf8_lossy(&buffer[..read]).starts_with("GET /next");
+                let body = if next {
+                    "<html><body style='margin:0'><p style='margin:0'>arrived</p></body></html>"
+                } else {
+                    "<html><body style='margin:0'><input id=c type=checkbox style='margin:0;display:block;width:20px;height:20px'><input id=t style='display:block;margin:0;width:100px;height:20px;box-sizing:border-box'><a href='/next' style='display:block;height:20px'>go</a><div style='height:300px'></div>\
+<script>var c = document.getElementById('c'), t = document.getElementById('t'); c.onchange = function () { console.log('checked', c.checked); }; document.onmousemove = function (e) { console.log('at', e.clientX, e.clientY); }; t.oninput = function () { console.log('typed', t.value); };</script></body></html>"
+                };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let (mut browser, rx) = page_with_log("<html></html>").await;
+        let html = "<html><body style='margin:0'><p style='margin:0;height:40px'>top</p><iframe src='/inner' width='200' height='80' style='border:0;display:block'></iframe></body></html>";
+        browser.load_html(html, &format!("{base}/page")).await.unwrap();
+        browser.pointer_move(10.0, 50.0);
+        browser.pointer_down(10.0, 50.0);
+        browser.pointer_up(10.0, 50.0);
+        assert_eq!(logged(&rx), ["at 10 10", "checked true"]);
+        browser.pointer_down(10.0, 70.0);
+        browser.pointer_up(10.0, 70.0);
+        assert!(browser.text_field_focused());
+        browser.key_down("k", "KeyK", Default::default());
+        assert_eq!(logged(&rx), ["typed k"]);
+        assert!(texts(browser.reflow().unwrap().items()).contains(&"k".to_string()), "the page paints the frame again");
+        assert!(browser.wheel(10.0, 50.0, 0.0, 30.0).scrolled);
+        assert_eq!(browser.scroll_offset(), (0.0, 0.0), "the frame scrolled, not the page");
+        // The link was at 80..100 of the page and is 30 px higher now.
+        browser.pointer_down(10.0, 60.0);
+        browser.pointer_up(10.0, 60.0);
+        browser.follow_frame_links().await;
+        assert!(texts(browser.reflow().unwrap().items()).contains(&"arrived".to_string()));
+    }
+
+    fn texts(items: &[crate::rendering::DisplayItem]) -> Vec<String> {
+        items.iter().filter_map(|i| if let crate::rendering::DisplayItem::Text { content, .. } = i { Some(content.clone()) } else { None }).collect()
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_frames_timers_repaint_the_parent_page() {
         use std::io::{Read, Write};
@@ -3518,13 +3684,13 @@ window.addEventListener('mousemove', function (e) { console.log('mouse ' + e.cli
             "var b = document.getElementById('box'); var r = b.getBoundingClientRect(); \
              console.log('metrics ' + b.offsetWidth + ' ' + b.offsetHeight + ' ' + b.clientWidth + ' ' + r.width + ' ' + r.height); \
              console.log('hit ' + document.elementFromPoint(r.left + 5, r.top + 5).id); \
-             console.log('miss ' + document.elementFromPoint(-5, -5).tagName);",
+             console.log('miss ' + document.elementFromPoint(-5, -5));",
             "metrics.js",
         ).unwrap();
         let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
         assert!(lines.contains(&"metrics 120 40 120 120 40".to_string()), "{lines:?}");
         assert!(lines.contains(&"hit box".to_string()), "{lines:?}");
-        assert!(lines.contains(&"miss HTML".to_string()), "{lines:?}");
+        assert!(lines.contains(&"miss null".to_string()), "{lines:?}");
     }
 
     #[tokio::test]
@@ -3916,7 +4082,7 @@ document.getElementById('pd').addEventListener('mousedown', function (e) { e.pre
         let sequence: Vec<String> = messages(&rx).into_iter().filter(|m| m.split(' ').nth(1) == Some("d1")).collect();
         let names: Vec<&str> = sequence.iter().map(|m| m.split(' ').next().unwrap()).collect();
         assert_eq!(names, ["pointerdown", "mousedown", "focus", "pointerup", "mouseup", "click"], "{sequence:?}");
-        assert!(sequence.contains(&"pointerdown d1 b0 bs1 d1 xnumber".to_string()), "{sequence:?}");
+        assert!(sequence.contains(&"pointerdown d1 b0 bs1 d0 xnumber".to_string()), "{sequence:?}");
 
         click_element(&mut browser, "c1").await;
         click_element(&mut browser, "c1").await;
@@ -5117,6 +5283,138 @@ window.__log = log;
         browser.key_down("c", "KeyC", super::Modifiers { ctrl: true, ..Default::default() });
         assert_eq!(browser.take_clipboard_request(), Some(super::ClipboardRequest::Copy("abc".to_string())));
         assert_eq!(browser.take_clipboard_request(), None);
+    }
+
+    /// Loads a page and returns it with what its scripts log.
+    async fn page_with_log(html: &str) -> (super::Browser, std::sync::mpsc::Receiver<(String, String)>) {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(html, "https://example.test/pointer").await.unwrap();
+        (browser, rx)
+    }
+
+    fn logged(rx: &std::sync::mpsc::Receiver<(String, String)>) -> Vec<String> {
+        rx.try_iter().map(|(_, text)| text).collect()
+    }
+
+    #[tokio::test]
+    async fn a_second_click_is_a_double_click_with_its_modifiers() {
+        let (mut browser, rx) = page_with_log("<html><body><button id=b type=button>go</button><script>['click','dblclick'].forEach(function (t) { document.getElementById('b').addEventListener(t, function (e) { console.log(t, e.detail, e.ctrlKey, e.which, e.isTrusted, e instanceof UIEvent); }); });</script></body></html>").await;
+        let (x, y) = center_of(&mut browser, "b");
+        browser.pointer_down_clicks(x, y, 0, 1);
+        browser.pointer_up(x, y);
+        browser.set_pointer_modifiers(super::Modifiers { ctrl: true, ..Default::default() });
+        browser.pointer_down_clicks(x, y, 0, 2);
+        browser.pointer_up(x, y);
+        assert_eq!(logged(&rx), ["click 1 false 1 true true", "click 2 true 1 true true", "dblclick 2 true 1 true true"]);
+    }
+
+    #[tokio::test]
+    async fn a_captured_pointer_stays_with_its_element_past_the_window() {
+        let (mut browser, rx) = page_with_log("<html><body style='margin:0'><div id=k style='width:40px;height:40px'></div><script>var k = document.getElementById('k');\
+            k.onpointerdown = function (e) { k.setPointerCapture(e.pointerId); };\
+            ['gotpointercapture','pointermove','pointerup','lostpointercapture'].forEach(function (t) { k.addEventListener(t, function (e) { console.log(t, e.clientX, e.buttons, e.movementX); }); });</script></body></html>").await;
+        browser.pointer_down(10.0, 10.0);
+        browser.pointer_move(30.0, 10.0);
+        browser.pointer_move(5000.0, 10.0);
+        browser.pointer_up(5000.0, 10.0);
+        browser.pointer_move(300.0, 300.0);
+        assert_eq!(logged(&rx), ["gotpointercapture 30 1 20", "pointermove 30 1 20", "pointermove 5000 1 4970", "pointerup 5000 0 0", "lostpointercapture 5000 0 0"]);
+    }
+
+    #[tokio::test]
+    async fn a_range_follows_the_pointer_and_the_arrow_keys() {
+        let (mut browser, rx) = page_with_log("<html><body style='margin:0'><input id=r type=range min=0 max=10 step=0.5 value=0 style='margin:0;width:216px;height:16px;display:block'><script>var r = document.getElementById('r');\
+            r.oninput = function () { console.log('input', r.value); }; r.onchange = function () { console.log('change', r.value); };</script></body></html>").await;
+        browser.pointer_down(108.0, 8.0);
+        browser.pointer_move(159.0, 200.0);
+        browser.pointer_move(900.0, 8.0);
+        browser.pointer_up(900.0, 8.0);
+        browser.key_down("ArrowLeft", "ArrowLeft", Default::default());
+        assert_eq!(logged(&rx), ["input 5", "input 7.5", "input 10", "change 10", "input 9.5", "change 9.5"]);
+    }
+
+    #[tokio::test]
+    async fn a_dragged_element_is_dropped_and_clicks_nothing() {
+        let (mut browser, rx) = page_with_log("<html><body style='margin:0'><a id=a href='/away' style='display:block;width:50px;height:50px'>link</a><div id=t style='width:50px;height:50px'></div><script>\
+            ['dragstart','dragend','click'].forEach(function (t) { document.getElementById('a').addEventListener(t, function (e) { if (e.dataTransfer && t === 'dragstart') e.dataTransfer.setData('text', 'cargo'); console.log(t); }); });\
+            var t = document.getElementById('t'); t.ondragover = function (e) { e.preventDefault(); }; t.ondrop = function (e) { console.log('drop', e.dataTransfer.getData('text/plain')); };</script></body></html>").await;
+        browser.take_page_requests();
+        browser.pointer_down(10.0, 10.0);
+        browser.pointer_move(12.0, 20.0);
+        browser.pointer_move(12.0, 70.0);
+        browser.pointer_up(12.0, 70.0);
+        assert_eq!(logged(&rx), ["dragstart", "drop cargo", "dragend"]);
+        browser.pointer_down(10.0, 10.0);
+        browser.pointer_move(10.0, 30.0);
+        browser.pointer_up(10.0, 30.0);
+        assert_eq!(logged(&rx), ["dragstart", "dragend"], "let go on itself, the link is not followed");
+        assert!(browser.take_page_requests().is_empty());
+        assert_eq!(browser.selected_text(), "", "a dragged link selects no text");
+    }
+
+    #[tokio::test]
+    async fn a_checkbox_changes_before_its_click_and_back_when_prevented() {
+        let (mut browser, rx) = page_with_log("<html><body><input id=c type=checkbox><script>var c = document.getElementById('c'), stop = false;\
+            c.onclick = function (e) { console.log('click', c.checked); if (stop) e.preventDefault(); }; c.oninput = function () { console.log('input', c.checked); }; c.onchange = function () { console.log('change', c.checked); };</script></body></html>").await;
+        let (x, y) = center_of(&mut browser, "c");
+        browser.click(x, y).await;
+        assert_eq!(logged(&rx), ["click true", "input true", "change true"]);
+        browser.evaluate_script("stop = true;", "stop").unwrap();
+        browser.click(x, y).await;
+        browser.evaluate_script("console.log('left', c.checked); stop = false; c.click();", "script click").unwrap();
+        assert_eq!(logged(&rx), ["click false", "left true", "click false", "input false", "change false"]);
+    }
+
+    #[tokio::test]
+    async fn an_icon_in_a_submit_button_submits_with_that_button() {
+        let (mut browser, rx) = page_with_log("<html><body><form id=f action='/go'><button id=b name=how value=icon><span id=i style='display:inline-block;width:20px;height:20px'></span></button></form><script>document.getElementById('f').onsubmit = function (e) { console.log(e.submitter && e.submitter.id); };</script></body></html>").await;
+        browser.take_page_requests();
+        let (x, y) = center_of(&mut browser, "i");
+        browser.click(x, y).await;
+        assert_eq!(logged(&rx), ["b"]);
+        assert!(matches!(browser.take_page_requests().as_slice(), [super::PageRequest::Navigate { url, .. }] if url == "https://example.test/go?how=icon"));
+    }
+
+    #[tokio::test]
+    async fn a_page_that_wraps_a_field_still_hears_what_is_typed() {
+        // A framework notes script's own writes to `value` with a property on the field itself.
+        let (mut browser, rx) = page_with_log("<html><body><textarea id=t></textarea><script>var t = document.getElementById('t'), noted = '', own = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');\
+            Object.defineProperty(t, 'value', { configurable: true, get: function () { return own.get.call(this); }, set: function (v) { noted = v; own.set.call(this, v); } });\
+            t.oninput = function () { console.log(t.value, t.value !== noted); }; t.focus();</script></body></html>").await;
+        browser.key_down("a", "KeyA", Default::default());
+        assert_eq!(logged(&rx), ["a true"]);
+    }
+
+    #[tokio::test]
+    async fn a_preventing_pointerdown_quiets_the_mouse_until_the_release() {
+        let (mut browser, rx) = page_with_log("<html><body style='margin:0'><div id=d style='height:50px'>x</div><script>var d = document.getElementById('d'); d.onpointerdown = function (e) { e.preventDefault(); };\
+            ['mousedown','mousemove','mouseup','click'].forEach(function (t) { d.addEventListener(t, function () { console.log(t); }); });</script></body></html>").await;
+        browser.pointer_down(5.0, 5.0);
+        browser.pointer_move(6.0, 5.0);
+        browser.pointer_up(6.0, 5.0);
+        browser.pointer_move(7.0, 5.0);
+        assert_eq!(logged(&rx), ["click", "mousemove"]);
+    }
+
+    #[tokio::test]
+    async fn a_selection_dragged_below_the_window_scrolls_the_page() {
+        let lines: String = (0..100).map(|i| format!("<p>line {i}</p>")).collect();
+        let (mut browser, _rx) = page_with_log(&format!("<html><body style='margin:0'>{lines}</body></html>")).await;
+        browser.set_viewport_size(400, 200);
+        browser.reflow();
+        let y = (0..100).map(|i| i as f32).find(|y| browser.hit_text(2.0, *y).is_some()).unwrap() + 4.0;
+        browser.pointer_down(1.0, y);
+        browser.pointer_move(30.0, 260.0);
+        browser.pump();
+        browser.pump();
+        assert!(browser.scroll_offset().1 > 20.0, "{:?}", browser.scroll_offset());
+        assert!(browser.selected_text().starts_with("line 0"));
+        let at = browser.scroll_offset();
+        browser.pointer_up(30.0, 260.0 + at.1);
+        browser.pump();
+        assert_eq!(browser.scroll_offset(), at, "it stops with the release");
     }
 
     #[tokio::test]

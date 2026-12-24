@@ -108,48 +108,346 @@
   // The host gives points of the page in window pixels; events carry CSS pixels.
   function inPage(value) { return value / (window.devicePixelRatio || 1); }
 
-  function pointerEvent(type, target, x, y, buttons, detail, bubbles, button) {
-    var event = new PointerEvent(type, {
-      bubbles: bubbles, cancelable: bubbles,
-      clientX: inPage(x) - window.scrollX, clientY: inPage(y) - window.scrollY, pageX: inPage(x), pageY: inPage(y),
-      screenX: inPage(x) - window.scrollX, screenY: inPage(y) - window.scrollY,
-      button: button || 0, buttons: buttons, detail: detail, view: window,
-      pointerId: 1, pointerType: 'mouse', isPrimary: true,
-    });
+  // What the mouse holds between events: the buttons that are down (as in `buttons`), the modifier
+  // keys (1 alt, 2 ctrl, 4 meta, 8 shift), the count of the last press, and where it was.
+  var held = 0;
+  var modifiers = 0;
+  var clickCount = 1;
+  var lastX = 0, lastY = 0, movedX = 0, movedY = 0;
+  // Whether the events come from the user, not from a script's click().
+  var fromUser = true;
+  window.__celeris_modifiers = function (bits) { modifiers = bits; };
+
+  function pointInit(x, y, buttons, detail, bubbles, button, related) {
+    var clientX = inPage(x) - window.scrollX, clientY = inPage(y) - window.scrollY;
+    return {
+      bubbles: bubbles, cancelable: bubbles, composed: bubbles,
+      clientX: clientX, clientY: clientY, pageX: inPage(x), pageY: inPage(y), screenX: clientX, screenY: clientY,
+      movementX: movedX, movementY: movedY,
+      altKey: (modifiers & 1) !== 0, ctrlKey: (modifiers & 2) !== 0, metaKey: (modifiers & 4) !== 0, shiftKey: (modifiers & 8) !== 0,
+      button: button || 0, buttons: buttons, detail: detail, view: window, relatedTarget: related || null,
+    };
+  }
+
+  function send(event, target) {
+    if (fromUser) Object.defineProperty(event, 'isTrusted', { value: true });
     target.dispatchEvent(event);
     return event;
   }
 
-  function mouseEvent(type, target, x, y, buttons, detail, bubbles, button) {
-    var event = new MouseEvent(type, {
-      bubbles: bubbles, cancelable: bubbles,
-      clientX: inPage(x) - window.scrollX, clientY: inPage(y) - window.scrollY, pageX: inPage(x), pageY: inPage(y),
-      screenX: inPage(x) - window.scrollX, screenY: inPage(y) - window.scrollY,
-      button: button || 0, buttons: buttons, detail: detail, view: window,
+  function pointerEvent(type, target, x, y, buttons, detail, bubbles, button, related) {
+    var init = pointInit(x, y, buttons, 0, bubbles, button, related);
+    init.pointerId = 1;
+    init.pointerType = 'mouse';
+    init.isPrimary = true;
+    init.pressure = buttons ? 0.5 : 0;
+    init.width = init.height = 1;
+    if (type === 'pointermove' && !button) init.button = -1;
+    return send(new PointerEvent(type, init), target);
+  }
+
+  function mouseEvent(type, target, x, y, buttons, detail, bubbles, button, related) {
+    return send(new MouseEvent(type, pointInit(x, y, buttons, detail, bubbles, button, related)), target);
+  }
+
+  // Pointer capture: while an element holds it, the pointer's events go to that element.
+  // `capturing` is what the page asked for; it takes effect at the next pointer event.
+  var captured = null;
+  var capturing = null;
+  function settleCapture(x, y) {
+    if (capturing && !capturing.isConnected) capturing = null;
+    if (captured === capturing) return;
+    var old = captured;
+    captured = capturing;
+    if (old) pointerEvent('lostpointercapture', old, x, y, held, 0, true);
+    if (captured) pointerEvent('gotpointercapture', captured, x, y, held, 0, true);
+  }
+  window.Element.prototype.setPointerCapture = function (id) {
+    if (id !== 1) throw new DOMException('No active pointer with the given id is found.', 'NotFoundError');
+    if (held) capturing = this;
+  };
+  window.Element.prototype.releasePointerCapture = function (id) {
+    if (id !== 1) throw new DOMException('No active pointer with the given id is found.', 'NotFoundError');
+    if (capturing === this) capturing = null;
+  };
+  window.Element.prototype.hasPointerCapture = function (id) { return id === 1 && capturing === this; };
+
+  // Sets a control's state as the user does, past a property a page put on the element itself:
+  // frameworks watch for script's own writes that way.
+  function nativeSet(element, name, value) {
+    for (var proto = Object.getPrototypeOf(element); proto; proto = Object.getPrototypeOf(proto)) {
+      var property = Object.getOwnPropertyDescriptor(proto, name);
+      if (!property) continue;
+      if (property.set) { property.set.call(element, value); return; }
+      break;
+    }
+    element[name] = value;
+  }
+
+  // The nearest element at or above `element` that does something when clicked.
+  function activatable(element) {
+    for (var node = element; node && node.nodeType === 1; node = node.parentNode) {
+      var tag = node.tagName;
+      if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'LABEL' || tag === 'SUMMARY') return node;
+      if (tag === 'A' && node.hasAttribute('href')) return node;
+    }
+    return null;
+  }
+  // Whether a press on `element` meets a disabled control, itself or the button it is inside.
+  function meetsDisabled(element) {
+    var control = activatable(element);
+    return isDisabled(element) || (!!control && isDisabled(control));
+  }
+
+  function radiosOf(radio) {
+    var name = radio.getAttribute('name');
+    if (!name) return [radio];
+    var form = radio.closest('form');
+    return Array.prototype.filter.call((form || document).querySelectorAll('input'), function (other) {
+      return other.type === 'radio' && other.getAttribute('name') === name && other.closest('form') === form;
     });
-    target.dispatchEvent(event);
+  }
+
+  // Sends a click made by `dispatch` and does what the clicked control does by itself. A checkbox
+  // or radio changes before its click is heard, and changes back when the click is prevented.
+  function clickOn(target, dispatch) {
+    var control = activatable(target);
+    var kind = control && control.tagName === 'INPUT' ? control.type : '';
+    var restore = null;
+    if (kind === 'checkbox') {
+      var was = control.checked;
+      nativeSet(control, 'checked', !was);
+      restore = function () { nativeSet(control, 'checked', was); };
+    } else if (kind === 'radio' && !control.checked) {
+      var group = radiosOf(control);
+      var before = group.filter(function (radio) { return radio.checked; });
+      group.forEach(function (radio) { nativeSet(radio, 'checked', radio === control); });
+      restore = function () {
+        nativeSet(control, 'checked', false);
+        before.forEach(function (radio) { nativeSet(radio, 'checked', true); });
+      };
+    }
+    var event = dispatch();
+    if (event.defaultPrevented) {
+      if (restore) restore();
+      return event;
+    }
+    if (restore) {
+      if (control.isConnected) {
+        control.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        control.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    } else if (control && control.type === 'reset' && (kind || control.tagName === 'BUTTON')) {
+      if (control.form) control.form.reset();
+    } else if (control && control.tagName === 'SUMMARY') {
+      var details = control.parentNode;
+      if (details && details.tagName === 'DETAILS') {
+        if (details.hasAttribute('open')) details.removeAttribute('open'); else details.setAttribute('open', '');
+        details.dispatchEvent(new Event('toggle'));
+      }
+    }
     return event;
+  }
+
+  // The host clicks `node` for a key or a label; __celeris_click_prevented tells how it went.
+  window.__celeris_activate = function (node) {
+    __celeris_click_prevented = false;
+    var target = document.__celeris_wrap(node);
+    if (!target || isDisabled(target)) { __celeris_click_prevented = true; return; }
+    if (target.tagName === 'INPUT' && focused !== target && isFocusable(target)) setFocus(target);
+    __celeris_click_prevented = clickOn(target, function () { return mouseEvent('click', target, 0, 0, 0, 0, true); }).defaultPrevented;
+  };
+  // The submit event of `form`, sent for `submitter`; __celeris_submit_prevented tells how it went.
+  window.__celeris_submit_event = function (form, submitter) {
+    __celeris_submit_prevented = false;
+    var target = document.__celeris_wrap(form);
+    if (target) __celeris_submit_prevented = submitEvent(target, document.__celeris_wrap(submitter)).defaultPrevented;
+  };
+  function submitEvent(form, submitter) {
+    var button = submitter && submitter !== form && (submitter.tagName === 'BUTTON' || /^(submit|image)$/.test(submitter.type)) ? submitter : null;
+    var event = new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: button });
+    form.dispatchEvent(event);
+    return event;
+  }
+
+  // <input type=range>: the value is where the pointer is along the track, on the nearest step.
+  var slider = null;
+  function isRange(element) { return element.tagName === 'INPUT' && element.type === 'range'; }
+  function rangeLimits(element) {
+    var number = function (name, fallback) {
+      var value = parseFloat(element.getAttribute(name));
+      return isNaN(value) ? fallback : value;
+    };
+    var min = number('min', 0);
+    var step = element.getAttribute('step') === 'any' ? 0 : number('step', 1);
+    return { min: min, max: Math.max(min, number('max', 100)), step: step < 0 ? 1 : step };
+  }
+  function rangeValue(element) {
+    var limits = rangeLimits(element);
+    var value = parseFloat(element.value);
+    return isNaN(value) ? (limits.min + limits.max) / 2 : value;
+  }
+  function setRange(element, value) {
+    var limits = rangeLimits(element);
+    if (limits.step) {
+      value = limits.min + Math.round((value - limits.min) / limits.step) * limits.step;
+      if (value > limits.max + 1e-9) value -= limits.step;
+      var decimals = Math.max((String(limits.step).split('.')[1] || '').length, (String(limits.min).split('.')[1] || '').length);
+      value = parseFloat(value.toFixed(decimals));
+    }
+    value = Math.max(limits.min, Math.min(limits.max, value));
+    if (String(value) === String(element.value)) return false;
+    nativeSet(element, 'value', String(value));
+    element.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    return true;
+  }
+  function slideTo(element, x) {
+    var box = element.getBoundingClientRect();
+    var thumb = Math.min(16, box.height);
+    var limits = rangeLimits(element);
+    var along = (inPage(x) - window.scrollX - box.left - thumb / 2) / Math.max(1, box.width - thumb);
+    setRange(element, limits.min + Math.max(0, Math.min(1, along)) * (limits.max - limits.min));
+  }
+
+  // Drag and drop. A press on a link, a picture or a draggable element may become a drag of it.
+  var DATA_TYPES = { text: 'text/plain', url: 'text/uri-list' };
+  function dataType(format) {
+    var type = String(format).toLowerCase();
+    return DATA_TYPES[type] || type;
+  }
+  function DataTransfer() {
+    Object.defineProperty(this, '__data', { value: {} });
+    this.dropEffect = 'none';
+    this.effectAllowed = 'uninitialized';
+    this.files = [];
+  }
+  DataTransfer.prototype.getData = function (format) {
+    var value = this.__data[dataType(format)];
+    return value === undefined ? '' : value;
+  };
+  DataTransfer.prototype.setData = function (format, value) { this.__data[dataType(format)] = String(value); };
+  DataTransfer.prototype.clearData = function (format) {
+    var data = this.__data;
+    if (format !== undefined) delete data[dataType(format)];
+    else Object.keys(data).forEach(function (type) { delete data[type]; });
+  };
+  DataTransfer.prototype.setDragImage = function () {};
+  Object.defineProperty(DataTransfer.prototype, 'types', { configurable: true, enumerable: true, get: function () { return Object.keys(this.__data); } });
+  Object.defineProperty(DataTransfer.prototype, 'items', {
+    configurable: true, enumerable: true,
+    get: function () {
+      var transfer = this;
+      var items = this.types.map(function (type) {
+        return {
+          kind: 'string', type: type, getAsFile: function () { return null; },
+          getAsString: function (callback) { var text = transfer.getData(type); setTimeout(function () { callback(text); }, 0); }
+        };
+      });
+      Object.defineProperty(items, 'add', { value: function (value, type) { transfer.setData(type, value); } });
+      return items;
+    }
+  });
+  window.DataTransfer = DataTransfer;
+
+  var dragItem = null;
+  function dragSourceOf(element) {
+    for (var node = element; node && node.nodeType === 1; node = node.parentNode) {
+      var attribute = node.getAttribute('draggable');
+      if (attribute === 'true') return node;
+      if (attribute !== 'false' && (node.tagName === 'IMG' || (node.tagName === 'A' && node.hasAttribute('href')))) return node;
+    }
+    return null;
+  }
+  function dragEvent(type, target, x, y, related) {
+    var event = new DragEvent(type, pointInit(x, y, held, 0, true, 0, related));
+    event.dataTransfer = dragItem.data;
+    return send(event, target);
+  }
+  // Moves a drag on. False while the press is not one yet, or when the page refused it.
+  function moveDrag(node, x, y) {
+    var item = dragItem;
+    if (!item.started) {
+      if (Math.hypot(inPage(x - item.x), inPage(y - item.y)) < 4) return false;
+      item.data = new DataTransfer();
+      var link = item.source.tagName === 'A' ? item.source.href : item.source.tagName === 'IMG' ? item.source.src : '';
+      if (link) {
+        item.data.setData('text/uri-list', link);
+        item.data.setData('text/plain', link);
+      }
+      var begun = dragEvent('dragstart', item.source, item.x, item.y);
+      if (begun.defaultPrevented || !item.source.isConnected) {
+        dragItem = null;
+        return false;
+      }
+      item.started = true;
+      pointerEvent('pointercancel', captured || item.source, x, y, 0, 0, true);
+      capturing = null;
+      settleCapture(x, y);
+      pressed = null;
+      publish();
+    }
+    dragEvent('drag', item.source, x, y);
+    var over = node ? document.__celeris_wrap(node) : null;
+    if (over !== item.over) {
+      var left = item.over;
+      item.over = over;
+      if (over) dragEvent('dragenter', over, x, y, left);
+      if (left) dragEvent('dragleave', left, x, y, over);
+    }
+    item.data.dropEffect = 'none';
+    item.allowed = !!over && dragEvent('dragover', over, x, y).defaultPrevented;
+    if (item.allowed && item.data.dropEffect === 'none') item.data.dropEffect = /^(link|move)$/.test(item.data.effectAllowed) ? item.data.effectAllowed : 'copy';
+    return true;
+  }
+  function endDrag(x, y) {
+    var item = dragItem;
+    if (item.over) dragEvent(item.allowed ? 'drop' : 'dragleave', item.over, x, y);
+    if (!item.over || !item.allowed) item.data.dropEffect = 'none';
+    dragEvent('dragend', item.source, x, y);
+    dragItem = null;
   }
 
   // The press: :active applies, pointerdown and mousedown fire, and focus moves unless
   // mousedown is prevented. __celeris_pointer_prevented reports it. The release (below) sends
   // the click when it lands on the press's element or a related one.
   var pressTarget = null;
+  // The page prevented the press's pointerdown, so no mouse events follow until the release.
+  var quietMouse = false;
+  window.__celeris_pointer_holds = false;
 
-  window.__celeris_pointer_down = function (node, x, y, button) {
+  window.__celeris_pointer_down = function (node, x, y, button, clicks) {
     __celeris_pointer_prevented = false;
+    __celeris_pointer_holds = false;
     pressTarget = null;
-    var target = node ? document.__celeris_wrap(node) : null;
-    if (!target || isDisabled(target)) return;
     var b = button | 0;
+    var first = held === 0;
+    held |= buttonBit(b);
+    clickCount = clicks || 1;
+    movedX = movedY = 0;
+    lastX = x;
+    lastY = y;
+    if (first) { dragItem = null; slider = null; quietMouse = false; }
+    var target = node ? document.__celeris_wrap(node) : null;
+    if (!target || meetsDisabled(target)) return;
     pressTarget = target;
     pressed = target;
     keyboardFocus = false;
     publish();
-    pointerEvent('pointerdown', target, x, y, buttonBit(b), 1, true, b);
-    var pressedMouse = mouseEvent('mousedown', target, x, y, buttonBit(b), 1, true, b);
-    __celeris_pointer_prevented = pressedMouse.defaultPrevented;
-    if (!pressedMouse.defaultPrevented) setFocus(focusTargetOf(target));
+    var down = pointerEvent(first ? 'pointerdown' : 'pointermove', target, x, y, held, 0, true, b);
+    if (first) quietMouse = down.defaultPrevented;
+    __celeris_pointer_prevented = quietMouse || mouseEvent('mousedown', target, x, y, held, clickCount, true, b).defaultPrevented;
+    if (__celeris_pointer_prevented) return;
+    setFocus(focusTargetOf(target));
+    if (b !== 0) return;
+    if (isRange(target)) {
+      slider = { element: target, value: target.value };
+      slideTo(target, x);
+    } else {
+      var source = dragSourceOf(target);
+      if (source) dragItem = { source: source, x: x, y: y, started: false, over: null, allowed: false, data: null };
+    }
+    // The drag that may follow moves a thing, so it selects no text.
+    __celeris_pointer_holds = slider !== null || dragItem !== null;
   };
 
   // The release: :active ends, pointerup and mouseup fire on the element under the pointer, and
@@ -161,49 +459,70 @@
     __celeris_click_navigate = '';
     __celeris_click_target = 0;
     __celeris_click_open = '';
+    var b = button | 0;
+    held &= ~buttonBit(b);
+    movedX = movedY = 0;
+    // Let go where the page cannot see: it was last at the last move.
+    if (!node && x < 0 && y < 0) { x = lastX; y = lastY; }
     var start = pressTarget;
     pressTarget = null;
-    var target = node ? document.__celeris_wrap(node) : null;
     pressed = null;
+    if (b === 0 && dragItem) {
+      var dragged = dragItem.started;
+      if (dragged) endDrag(x, y);
+      dragItem = null;
+      if (dragged) { publish(); return; }
+    }
     publish();
-    if (!target) return;
-    var b = button | 0;
-    pointerEvent('pointerup', target, x, y, 0, 1, true, b);
-    mouseEvent('mouseup', target, x, y, 0, 1, true, b);
-    var clickTarget = start ? commonAncestor(start, target) : null;
-    if (!clickTarget || isDisabled(clickTarget)) return;
+    settleCapture(x, y);
+    var target = captured || (node ? document.__celeris_wrap(node) : start ? document.documentElement : null);
+    var holder = captured;
+    var quiet = quietMouse;
+    if (target && !meetsDisabled(target)) {
+      pointerEvent(held ? 'pointermove' : 'pointerup', target, x, y, held, 0, true, b);
+      if (!quiet) mouseEvent('mouseup', target, x, y, held, clickCount, true, b);
+    }
+    if (!held) {
+      quietMouse = false;
+      capturing = null;
+      settleCapture(x, y);
+    }
+    if (b === 0 && slider) {
+      var slid = slider;
+      slider = null;
+      if (slid.element.value !== slid.value) slid.element.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    var clickTarget = start && target && (holder || (node ? commonAncestor(start, target) : null));
+    if (!clickTarget || meetsDisabled(clickTarget)) return;
     // Only the primary button clicks; the others send auxclick, which has no default action.
     if (b !== 0) {
-      mouseEvent('auxclick', clickTarget, x, y, 0, 1, true, b);
+      mouseEvent('auxclick', clickTarget, x, y, held, clickCount, true, b);
       return;
     }
-    var click = mouseEvent('click', clickTarget, x, y, 0, 1, true, 0);
+    var click = clickOn(clickTarget, function () { return mouseEvent('click', clickTarget, x, y, held, clickCount, true, 0); });
     __celeris_click_prevented = click.defaultPrevented;
-    if (click.defaultPrevented) return;
-    __celeris_click_target = idOf(clickTarget);
-    var link = linkOf(clickTarget);
-    if (link) {
-      var href = new URL(link.getAttribute('href'), document.baseURI).href;
-      if (opensNewTab(link.getAttribute('target'))) __celeris_click_open = href;
-      else __celeris_click_navigate = href;
+    if (!click.defaultPrevented) {
+      __celeris_click_target = idOf(clickTarget);
+      var link = linkOf(clickTarget);
+      if (link && activatable(clickTarget) === link) {
+        var href = new URL(link.getAttribute('href'), document.baseURI).href;
+        if (opensNewTab(link.getAttribute('target'))) __celeris_click_open = href;
+        else __celeris_click_navigate = href;
+      }
     }
+    if (clickCount % 2 === 0) mouseEvent('dblclick', clickTarget, x, y, held, clickCount, true, 0);
   };
 
   // Clipboard requests the host reads back after a key: { kind: 'copy' | 'cut' | 'paste', text }.
   window.__celeris_clipboard_kind = '';
   window.__celeris_clipboard_text = '';
   function clipboardEvent(type, target, text) {
-    var data = {};
-    var transfer = {
-      getData: function (format) { var key = String(format).toLowerCase(); return data[key] === undefined ? '' : data[key]; },
-      setData: function (format, value) { data[String(format).toLowerCase()] = String(value); },
-      clearData: function () { data = {}; },
-      get types() { return Object.keys(data); }
-    };
+    var transfer = new DataTransfer();
     var event = new Event(type, { bubbles: true, cancelable: true });
     event.clipboardData = transfer;
     target.dispatchEvent(event);
-    return { prevented: event.defaultPrevented, text: data['text/plain'] };
+    var set = transfer.types.indexOf('text/plain') >= 0;
+    return { prevented: event.defaultPrevented, text: set ? transfer.getData('text/plain') : undefined };
   }
   // Moves the caret (or the focus of a selection) by a key: arrows, Home and End; with Shift it extends.
   function moveCaretByKey(target, key, extend) {
@@ -274,7 +593,7 @@
   function editingKey(target, key, mods, type) {
     var shift = (mods & 8) !== 0;
     var ctrl = (mods & 6) !== 0;
-    if (type !== 'keydown') return false;
+    if (type !== 'keydown' || isRange(target)) return false;
     if (ctrl && (key === 'a' || key === 'A')) {
       var host = isFieldElement(target) || isTextField(target) ? target : (document.body || target);
       selectAllIn(host);
@@ -460,6 +779,11 @@
       publishSelection();
       return;
     }
+    // Shift extends the selection there is to the press.
+    if ((modifiers & 8) !== 0 && caretAnchor && clicks < 2) {
+      window.__celeris_extend_selection(node, offset);
+      return;
+    }
     caretAnchor = { node: target, offset: offset };
     if (isFieldElement(target)) {
       var value = valueOf(target);
@@ -476,6 +800,11 @@
       window.__celeris_caret(target, offset);
     }
     publishSelection();
+  };
+  // Where a drag that began beside the text selects from.
+  window.__celeris_anchor = function (node, offset) {
+    var target = node ? document.__celeris_wrap(node) : null;
+    if (!caretAnchor && target) caretAnchor = { node: target, offset: offset };
   };
   window.__celeris_extend_selection = function (node, offset) {
     var target = node ? document.__celeris_wrap(node) : null;
@@ -504,7 +833,7 @@
 
   // A press and release on one element: the convenience for a plain click.
   window.__celeris_click = function (node, x, y) {
-    window.__celeris_pointer_down(node, x, y, 0);
+    window.__celeris_pointer_down(node, x, y, 0, 1);
     window.__celeris_pointer_up(node, x, y, 0);
   };
 
@@ -532,38 +861,48 @@
   }
 
   window.__celeris_pointer_move = function (node, x, y) {
-    var target = node ? document.__celeris_wrap(node) : null;
+    if (x >= 0 || y >= 0 || held) {
+      movedX = inPage(x - lastX);
+      movedY = inPage(y - lastY);
+      lastX = x;
+      lastY = y;
+    }
+    if (dragItem && moveDrag(node, x, y)) return;
+    settleCapture(x, y);
+    // With a button held the page hears of the pointer outside it too.
+    var target = captured || (node ? document.__celeris_wrap(node) : held ? document.documentElement : null);
     if (target !== hovered) {
       var previous = hovered;
       var before = chainOf(previous);
       var after = chainOf(target);
       if (previous) {
-        pointerEvent('pointerout', previous, x, y, 0, 0, true);
-        mouseEvent('mouseout', previous, x, y, 0, 0, true);
+        pointerEvent('pointerout', previous, x, y, held, 0, true, 0, target);
+        if (!quietMouse) mouseEvent('mouseout', previous, x, y, held, 0, true, 0, target);
       }
       before.forEach(function (element) {
         if (after.indexOf(element) < 0) {
-          pointerEvent('pointerleave', element, x, y, 0, 0, false);
-          mouseEvent('mouseleave', element, x, y, 0, 0, false);
+          pointerEvent('pointerleave', element, x, y, held, 0, false, 0, target);
+          if (!quietMouse) mouseEvent('mouseleave', element, x, y, held, 0, false, 0, target);
         }
       });
       hovered = target;
       if (target) {
-        pointerEvent('pointerover', target, x, y, 0, 0, true);
-        mouseEvent('mouseover', target, x, y, 0, 0, true);
+        pointerEvent('pointerover', target, x, y, held, 0, true, 0, previous);
+        if (!quietMouse) mouseEvent('mouseover', target, x, y, held, 0, true, 0, previous);
         after.slice().reverse().forEach(function (element) {
           if (before.indexOf(element) < 0) {
-            pointerEvent('pointerenter', element, x, y, 0, 0, false);
-            mouseEvent('mouseenter', element, x, y, 0, 0, false);
+            pointerEvent('pointerenter', element, x, y, held, 0, false, 0, previous);
+            if (!quietMouse) mouseEvent('mouseenter', element, x, y, held, 0, false, 0, previous);
           }
         });
       }
       publish();
     }
     if (target) {
-      pointerEvent('pointermove', target, x, y, 0, 0, true);
-      mouseEvent('mousemove', target, x, y, 0, 0, true);
+      pointerEvent('pointermove', target, x, y, held, 0, true);
+      if (!quietMouse) mouseEvent('mousemove', target, x, y, held, 0, true);
     }
+    if (slider) slideTo(slider.element, x);
   };
 
   window.__celeris_wheel = function (node, x, y, dx, dy) {
@@ -603,12 +942,12 @@
     var element = document.__celeris_wrap(node);
     if (element && element.focus) element.focus();
   };
-  elementProto.requestSubmit = function () {
+  elementProto.requestSubmit = function (submitter) {
     if (this.tagName !== 'FORM') throw new TypeError('requestSubmit is only defined on form elements');
     if (!this.hasAttribute('novalidate') && !this.checkValidity()) return;
-    var event = new Event('submit', { bubbles: true, cancelable: true });
-    this.dispatchEvent(event);
-    if (!event.defaultPrevented) window.__celeris_form_request = idOf(this);
+    if (submitEvent(this, submitter).defaultPrevented) return;
+    window.__celeris_form_request = idOf(this);
+    window.__celeris_form_submitter = idOf(submitter || this);
   };
   // form.elements: the form's listed controls, with namedItem() by name or id.
   Object.defineProperty(elementProto, 'elements', {
@@ -628,7 +967,7 @@
     }
   });
   elementProto.submit = function () {
-    if (this.tagName === 'FORM') window.__celeris_form_request = idOf(this);
+    if (this.tagName === 'FORM') window.__celeris_form_request = window.__celeris_form_submitter = idOf(this);
   };
 
   // Constraint validation. A form's controls are checked with the host's rules (required,
@@ -674,19 +1013,35 @@
     }
   });
 
-  // element.click(): a click event on the element. Its activation behavior (following a
-  // link, toggling a checkbox) is not run from script yet.
-  // element.click(): a click event, and a link the element is in follows its href (or opens a tab)
-  // unless the click was prevented, as a click from the pointer does.
+  // element.click(): a click event, then what a click from the pointer does: a link is followed, a
+  // submit button submits, a label clicks its control. Nothing of that when the click was prevented.
   elementProto.click = function () {
-    if (isDisabled(this)) return;
-    var event = mouseEvent('click', this, 0, 0, 0, 1, true);
+    if (isDisabled(this) || this.__celerisClicking) return;
+    var target = this;
+    var event;
+    var user = fromUser;
+    fromUser = false;
+    this.__celerisClicking = true;
+    try {
+      event = clickOn(this, function () { return mouseEvent('click', target, 0, 0, 0, 0, true); });
+    } finally {
+      this.__celerisClicking = false;
+      fromUser = user;
+    }
     if (event.defaultPrevented) return;
-    var link = linkOf(this);
-    if (!link) return;
-    var href = new URL(link.getAttribute('href'), document.baseURI).href;
-    if (opensNewTab(link.getAttribute('target'))) __celeris_open_tab(href, false);
-    else __celeris_navigate(href, false);
+    var control = activatable(this);
+    if (!control || isDisabled(control)) return;
+    if (control.tagName === 'A') {
+      var href = new URL(control.getAttribute('href'), document.baseURI).href;
+      if (opensNewTab(control.getAttribute('target'))) __celeris_open_tab(href, false);
+      else __celeris_navigate(href, false);
+    } else if (control.tagName === 'LABEL') {
+      var named = control.getAttribute('for');
+      var labelled = named === null ? control.querySelector('button,input,select,textarea') : document.getElementById(named);
+      if (labelled && labelled !== this) labelled.click();
+    } else if (control.tagName === 'BUTTON' ? !/^(button|reset)$/i.test(control.getAttribute('type') || '') : /^(submit|image)$/.test(control.type)) {
+      if (control.form) control.form.requestSubmit(control);
+    }
   };
   elementProto.blur = function () {
     if (focused === this) setFocus(null);
@@ -726,7 +1081,7 @@
   }
 
   function setValue(element, value) {
-    if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') element.value = value;
+    if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') nativeSet(element, 'value', value);
     else element.textContent = value;
   }
 
@@ -992,6 +1347,13 @@
         else if (tag === 'INPUT' && isTextField(target)) __celeris_key_submit = idOf(target);
         else if (tag === 'TEXTAREA') insertText(target, '\n', 'insertLineBreak');
         else if (isTextField(target)) insertParagraph(target);
+      } else if (isRange(target) && /^(Arrow|Home|End|Page)/.test(key)) {
+        var limits = rangeLimits(target);
+        var step = (limits.step || (limits.max - limits.min) / 100) * (key.indexOf('Page') === 0 ? 10 : 1);
+        var up = key === 'ArrowRight' || key === 'ArrowUp' || key === 'PageUp';
+        var next2 = key === 'Home' ? limits.min : key === 'End' ? limits.max : rangeValue(target) + (up ? step : -step);
+        __celeris_key_prevented = true;
+        if (setRange(target, next2)) target.dispatchEvent(new Event('change', { bubbles: true }));
       } else if ((key === 'ArrowDown' || key === 'ArrowUp') && tag === 'SELECT') {
         var options = Array.prototype.slice.call(target.querySelectorAll('option'));
         var current = 0;

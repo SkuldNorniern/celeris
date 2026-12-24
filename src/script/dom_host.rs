@@ -108,6 +108,8 @@ const STYLE_SET: u32 = 6000;
 const NODE_ID: u32 = 7000;
 /// `document.__celeris_wrap(node)`: the wrapper object of a node, for pointer events.
 const WRAP_NODE: u32 = 7001;
+/// `document.__celerisNodeAt(x, y)`: the element painted at a point of the page (window pixels).
+const NODE_AT: u32 = 7031;
 /// `element.__celerisDeclared(property)`: its computed value, unless that is the initial one.
 const DECLARED: u32 = 7002;
 /// `element.__celerisIsInvalid()`: whether the element fails a form constraint.
@@ -561,6 +563,7 @@ impl DocumentHost {
         let document = heap.alloc_object();
         methods(heap, document, &[
             (WRAP_NODE, "__celeris_wrap", 1),
+            (NODE_AT, "__celerisNodeAt", 2),
             (SET_ADOPTED_CSS, "__celerisSetAdoptedCss", 1),
             (PARSE_CSS, "__celerisParseCss", 1),
             (SCROLL_POS, "__celerisScroll", 3),
@@ -1004,6 +1007,15 @@ impl DocumentHost {
             NODE_TYPE => Ok(Value::Int(9)),
             NODE_NAME => Ok(Value::String(JsStr::from("#document".to_string()))),
             IS_CONNECTED => Ok(Value::Bool(true)),
+            NODE_AT => {
+                let coordinate = |i: usize| match args.get(i) {
+                    Some(Value::Int(n)) => *n as f32,
+                    Some(Value::Number(n)) => *n as f32,
+                    _ => 0.0,
+                };
+                let node = self.layout.as_ref().and_then(|layout| layout.hit_test((coordinate(0), coordinate(1))));
+                Ok(self.wrap(node, heap))
+            }
             WRAP_NODE => {
                 let node = match args.first() {
                     Some(Value::Int(n)) if *n >= 0 => Some(*n as usize),

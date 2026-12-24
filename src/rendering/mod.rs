@@ -945,6 +945,17 @@ impl LayoutService {
         self.current.borrow().as_ref().and_then(|list| list.node_at(point))
     }
 
+    /// Where `node` takes clicks in the list last painted.
+    pub fn painted_region(&self, node: usize) -> Option<HitRegion> {
+        self.current.borrow().as_ref()?.hits.iter().find(|h| h.node == node).copied()
+    }
+
+    /// The text position nearest `point`, however far from the text it is.
+    pub fn nearest_text(&self, point: (f32, f32)) -> Option<(usize, usize)> {
+        let unselectable = self.unselectable.borrow();
+        self.current.borrow().as_ref()?.text_near(point, f32::INFINITY, |node| !unselectable.contains(&node))
+    }
+
     /// The background of the page last painted.
     pub fn painted_canvas(&self) -> Option<Color> {
         self.current.borrow().as_ref().and_then(|list| list.canvas)
@@ -1338,6 +1349,15 @@ impl DisplayList {
         }
     }
 
+    /// The items moved up by `y`, for a document scrolled inside the page that shows it.
+    pub(crate) fn scrolled(mut self, y: f32) -> Self {
+        if y != 0.0 {
+            self.items.insert(0, DisplayItem::PushTransform { matrix: [1.0, 0.0, 0.0, 1.0, 0.0, -y] });
+            self.items.push(DisplayItem::PopTransform);
+        }
+        self
+    }
+
     /// The same list with every position, size and font scaled by `factor`.
     pub fn scaled(&self, factor: f32) -> Self {
         let s = |v: &mut f32| *v *= factor;
@@ -1447,6 +1467,12 @@ impl DisplayList {
     /// The text position under `point` (page content coordinates): the DOM node and the character
     /// offset in its text, the nearest boundary of the run on that line. `None` when no text is there.
     pub fn text_offset_at(&self, point: (f32, f32)) -> Option<(usize, usize)> {
+        self.text_near(point, 0.5, |_| true)
+    }
+
+    /// The text position nearest `point` in a line at most `reach` line heights above or below it,
+    /// of the nodes that `counts` accepts.
+    fn text_near(&self, point: (f32, f32), reach: f32, counts: impl Fn(usize) -> bool) -> Option<(usize, usize)> {
         // The run whose line holds the point (in the run's own space, under its transform), then the
         // nearest boundary within it. Between two lines, or a little above or below one, the nearest
         // line counts.
@@ -1454,7 +1480,7 @@ impl DisplayList {
         for (i, run) in self.text_runs.iter().enumerate() {
             let Some((px, py)) = Self::to_layout(point, self.run_transforms.get(i).copied().flatten()) else { continue };
             let above = (run.y - py).max(py - (run.y + run.height)).max(0.0);
-            if above > run.height * 0.5 {
+            if above > run.height * reach || !counts(run.node) {
                 continue;
             }
             let left = run.x;

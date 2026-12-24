@@ -178,6 +178,7 @@ impl Browser {
             requests: Vec::new(),
             layout: Rc::clone(&loading.layout),
             child_frames: std::collections::HashMap::new(),
+            frame_links: Vec::new(),
         });
     }
 }

@@ -2212,6 +2212,10 @@
   (function () {
     function box(element) { return element.getBoundingClientRect(); }
     document.elementFromPoint = function (x, y) {
+      var scale = window.devicePixelRatio || 1;
+      if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) return null;
+      var hit = document.__celerisNodeAt((x + window.scrollX) * scale, (y + window.scrollY) * scale);
+      if (hit) return hit;
       var all = document.querySelectorAll('*');
       for (var i = all.length - 1; i >= 0; i--) {
         var b = box(all[i]);
@@ -2433,7 +2437,7 @@
     ['ResizeObserverEntry', null], ['Range', null], ['Selection', null], ['MediaQueryList', 'EventTarget'],
     ['Navigator', null], ['Location', null], ['Crypto', null], ['SubtleCrypto', null],
     ['DOMRect', null], ['DOMRectReadOnly', null], ['DOMMatrix', null], ['DOMParser', null], ['XMLSerializer', null],
-    ['EventSource', 'EventTarget'], ['PromiseRejectionEvent', 'Event'], ['DragEvent', 'MouseEvent'],
+    ['EventSource', 'EventTarget'], ['PromiseRejectionEvent', 'Event'],
     ['ClipboardEvent', 'Event'], ['Touch', null], ['Gamepad', null], ['TrustedHTML', null], ['ElementInternals', null],
     ['Path2D', null], ['OffscreenCanvas', 'EventTarget'], ['ImageBitmap', null], ['AudioContext', 'EventTarget'],
     ['MediaSource', 'EventTarget'], ['MediaStream', 'EventTarget'], ['RTCPeerConnection', 'EventTarget'],
@@ -2572,15 +2576,56 @@
   define(window, 'Window', Window);
   ['UIEvent', 'MouseEvent', 'KeyboardEvent', 'FocusEvent', 'InputEvent', 'PointerEvent', 'TouchEvent',
     'WheelEvent', 'CompositionEvent', 'ErrorEvent', 'MessageEvent', 'PopStateEvent', 'HashChangeEvent', 'StorageEvent',
-    'ProgressEvent', 'AnimationEvent', 'TransitionEvent', 'SubmitEvent', 'PageTransitionEvent'].forEach(function (name) {
+    'ProgressEvent', 'AnimationEvent', 'TransitionEvent', 'SubmitEvent', 'PageTransitionEvent', 'DragEvent'].forEach(function (name) {
+    var parents = { MouseEvent: 'UIEvent', KeyboardEvent: 'UIEvent', FocusEvent: 'UIEvent', InputEvent: 'UIEvent', TouchEvent: 'UIEvent',
+      CompositionEvent: 'UIEvent', PointerEvent: 'MouseEvent', WheelEvent: 'MouseEvent', DragEvent: 'MouseEvent' };
+    var Parent = window[parents[name]] || Event;
     var Sub = function (type, init) {
       Event.call(this, type, init);
-      if (init) for (var key in init) if (!(key in this)) this[key] = init[key];
+      if (init) for (var key in init) if (!(key in Event.prototype) && !Object.prototype.hasOwnProperty.call(this, key)) this[key] = init[key];
     };
-    Sub.prototype = Object.create(Event.prototype);
+    Sub.prototype = Object.create(Parent.prototype);
     Sub.prototype.constructor = Sub;
     define(window, name, Sub);
   });
+  // What an event has when its creator did not say.
+  (function () {
+    var shared = {
+      UIEvent: { view: null, detail: 0 },
+      MouseEvent: { clientX: 0, clientY: 0, screenX: 0, screenY: 0, movementX: 0, movementY: 0, button: 0, buttons: 0, relatedTarget: null,
+        altKey: false, ctrlKey: false, metaKey: false, shiftKey: false },
+      KeyboardEvent: { altKey: false, ctrlKey: false, metaKey: false, shiftKey: false, key: '', code: '', repeat: false, isComposing: false, location: 0, keyCode: 0, charCode: 0 },
+      PointerEvent: { pointerId: 0, pointerType: '', isPrimary: false, pressure: 0, width: 1, height: 1, tiltX: 0, tiltY: 0, twist: 0, tangentialPressure: 0 },
+      WheelEvent: { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0 },
+      FocusEvent: { relatedTarget: null },
+      SubmitEvent: { submitter: null }
+    };
+    Object.keys(shared).forEach(function (name) {
+      var proto = window[name] && window[name].prototype;
+      if (!proto) return;
+      Object.keys(shared[name]).forEach(function (key) {
+        Object.defineProperty(proto, key, { value: shared[name][key], writable: true, enumerable: true, configurable: true });
+      });
+    });
+    var mouse = window.MouseEvent.prototype;
+    var read = function (name, get) { Object.defineProperty(mouse, name, { configurable: true, enumerable: true, get: get, set: function () {} }); };
+    // From the padding edge of the target.
+    var within = function (event, side, start) {
+      var target = event.target;
+      if (!target || !target.getBoundingClientRect) return event[start];
+      return event[start] - target.getBoundingClientRect()[side] - (target[side === 'left' ? 'clientLeft' : 'clientTop'] || 0);
+    };
+    read('x', function () { return this.clientX; });
+    read('y', function () { return this.clientY; });
+    read('offsetX', function () { return within(this, 'left', 'clientX'); });
+    read('offsetY', function () { return within(this, 'top', 'clientY'); });
+    read('which', function () { return /move|over|out|enter|leave/.test(this.type) && !this.buttons ? 0 : this.button + 1; });
+    var modified = function (key) {
+      return key === 'Alt' ? this.altKey : key === 'Control' ? this.ctrlKey : key === 'Meta' ? this.metaKey : key === 'Shift' ? this.shiftKey : false;
+    };
+    mouse.getModifierState = modified;
+    window.KeyboardEvent.prototype.getModifierState = modified;
+  })();
 
   if (window.SVGSVGElement && SVGSVGElement.prototype) {
     SVGSVGElement.prototype.createSVGRect = function () { return { x: 0, y: 0, width: 0, height: 0 }; };

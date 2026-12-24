@@ -139,7 +139,7 @@ pub trait ScriptEngine {
 
     /// Presses the pointer on DOM node `node` at page point `(x, y)`: pointerdown and
     /// mousedown fire. Returns whether mousedown was prevented.
-    fn dispatch_pointer_down(&mut self, _node: u32, _x: f32, _y: f32, _button: u8) -> bool {
+    fn dispatch_pointer_down(&mut self, _node: u32, _x: f32, _y: f32, _button: u8, _clicks: u32) -> bool {
         false
     }
 
@@ -848,8 +848,8 @@ impl ScriptEngine for LioraEngine {
             pointer_outcome(&self.realm)
         }
 
-        fn dispatch_pointer_down(&mut self, node: u32, x: f32, y: f32, button: u8) -> bool {
-            if self.run_script(&format!("__celeris_pointer_down({node}, {x}, {y}, {button});"), "pointer down").is_err() {
+        fn dispatch_pointer_down(&mut self, node: u32, x: f32, y: f32, button: u8, clicks: u32) -> bool {
+            if self.run_script(&format!("__celeris_pointer_down({node}, {x}, {y}, {button}, {clicks});"), "pointer down").is_err() {
                 return false;
             }
             self.realm.get_global("__celeris_pointer_prevented") == Value::Bool(true)
