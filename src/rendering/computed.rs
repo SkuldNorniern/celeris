@@ -2049,6 +2049,7 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
         | "datalist" | "param" | "source" | "track" | "option" | "optgroup" | "area" | "map" => Display::None,
         "col" | "colgroup" => Display::None,
         "dialog" if node.get_attribute("open").is_none() => Display::None,
+        "dialog" => Display::Block,
         _ => Display::Inline,
     };
     if tag == "input" && node.get_attribute("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")) {
@@ -2089,6 +2090,22 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
             style.padding = [em(0.35), em(0.75), em(0.625), em(0.75)];
             style.border = [2.0; 4];
             style.border_color = [Color::new(192, 192, 192, 255); 4];
+        }
+        "dialog" => {
+            let modal = node.get_attribute("data-celeris-modal").is_some();
+            style.position = if modal { Position::Fixed } else { Position::Absolute };
+            style.inset = if modal { [Len::ZERO; 4] } else { [Len::Auto, Len::ZERO, Len::Auto, Len::ZERO] };
+            style.margin = [Len::Auto; 4];
+            style.padding = [em(1.0); 4];
+            style.border = [2.0; 4];
+            style.border_color = [Color::new(0, 0, 0, 255); 4];
+            style.background = Some(Color::new(255, 255, 255, 255));
+            style.color = Color::new(0, 0, 0, 255);
+            style.content_widths[0] = Some(ContentSize::Fit);
+            style.content_height = true;
+            if modal {
+                style.z_index = Some(i32::MAX);
+            }
         }
         "legend" => style.padding = [Len::ZERO, Len::px(2.0), Len::ZERO, Len::px(2.0)],
         "dd" => style.margin[3] = Len::px(40.0),

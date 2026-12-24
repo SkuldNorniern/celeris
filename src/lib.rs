@@ -1001,8 +1001,9 @@ impl Browser {
         let says = |own: &str, form: &str| button.and_then(|b| b.get_attribute(own)).or_else(|| form_node.get_attribute(form)).map(|v| v.trim().to_string());
         let method = says("formmethod", "method").unwrap_or_default().to_ascii_lowercase();
         if method == "dialog" {
-            log::warn!(target: "browser", "form method dialog is not supported yet");
-            return false;
+            drop(root);
+            self.script.run_host_call(&format!("__celeris_close_dialog({form}, {submitter});"));
+            return true;
         }
         let action = says("formaction", "action").filter(|a| !a.is_empty()).unwrap_or_else(|| page.url.clone());
         let Ok(mut url) = url::Url::parse_with_base(&action, url::Url::parse(&page.base_url).ok().as_ref()) else {
@@ -5941,6 +5942,45 @@ console.log(Array.prototype.map.call(document.body.children, function (c) { retu
 document.open(); document.write('<h1 id=n>new</h1>'); document.close(); console.log(document.body.innerHTML, document.getElementById('a'));");
         assert_eq!(after, ["T <p>x</p>", "<h1 id=\"n\">new</h1> null"]);
         assert!(texts(browser.reflow().unwrap().items()).contains(&"new".to_string()));
+    }
+
+    #[tokio::test]
+    async fn elements_have_the_members_of_their_interfaces() {
+        let (mut browser, rx) = page_with_log(r#"<html><head><meta name=csrf content=tok http-equiv=x></head><body><table id=t><tfoot><tr><td>f</table>
+<form id=f><label id=l for=n>N</label><input id=n type=NUMBER min=1 max=10 step=3 value=2><input id=p><select id=s><option>a<option>b</select><button id=b>B</button></form>
+<a id=a href=/x rel="noopener me" download=file.txt>go</a><progress id=g max=4 value=1></progress></body></html>"#).await;
+        let mut ask = |script: &str| page_log(&mut browser, &rx, &format!("var $ = function (id) {{ return document.getElementById(id); }}; {script}")).join("|");
+        assert_eq!(ask("var m = document.querySelector('meta'); console.log(m.content, m.httpEquiv, m.media === '');"), "tok x true");
+        assert_eq!(ask("console.log($('n').type, $('p').type, $('b').type, $('s').type, $('p').maxLength, $('p').files, document.createElement('input').size, $('f').method, $('f').enctype);"),
+            "number text submit select-one -1 null 20 get application/x-www-form-urlencoded");
+        assert_eq!(ask("$('n').stepUp(); console.log($('n').value); $('n').stepUp(9); console.log($('n').value, $('n').valueAsNumber); $('n').stepDown(); console.log($('n').value);"), "4|10 10|7");
+        assert_eq!(ask("var d = document.createElement('input'); d.type = 'date'; d.valueAsDate = new Date(86400000); console.log(d.value, d.valueAsNumber);"), "1970-01-02 86400000");
+        assert_eq!(ask("console.log($('l').control.id, $('n').labels.length, $('n').labels[0].id, $('l').form.id);"), "n 1 l f");
+        assert_eq!(ask("var o = new Option('c', 'z'); $('s').add(o, 0); console.log($('s').options.length, o.index, $('s').item(1).text); $('s').remove(0); console.log($('s').options.length, o.parentNode);"), "3 0 a|2 null");
+        assert_eq!(ask("var t = $('t'); var r = t.insertRow(0); r.insertCell().textContent = 'x'; r.insertCell(0); console.log(t.rows.length, r.cells.length, r.rowIndex, t.tBodies.length, t.tFoot.rows.length, r.cells[1].cellIndex, r.parentNode.tagName);"), "2 2 0 0 2 1 TFOOT");
+        assert_eq!(ask("t = $('t'); t.createTBody().insertRow(); t.createCaption(); t.createTHead(); console.log(Array.prototype.map.call(t.children, function (c) { return c.tagName; }).join()); t.deleteRow(-1); try { t.deleteRow(9); } catch (e) { console.log(e.name, e.INDEX_SIZE_ERR); }"),
+            "CAPTION,THEAD,TFOOT,TBODY|IndexSizeError 1");
+        assert_eq!(ask("var a = $('a'); a.relList.add('nofollow'); a.relList.remove('me'); console.log(a.rel, a.relList.contains('noopener'), a.relList.length, a.download, a.text, document.createElement('link').relList.supports('preload'));"), "noopener nofollow true 2 file.txt go true");
+        assert_eq!(ask("var c = document.createElement('script'); console.log(c.async); c.async = false; console.log(c.async, c.hasAttribute('async')); c.async = true; console.log(c.hasAttribute('async'), c.defer, c.crossOrigin);"), "true|false false|true false null");
+        assert_eq!(ask("console.log($('g').position, $('a').ariaLabel, ($('a').ariaLabel = 'q', $('a').getAttribute('aria-label')), document.createElement('img').loading);"), "0.25 null q eager");
+    }
+
+    #[tokio::test]
+    async fn a_modal_dialog_is_shown_in_the_middle_and_closed_by_its_form_or_escape() {
+        let (mut browser, rx) = page_with_log("<html><body style='margin:0'><p style='height:50px'>page</p><dialog id=d style='padding:0;border:0;width:200px;height:100px'><form method=dialog><button id=y value=yes>Y</button></form></dialog></body></html>").await;
+        let open = "var d = document.getElementById('d'); d.onclose = function () { console.log('closed', d.returnValue); }; d.oncancel = function () { console.log('cancel'); }; d.showModal(); var r = d.getBoundingClientRect(); console.log(r.width, r.height, r.left === (innerWidth - 200) / 2, r.top === (innerHeight - 100) / 2, document.activeElement.id);";
+        assert_eq!(page_log(&mut browser, &rx, open), ["200 100 true true y"]);
+        browser.evaluate_script("document.getElementById('y').click();", "t").unwrap();
+        browser.pump();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        browser.pump();
+        assert_eq!(logged(&rx), ["closed yes"]);
+        assert_eq!(page_log(&mut browser, &rx, "d.showModal(); console.log(d.open);"), ["true"]);
+        browser.key_down("Escape", "Escape", Default::default());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        browser.pump();
+        assert_eq!(logged(&rx), ["cancel", "closed yes"]);
+        assert!(!texts(browser.reflow().unwrap().items()).contains(&"Y".to_string()));
     }
 
     #[tokio::test]

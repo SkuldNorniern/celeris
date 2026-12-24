@@ -1971,7 +1971,7 @@
   }
   function insertedModule(element) {
     var src = element.getAttribute('src');
-    var entry = { kind: 'module', node: 0, url: '', text: '', modules: [], ready: false, sent: false, async: element.async !== false };
+    var entry = { kind: 'module', node: 0, url: '', text: '', modules: [], ready: false, sent: false, async: element.__celerisAsync !== false };
     if (src) {
       // The engine fetches and reads the whole graph off this thread.
       entry.url = new URL(src, document.baseURI).href;
@@ -2000,7 +2000,7 @@
       return;
     }
     var src = element.getAttribute('src');
-    var entry = { kind: 'script', node: 0, url: '', text: '', ready: false, sent: false, async: element.async !== false };
+    var entry = { kind: 'script', node: 0, url: '', text: '', ready: false, sent: false, async: element.__celerisAsync !== false };
     if (!src) {
       entry.url = document.URL || location.href;
       entry.text = element.textContent || '';
