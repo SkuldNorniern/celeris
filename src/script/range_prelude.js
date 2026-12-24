@@ -73,7 +73,7 @@
   }
   window.Range = Range;
   Range.START_TO_START = 0;
-  Range.START_TO_END = 1;
+  Range.START_TO_END = Range.prototype.START_TO_END = 1;
   Range.END_TO_END = 2;
   Range.END_TO_START = 3;
 

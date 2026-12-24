@@ -482,6 +482,10 @@ mod liora_engine {
             true
         }
 
+        fn named(&self, object: usize, key: &str, heap: &mut Heap) -> Option<Value> {
+            self.document.as_ref()?.named(object, key, heap)
+        }
+
         fn collect(&self, heap: &mut Heap) {
             match &self.document {
                 Some(document) => document.collect(heap),

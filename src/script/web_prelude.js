@@ -986,6 +986,11 @@
   // document.images, forms, links, scripts, anchors, embeds and all: the document's collections,
   // read from the live tree each time they are read.
   function namedCollection(list) {
+    for (var i = list.length - 1; i >= 0; i--) {
+      [list[i].getAttribute('name'), list[i].id].forEach(function (name) {
+        if (name && !(name in list)) Object.defineProperty(list, name, { value: list[i], configurable: true });
+      });
+    }
     list.namedItem = function (name) {
       for (var i = 0; i < this.length; i++) {
         var el = this[i];

@@ -560,8 +560,12 @@
   initializer('MouseEvent', 'initMouseEvent', ['view', 'detail', 'screenX', 'screenY', 'clientX', 'clientY', 'ctrlKey', 'altKey', 'shiftKey', 'metaKey', 'button', 'relatedTarget']);
   initializer('KeyboardEvent', 'initKeyboardEvent', ['view', 'key', 'location', 'ctrlKey', 'altKey', 'shiftKey', 'metaKey']);
   // The old names of the errors, on the errors too.
-  if (window.DOMException) Object.getOwnPropertyNames(DOMException).forEach(function (name) {
-    if (/_ERR$/.test(name) && !(name in DOMException.prototype)) Object.defineProperty(DOMException.prototype, name, { value: DOMException[name], enumerable: true });
+  if (window.DOMException) ['INDEX_SIZE', 'DOMSTRING_SIZE', 'HIERARCHY_REQUEST', 'WRONG_DOCUMENT', 'INVALID_CHARACTER', 'NO_DATA_ALLOWED', 'NO_MODIFICATION_ALLOWED',
+    'NOT_FOUND', 'NOT_SUPPORTED', 'INUSE_ATTRIBUTE', 'INVALID_STATE', 'SYNTAX', 'INVALID_MODIFICATION', 'NAMESPACE', 'INVALID_ACCESS', 'VALIDATION',
+    'TYPE_MISMATCH', 'SECURITY', 'NETWORK', 'ABORT', 'URL_MISMATCH', 'QUOTA_EXCEEDED', 'TIMEOUT', 'INVALID_NODE_TYPE', 'DATA_CLONE'].forEach(function (name, i) {
+    [DOMException, DOMException.prototype].forEach(function (holder) {
+      if (!(name + '_ERR' in holder)) Object.defineProperty(holder, name + '_ERR', { value: i + 1, enumerable: true });
+    });
   });
   method(document, 'queryCommandSupported', function () { return false; });
   method(document, 'queryCommandState', function () { return false; });

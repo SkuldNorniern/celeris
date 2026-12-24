@@ -5984,6 +5984,16 @@ document.open(); document.write('<h1 id=n>new</h1>'); document.close(); console.
     }
 
     #[tokio::test]
+    async fn elements_are_found_by_name_on_the_window_and_on_forms() {
+        let (mut browser, rx) = page_with_log("<html><body><form name=login id=lf><input name=user value=u><input type=radio name=r value=1><input type=radio name=r value=2></form><div id=box></div><img name=pic></body></html>").await;
+        let read = page_log(&mut browser, &rx, "console.log(box.id, typeof box, window.box === box, 'box' in window, typeof nothing, window.nothing); \
+console.log(document.login.user.value, login.r.length, document.forms.login === document.login, login.elements.user.name, document.pic.tagName); \
+var late = document.createElement('p'); console.log(window.later); late.id = 'later'; document.body.appendChild(late); console.log(later === late); late.remove(); console.log(window.later); \
+document.body.insertAdjacentHTML('beforeend', '<i id=made></i>'); console.log(made.tagName); box = 5; console.log(box, window.box); (function () { console.log(typeof made); })();");
+        assert_eq!(read, ["box object true true undefined undefined", "u 2 true user IMG", "undefined", "true", "undefined", "I", "5 5", "object"]);
+    }
+
+    #[tokio::test]
     async fn setting_location_goes_there() {
         let (mut browser, rx) = page_with_log("<html></html>").await;
         for (script, to) in [

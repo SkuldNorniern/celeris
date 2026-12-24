@@ -293,6 +293,8 @@ pub(super) struct DocumentHost {
     owners: RefCell<HashMap<usize, usize>>,
     /// Links and scripts whose files are to be loaded, as they came into the document.
     loads: RefCell<Vec<dom_tree::Load>>,
+    /// Every id and name an element had so far: other names need no search (see `named`).
+    names: RefCell<HashSet<String>>,
 }
 
 /// The DOM interface prototypes node wrappers are created with.
@@ -737,6 +739,70 @@ impl DocumentHost {
             other_documents: std::cell::Cell::new(false),
             owners: RefCell::default(),
             loads: RefCell::default(),
+            names: RefCell::default(),
+        }
+        .with_names(realm.heap_mut())
+    }
+
+    /// Lets scripts reach elements by name on the window, the document and forms.
+    fn with_names(self, heap: &mut Heap) -> Self {
+        self.note_names(&self.root.borrow());
+        let global = heap.global_object();
+        heap.ask_host_for_names(global);
+        heap.ask_host_for_names(self.document);
+        self
+    }
+
+    fn note_names(&self, root: &Node) {
+        let mut names = self.names.borrow_mut();
+        let mut left = vec![root];
+        while let Some(node) = left.pop() {
+            for attribute in ["id", "name"] {
+                if let Some(name) = node.get_attribute(attribute).filter(|name| !name.is_empty() && !names.contains(*name)) {
+                    names.insert(name.to_string());
+                }
+            }
+            left.extend(node.children());
+        }
+    }
+
+    /// The element or elements that `key` stands for on the window, the document or a form.
+    pub(super) fn named(&self, object: usize, key: &str, heap: &mut Heap) -> Option<Value> {
+        if !self.names.borrow().contains(key) {
+            return None;
+        }
+        let named = |node: &Node, tags: &[&str]| node.get_attribute("name") == Some(key) && tags.iter().any(|tag| node.is_element(tag));
+        let form = self.nodes.borrow().get(&object).copied();
+        let mut found = Vec::new();
+        {
+            let root = self.root.borrow();
+            let detached = self.detached.borrow();
+            let form = form.and_then(|form| crate::find_node(&root, form).or_else(|| detached.values().find_map(|tree| crate::find_node(tree, form))));
+            let mut left = vec![form.unwrap_or(&root)];
+            while let Some(node) = left.pop() {
+                let id = node.get_attribute("id") == Some(key);
+                let wanted = if form.is_some() {
+                    (id || node.get_attribute("name") == Some(key))
+                        && ["input", "select", "textarea", "button", "fieldset", "output", "object"].iter().any(|tag| node.is_element(tag))
+                        && !node.get_attribute("type").is_some_and(|kind| kind.eq_ignore_ascii_case("image"))
+                } else if object == self.document {
+                    named(node, &["form", "img", "embed", "object"])
+                } else {
+                    id || named(node, &["form", "img", "embed", "object"])
+                };
+                if wanted {
+                    found.push(node.id());
+                    if form.is_none() && object != self.document {
+                        break;
+                    }
+                }
+                left.extend(node.children().iter().rev());
+            }
+        }
+        match found[..] {
+            [] => None,
+            [one] => Some(self.wrapper(one, heap)),
+            _ => Some(self.list(found, false, heap)),
         }
     }
 
@@ -775,6 +841,9 @@ impl DocumentHost {
         }
         let proto = self.prototype_of(id);
         let object = heap.alloc_object_with_prototype(Some(proto));
+        if self.protos.by_tag.get("form") == Some(&proto) {
+            heap.ask_host_for_names(object);
+        }
         self.wrappers.borrow_mut().insert(id, object);
         self.nodes.borrow_mut().insert(object, id);
         Value::Object(object)
@@ -1135,6 +1204,7 @@ impl DocumentHost {
                         document.add_child(node);
                     }
                 }
+                self.note_names(&document);
                 self.other_documents.set(true);
                 Ok(self.create(document, heap))
             }
@@ -1616,6 +1686,7 @@ impl DocumentHost {
             HTML_SET => {
                 let html = nullable_string_argument(args, 0)?;
                 let children = if html.is_empty() { Vec::new() } else { dom_tree::parse_fragment(&html) };
+                children.iter().for_each(|node| self.note_names(node));
                 self.with_forest(|forest| {
                     if forest.get_ref(id).is_some_and(|node| matches!(node.node_type(), NodeType::Element { .. })) {
                         forest.replace_children(id, children);
@@ -1943,6 +2014,9 @@ impl DocumentHost {
             return;
         }
         self.attr_version.set(self.attr_version.get() + 1);
+        if let (true, Some(name)) = (matches!(name, "id" | "name"), &value) {
+            self.names.borrow_mut().insert(name.clone());
+        }
         self.with_forest(|forest| {
             if let Some(node) = forest.get(id)
                 && let NodeType::Element { attributes, .. } = node.node_type_mut()
@@ -2049,6 +2123,7 @@ impl DocumentHost {
             return Err(dom_exception(heap, "HierarchyRequestError", "A document cannot contain text children", 3));
         }
         let nodes = if html { dom_tree::parse_fragment(&text) } else { vec![Node::new(NodeType::Text(text))] };
+        nodes.iter().for_each(|node| self.note_names(node));
         self.with_forest(|forest| {
             let (parent, index) = if outside {
                 // No parent: inserting alongside a detached root has no effect.

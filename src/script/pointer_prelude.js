@@ -963,6 +963,12 @@
         var name = control.getAttribute('form');
         return name === null || name === undefined ? !apart || control.closest('form') === form : name === form.id;
       });
+      for (var at = 0; at < controls.length; at++) {
+        [controls[at].getAttribute('name'), controls[at].id].forEach(function (name) {
+          if (name && !(name in controls)) Object.defineProperty(controls, name, { value: controls[at], configurable: true });
+        });
+      }
+      Object.defineProperty(controls, 'item', { value: function (index) { return controls[index] || null; } });
       Object.defineProperty(controls, 'namedItem', {
         value: function (name) {
           for (var i = 0; i < controls.length; i++) {
