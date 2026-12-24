@@ -806,7 +806,7 @@ impl ScriptEngine for LioraEngine {
         }
 
         fn linked_modules(&self) -> std::collections::HashSet<String> {
-            self.realm.linked_modules().clone()
+            self.realm.linked_modules().iter().cloned().collect()
         }
 
         fn has_module(&self, url: &str) -> bool {
@@ -822,7 +822,7 @@ impl ScriptEngine for LioraEngine {
             };
             let modules: Vec<liora::realm::ModuleSource> = modules
                 .into_iter()
-                .map(|m| liora::realm::ModuleSource { url: m.url, source: m.source, resolved: m.resolved })
+                .map(|m| liora::realm::ModuleSource { url: m.url, source: m.source, resolved: m.resolved.into_iter().collect() })
                 .collect();
             self.realm
                 .run_modules(&host, entry, &modules)
@@ -966,7 +966,7 @@ impl ScriptEngine for LioraEngine {
             let result = result.map(|modules| {
                 modules
                     .into_iter()
-                    .map(|m| liora::realm::ModuleSource { url: m.url, source: m.source, resolved: m.resolved })
+                    .map(|m| liora::realm::ModuleSource { url: m.url, source: m.source, resolved: m.resolved.into_iter().collect() })
                     .collect::<Vec<_>>()
             });
             self.realm
