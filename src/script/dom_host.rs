@@ -2086,7 +2086,7 @@ impl DocumentHost {
     }
 
     fn attribute_call(&self, id: usize, binding: u32, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
-        let name = string_argument(args, 0)?.to_ascii_lowercase();
+        let name = crate::dom::attribute_name(&string_argument(args, 0)?).into_owned();
         let is_element = self.with_forest(|forest| match forest.get_ref(id) {
             Some(node) => Ok(matches!(node.node_type(), NodeType::Element { .. })),
             None => Err(()),

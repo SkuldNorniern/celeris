@@ -207,6 +207,7 @@ impl Tokenizer {
         if name.is_empty() {
             return None;
         }
+        let name = crate::dom::attribute_name(&name).into_owned();
 
         self.consume_whitespace();
 

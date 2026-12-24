@@ -856,7 +856,7 @@ impl CssParser {
                         self.consume_whitespace();
                     }
                     if !self.expect_char(']') { return None; }
-                    components.push(SelectorComponent::Attribute(attr_name, attr_value));
+                    components.push(SelectorComponent::Attribute(crate::dom::attribute_name(&attr_name).into_owned(), attr_value));
                 }
                 c if c.is_ascii_alphabetic() => {
                     components.push(SelectorComponent::Type(self.parse_identifier()));

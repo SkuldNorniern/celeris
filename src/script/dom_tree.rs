@@ -598,6 +598,13 @@ mod tests {
     }
 
     #[test]
+    fn attribute_names_are_lower_case_but_for_the_svg_ones() {
+        let nodes = parse_fragment("<svg VIEWBOX='0 0 1 1' viewBox$x='2'></svg>");
+        assert_eq!((nodes[0].get_attribute("viewBox"), nodes[0].get_attribute("viewbox$x")), (Some("0 0 1 1"), Some("2")));
+        assert_eq!(parse_fragment("<p CLASS=a></p>")[0].get_attribute("class"), Some("a"));
+    }
+
+    #[test]
     fn markup_round_trips_and_escapes() {
         let nodes = parse_fragment("<b class=\"x\">a &amp; b</b><br>c");
         let mut holder = element("div");
