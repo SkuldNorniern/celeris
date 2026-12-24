@@ -1984,8 +1984,10 @@ impl<'a> Context<'a> {
 
     fn offset_relative(&self, frag: &mut Frag, style: &Style, cb: f32) {
         translate(frag, style);
-        frag.stacked = style.position != Position::Static && style.z_index.is_some() || style.opacity < 1.0;
-        frag.z_index = style.z_index.filter(|_| style.position != Position::Static).unwrap_or(0);
+        // Positioned boxes and the items of flex and grid containers take a `z-index`.
+        let level = style.z_index.filter(|_| style.position != Position::Static || style.is_item);
+        frag.stacked = level.is_some() || style.opacity < 1.0;
+        frag.z_index = level.unwrap_or(0);
         if style.position == Position::Sticky {
             let height = self.viewport.height;
             let insets = Insets { top: definite(style.inset[0], height), bottom: definite(style.inset[2], height) };
@@ -5281,6 +5283,23 @@ mod tests {
         assert_eq!(lines("white-space: pre-line", " one   two three\n four"), ["one two", "three", "four"]);
         assert_eq!(lines("white-space: pre-wrap; text-wrap: nowrap", "one two three four"), ["one two three four"]);
         assert_eq!(lines("white-space: pre; white-space: normal", "one two\nthree"), ["one two", "three"]);
+    }
+
+    #[test]
+    fn a_flex_item_takes_its_z_index_without_a_position() {
+        let order = |css: &str| texts(&render("<div><b>over</b><i>shade</i></div>", &format!("div {{ {css} }} b {{ z-index: 1 }} i {{ position: absolute; inset: 0 }}"), 300.0)).into_iter().map(|(text, ..)| text).collect::<Vec<_>>();
+        assert_eq!(order("position: relative; display: flex"), ["shade", "over"]);
+        assert_eq!(order("position: relative"), ["over", "shade"]);
+    }
+
+    #[test]
+    fn underlines_do_not_enter_boxes_of_their_own() {
+        let underlined = |css: &str| render("<a href=x><span>text</span></a>", css, 300.0).iter().any(|item| matches!(item, DisplayItem::Rectangle { .. }));
+        assert!(underlined("") && underlined("span { display: inline-block; text-decoration: underline }"));
+        for css in ["display: inline-block", "position: absolute", "float: left"] {
+            assert!(!underlined(&format!("span {{ {css} }}")), "{css}");
+        }
+        assert!(underlined("a { display: inline-block }"));
     }
 
     #[test]

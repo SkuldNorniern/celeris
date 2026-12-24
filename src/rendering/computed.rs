@@ -427,6 +427,8 @@ pub struct Style {
     pub pre: bool,
     /// Line breaks in the text are kept (`pre`, `pre-wrap`, `pre-line`).
     pub line_breaks: bool,
+    /// The box is an item of a flex or grid container.
+    pub is_item: bool,
     pub nowrap: bool,
     /// `word-break`: where Han, kana and Hangul may break (inherited).
     pub word_break: super::linebreak::WordBreak,
@@ -578,6 +580,7 @@ impl Style {
             align: Align::Start,
             pre: false,
             line_breaks: false,
+            is_item: false,
             nowrap: false,
             word_break: super::linebreak::WordBreak::Normal,
             overflow_wrap: super::linebreak::OverflowWrap::Normal,
@@ -697,6 +700,16 @@ fn tag_of(node: &Node) -> Option<String> {
     }
 }
 
+/// Whether an element's text is underlined when nothing says otherwise.
+fn draws_line(tag: &str, node: &Node) -> bool {
+    match tag {
+        "u" | "ins" => true,
+        "a" => node.get_attribute("href").is_some(),
+        "abbr" | "acronym" => node.get_attribute("title").is_some(),
+        _ => false,
+    }
+}
+
 /// Computes `node`'s style. `own` is its cascaded declarations.
 pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewport) -> Style {
     let mut style = parent.inherit();
@@ -775,6 +788,13 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
             Display::InlineFlex => Display::InlineBlock,
             other => other,
         };
+    }
+    style.is_item = parent.display.is_flex() || parent.display.is_grid();
+    // The lines of the text around it do not enter a box that is no part of that text.
+    let apart = style.float || style.is_out_of_flow() || matches!(style.display, Display::InlineBlock | Display::InlineFlex | Display::InlineGrid);
+    if apart && (parent.underline || parent.strike) && !own.iter().any(|d| d.property.starts_with("text-decoration")) {
+        style.underline &= !parent.underline || draws_line(&tag, node);
+        style.strike &= !parent.strike || matches!(tag.as_str(), "s" | "del" | "strike");
     }
     if style.display != Display::Inline {
         style.box_rise = style.rise;
