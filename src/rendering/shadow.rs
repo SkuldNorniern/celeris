@@ -164,66 +164,94 @@ fn set(node: &mut Node, attribute: &str, value: usize) {
     node.set_attribute(attribute, &value.to_string());
 }
 
+/// The shadow tree a node is in: its root's id, and the host's light children, which are
+/// themselves in the tree `outer`.
+struct Tree<'n, 'o> {
+    scope: usize,
+    light: Vec<&'n Node>,
+    outer: Option<&'o Tree<'n, 'o>>,
+}
+
 fn compose_node(node: &Node) -> Node {
     let mut out = node.without_children();
+    emit_children(node, None, &mut out);
+    out
+}
+
+/// Adds what is shown in `node` to `out`: its shadow tree when it has one.
+fn emit_children<'n, 'o>(node: &'n Node, tree: Option<&'o Tree<'n, 'o>>, out: &mut Node) {
     match node.children().iter().find(|child| tag(child) == Some(SHADOW_ROOT_TAG)) {
         Some(shadow) => {
-            let scope = shadow.id();
-            set(&mut out, HOST_ATTR, scope);
-            let light: Vec<&Node> = node.children().iter().filter(|child| tag(child) != Some(SHADOW_ROOT_TAG)).collect();
+            set(out, HOST_ATTR, shadow.id());
+            let light = node.children().iter().filter(|child| tag(child) != Some(SHADOW_ROOT_TAG)).collect();
+            let inner = Tree { scope: shadow.id(), light, outer: tree };
             for child in shadow.children() {
-                fill(child, &light, scope, &mut out);
+                emit(child, Some(&inner), None, out);
             }
         }
         None => {
             for child in node.children() {
-                out.add_child(compose_node(child));
+                emit(child, tree, None, out);
             }
         }
     }
-    out
 }
 
-/// Adds a node of shadow tree `scope` to `out`, with `light` the host's light
-/// children. Slots at any depth of the shadow tree take their assigned light
-/// children; a nested host composes its own shadow tree.
-fn fill(node: &Node, light: &[&Node], scope: usize, out: &mut Node) {
-    if tag(node).is_none() || node.children().iter().any(|child| tag(child) == Some(SHADOW_ROOT_TAG)) {
-        let mut composed = compose_node(node);
-        if tag(node).is_some() {
-            set(&mut composed, SCOPE_ATTR, scope);
-        }
-        out.add_child(composed);
-        return;
-    }
-    if tag(node) == Some("slot") {
-        let name = node.get_attribute("name").unwrap_or("");
-        let assigned: Vec<&Node> = light
-            .iter()
-            .copied()
-            .filter(|child| child.get_attribute("slot").unwrap_or("") == name)
-            .collect();
-        if assigned.is_empty() {
-            for child in node.children() {
-                fill(child, light, scope, out);
-            }
-        } else {
-            for child in assigned {
-                let mut slotted = compose_node(child);
-                if tag(child).is_some() {
-                    set(&mut slotted, SLOTTED_ATTR, scope);
+/// Adds `node` of `tree` to `out`; in place of a slot, what is assigned to it. `slotted` is the
+/// tree whose slot took the node.
+fn emit<'n, 'o>(node: &'n Node, tree: Option<&'o Tree<'n, 'o>>, slotted: Option<usize>, out: &mut Node) {
+    crate::stack::grow(|| {
+        if let (Some(within), Some("slot")) = (tree, tag(node)) {
+            let name = node.get_attribute("name").unwrap_or("");
+            let mut assigned = within.light.iter().filter(|child| match child.node_type() {
+                NodeType::Element { .. } => child.get_attribute("slot").unwrap_or("") == name,
+                NodeType::Text(_) => name.is_empty(),
+                _ => false,
+            }).peekable();
+            if assigned.peek().is_none() {
+                for child in node.children() {
+                    emit(child, tree, slotted, out);
                 }
-                out.add_child(slotted);
+            }
+            for child in assigned {
+                emit(child, within.outer, Some(within.scope), out);
+            }
+            return;
+        }
+        let mut shown = node.without_children();
+        if tag(node).is_some() {
+            if let Some(tree) = tree {
+                set(&mut shown, SCOPE_ATTR, tree.scope);
+            }
+            if let Some(slotted) = slotted {
+                set(&mut shown, SLOTTED_ATTR, slotted);
             }
         }
-        return;
+        emit_children(node, tree, &mut shown);
+        out.add_child(shown);
+    });
+}
+
+/// Makes the shadow roots the markup declares with `<template shadowrootmode>`.
+pub fn declare_roots(node: &mut Node) {
+    let mut has_root = false;
+    for child in node.children_mut() {
+        let mode = child.get_attribute("shadowrootmode").filter(|_| child.is_element("template")).map(str::to_ascii_lowercase);
+        if let Some(mode) = mode.filter(|mode| !has_root && matches!(mode.as_str(), "open" | "closed")) {
+            has_root = true;
+            let mut root = Node::new(NodeType::Element { tag_name: SHADOW_ROOT_TAG.into(), attributes: Vec::new(), events: Vec::new() });
+            root.set_attribute("data-mode", &mode);
+            root.set_attribute("data-declared", "");
+            if child.get_attribute("shadowrootdelegatesfocus").is_some() {
+                root.set_attribute("data-delegates", "");
+            }
+            for inner in std::mem::take(child.children_mut()) {
+                root.add_child(inner);
+            }
+            *child = root;
+        }
+        crate::stack::grow(|| declare_roots(child));
     }
-    let mut element = node.without_children();
-    set(&mut element, SCOPE_ATTR, scope);
-    for child in node.children() {
-        fill(child, light, scope, &mut element);
-    }
-    out.add_child(element);
 }
 
 #[cfg(test)]
@@ -338,5 +366,56 @@ mod tests {
         };
         assert_eq!(color_of("outer"), Some((0, 255, 0)));
         assert_ne!(color_of("inner"), Some((0, 255, 0)));
+    }
+
+    #[test]
+    fn slots_pass_what_they_get_on_to_nested_hosts() {
+        let slot = |attributes: &[(&str, &str)]| element("slot", attributes, vec![]);
+        let inner_root = element(SHADOW_ROOT_TAG, &[], vec![element("main", &[], vec![slot(&[("name", "x")])])]);
+        let inner = element("x-inner", &[], vec![inner_root, element("div", &[("slot", "x")], vec![slot(&[])]), slot(&[("name", "t"), ("slot", "x")])]);
+        let outer_root = element(SHADOW_ROOT_TAG, &[], vec![inner]);
+        let host = element("x-outer", &[], vec![outer_root, element("i", &[], vec![]), element("b", &[("slot", "t")], vec![])]);
+        let page = element("div", &[], vec![host]);
+        let composed = compose(&page);
+        let main = &composed.children()[0].children()[0].children()[0];
+        assert_eq!(names(main), ["div", "b"]);
+        assert_eq!(names(&main.children()[0]), ["i"]);
+        assert!(main.children()[0].get_attribute(SCOPE_ATTR).is_some(), "light children keep the scope of their own tree");
+    }
+
+    #[tokio::test]
+    async fn declared_roots_component_templates_and_slots_work() {
+        let mut browser = crate::Browser::new(crate::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let html = "<html><body style='margin:0'><template><style>p{color:rgb(255,0,0)}</style></template><p>page</p><x-a id=h><template shadowrootmode=open><style>em{color:rgb(0,0,255)}</style><em>shadow</em><slot name=s></slot><slot></slot></template><b slot=s>one</b><i>two</i></x-a><script>
+            var h = document.getElementById('h'), root = h.shadowRoot;
+            console.log(root instanceof ShadowRoot, root.mode, root.host === h, root.nodeType, root.nodeName, h.querySelector('template'));
+            var named = root.querySelector('slot[name=s]');
+            console.log(named.assignedElements()[0].textContent, named.assignedNodes().length, root.querySelectorAll('slot')[1].assignedElements()[0].tagName, h.querySelector('b').assignedSlot === named);
+            console.log(root.querySelector('em').getRootNode() === root, root.querySelector('em').getRootNode({ composed: true }) === document);
+            named.addEventListener('slotchange', function (e) { console.log('changed ' + named.assignedElements().length); });
+            setTimeout(function () { var u = document.createElement('u'); u.slot = 's'; h.appendChild(u); }, 0);
+            var t = document.createElement('template'); t.innerHTML = '<ul><?lit$1$></ul><a b=1></a>';
+            console.log(t.content.firstChild.firstChild.nodeType, t.content.firstChild.firstChild.data, t.content.childNodes.length);
+            console.log(h.attachShadow({ mode: 'open' }) === root ? 'same' : 'other', root.childNodes.length);
+            try { h.attachShadow({ mode: 'open' }); } catch (e) { console.log(e.name); }
+            root.innerHTML = '<em>shadow</em><slot name=s></slot>';
+        </script></body></html>";
+        let (list, _) = browser.load_html(html, "https://example.test/page").await.unwrap();
+        for _ in 0..5 {
+            browser.pump();
+        }
+        let color_of = |word: &str| {
+            list.items().iter().find_map(|item| match item {
+                crate::rendering::DisplayItem::Text { content, color, .. } if content == word => Some((color.r, color.g, color.b)),
+                _ => None,
+            })
+        };
+        assert_eq!(color_of("page"), Some((0, 0, 0)), "a template's styles are not the page's");
+        let logs: Vec<String> = rx.try_iter().map(|(_, text)| text).collect();
+        for wanted in ["true open true 11 #document-fragment null", "one 1 I true", "true true", "8 ?lit$1$ 2", "same 0", "NotSupportedError"] {
+            assert!(logs.iter().any(|log| log.contains(wanted)), "{wanted}: {logs:?}");
+        }
     }
 }

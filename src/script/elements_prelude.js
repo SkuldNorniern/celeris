@@ -105,7 +105,6 @@
 
   var html = protoOf('HTMLElement'), element = window.Element.prototype;
   strings(element, 'slot');
-  property(element, 'assignedSlot', function () { return null; });
   tokens(element, 'part', 'part', []);
   method(element, 'webkitMatchesSelector', function (selector) { return this.matches(selector); });
   method(element, 'getElementsByTagNameNS', function (namespace, name) { return this.getElementsByTagName(name); });

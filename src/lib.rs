@@ -1626,7 +1626,10 @@ impl Browser {
         debug!(target: "browser", "Starting HTML parsing");
         let mut parser = html::parser::Parser::new(html_content);
         parser.set_scripting(cfg!(any(feature = "liora", feature = "legacy-js")));
-        let dom = parser.parse();
+        let mut dom = parser.parse();
+        if let Some(root) = dom.root_mut() {
+            rendering::shadow::declare_roots(root);
+        }
         let quirks = parser.quirks() && url != "about:srcdoc";
 
         let dom_root = dom.root().ok_or("No root node found")?;
@@ -2482,6 +2485,9 @@ impl Browser {
     /// `scope` is the shadow root `node` lies in, if any: its styles apply
     /// only inside that tree.
     fn collect_css_sources_in(&self, node: &dom::Node, scope: Option<usize>, sources: &mut Vec<CssSource>) {
+        if node.is_element("template") {
+            return;
+        }
         let scope = if node.is_element(rendering::shadow::SHADOW_ROOT_TAG) { Some(node.id()) } else { scope };
         match node.node_type() {
             dom::NodeType::Element { tag_name, attributes, .. } => {

@@ -627,6 +627,9 @@ pub(crate) fn parse_css(text: &str) -> Vec<crate::css::rules::Rule> {
 /// elements (keyed by their href) under `node`, in document order, as
 /// `(element, key, is_style)`.
 fn collect_sheet_nodes(node: &crate::dom::Node, out: &mut Vec<(usize, String, bool)>) {
+    if node.is_element("template") {
+        return;
+    }
     if let crate::dom::NodeType::Element { tag_name, attributes, .. } = node.node_type() {
         if tag_name.eq_ignore_ascii_case("style") {
             let text: String = node

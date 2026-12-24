@@ -87,6 +87,7 @@ impl Tokenizer {
                 match self.current_char() {
                     '!' => self.consume_comment_or_doctype(),
                     '/' => self.consume_end_tag(),
+                    '?' => Some(self.consume_bogus_comment()),
                     _ => self.consume_start_tag(),
                 }
             }
@@ -263,8 +264,18 @@ impl Tokenizer {
         } else if self.current_char() == 'D' || self.current_char() == 'd' {
             self.consume_doctype()
         } else {
-            None
+            Some(self.consume_bogus_comment())
         }
+    }
+
+    /// `<?...>` and `<!...>` that is neither: a comment up to the next `>`.
+    fn consume_bogus_comment(&mut self) -> Token {
+        let mut content = String::new();
+        while !self.eof() && self.current_char() != '>' {
+            content.push(self.consume_char());
+        }
+        self.position += 1;
+        Token::Comment(content)
     }
 
     fn consume_comment(&mut self) -> Option<Token> {

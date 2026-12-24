@@ -2144,10 +2144,10 @@
     return false;
   };
   nodeProto.isSameNode = function (other) { return other === this; };
-  nodeProto.getRootNode = function () {
-    var n = this;
-    while (n.parentNode) n = n.parentNode;
-    return n;
+  nodeProto.getRootNode = function (options) {
+    var n = this, composed = !!(options && options.composed);
+    while (n.parentNode && (composed || n.tagName !== SHADOW_ROOT_TAG)) n = n.parentNode;
+    return n.tagName === SHADOW_ROOT_TAG ? dressed(n) : n;
   };
   nodeProto.isEqualNode = function (other) {
     if (!other || other.nodeType !== this.nodeType || other.nodeName !== this.nodeName) return false;
@@ -2238,11 +2238,88 @@
   function shadowRootOf(host) {
     var child = host.firstChild;
     while (child) {
-      if (child.tagName === SHADOW_ROOT_TAG) return child;
+      if (child.tagName === SHADOW_ROOT_TAG) return dressed(child);
       child = child.nextSibling;
     }
     return null;
   }
+  // Gives the element that stands for a shadow root what a shadow root has.
+  function dressed(root) {
+    if (Object.prototype.hasOwnProperty.call(root, 'host')) return root;
+    var has = { host: root.parentNode, mode: root.getAttribute('data-mode'), nodeType: 11, nodeName: '#document-fragment',
+      delegatesFocus: root.hasAttribute('data-delegates'), slotAssignment: 'named', clonable: false, serializable: false };
+    for (var name in has) Object.defineProperty(root, name, { value: has[name], configurable: true });
+    return root;
+  }
+  // The nodes a slot shows: its host's children that name it, the first such slot only.
+  function assignedTo(slot, flat) {
+    var root = slot.getRootNode(), out = [];
+    if (root.tagName !== SHADOW_ROOT_TAG) return out;
+    var name = slot.getAttribute('name') || '', slots = root.querySelectorAll('slot');
+    for (var i = 0; i < slots.length && slots[i] !== slot; i++) {
+      if ((slots[i].getAttribute('name') || '') === name && slots[i].getRootNode() === root) return out;
+    }
+    function add(node) {
+      if (flat && node.tagName === 'SLOT' && node.getRootNode().tagName === SHADOW_ROOT_TAG) {
+        out.push.apply(out, assignedTo(node, true));
+      } else out.push(node);
+    }
+    for (var child = root.host.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === 1 ? child.tagName !== SHADOW_ROOT_TAG && (child.getAttribute('slot') || '') === name : child.nodeType === 3 && name === '') add(child);
+    }
+    if (flat && !out.length) {
+      for (var own = slot.firstChild; own; own = own.nextSibling) if (own.nodeType === 1 || own.nodeType === 3) add(own);
+    }
+    return out;
+  }
+  window.HTMLSlotElement.prototype.assignedNodes = function assignedNodes(options) { return assignedTo(this, !!(options && options.flatten)); };
+  window.HTMLSlotElement.prototype.assignedElements = function assignedElements(options) {
+    return assignedTo(this, !!(options && options.flatten)).filter(function (node) { return node.nodeType === 1; });
+  };
+  [window.Element.prototype, window.Text.prototype].forEach(function (proto) {
+    Object.defineProperty(proto, 'assignedSlot', { configurable: true, enumerable: true, get: function () {
+      var host = this.parentNode, root = host && host.nodeType === 1 ? shadowRootOf(host) : null;
+      if (!root || root.mode !== 'open') return null;
+      var slots = root.querySelectorAll('slot');
+      for (var i = 0; i < slots.length; i++) if (assignedTo(slots[i]).indexOf(this) >= 0) return slots[i];
+      return null;
+    } });
+  });
+  // `slotchange`: a shadow tree is watched once something listens for it there.
+  (function () {
+    var watched = new WeakSet();
+    function watch(root) {
+      if (watched.has(root)) return;
+      watched.add(root);
+      var known = new WeakMap();
+      function check() {
+        var slots = root.querySelectorAll('slot');
+        for (var i = 0; i < slots.length; i++) {
+          if (slots[i].getRootNode() !== root) continue;
+          var now = assignedTo(slots[i]), before = known.get(slots[i]) || [];
+          if (now.length === before.length && now.every(function (node, at) { return node === before[at]; })) continue;
+          known.set(slots[i], now);
+          slots[i].dispatchEvent(new Event('slotchange', { bubbles: true }));
+        }
+      }
+      new MutationObserver(check).observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['name'] });
+      new MutationObserver(check).observe(root.host, { childList: true });
+      check();
+    }
+    function find(target, tries) {
+      var root = target.getRootNode();
+      if (root.tagName === SHADOW_ROOT_TAG) watch(root);
+      else if (tries) setTimeout(function () { find(target, tries - 1); }, 0);
+    }
+    var native = window.EventTarget.prototype.addEventListener;
+    window.EventTarget.prototype.addEventListener = function addEventListener(type) {
+      if (type === 'slotchange' && this && typeof this.getRootNode === 'function') {
+        var target = this;
+        queueMicrotask(function () { find(target, 2); });
+      }
+      return native.apply(this, arguments);
+    };
+  })();
   // ---- Layout metrics -----------------------------------------------------
   // elementFromPoint takes the last element in document order that contains the point.
   (function () {
@@ -2274,14 +2351,21 @@
     if (!init || (init.mode !== 'open' && init.mode !== 'closed')) {
       throw new TypeError("Failed to execute 'attachShadow': mode must be 'open' or 'closed'");
     }
-    if (shadowRootOf(this)) {
-      throw new Error("NotSupportedError: Failed to execute 'attachShadow': the element already has a shadow root");
+    var root = shadowRootOf(this);
+    if (root) {
+      if (!root.hasAttribute('data-declared') || root.mode !== init.mode) {
+        throw new DOMException("Failed to execute 'attachShadow' on 'Element': Shadow root cannot be created on a host which already hosts a shadow tree.", 'NotSupportedError');
+      }
+      // The one the markup declared is the component's to fill.
+      root.removeAttribute('data-declared');
+      root.textContent = '';
+      return root;
     }
-    var root = document.createElement('celeris-shadow-root');
-    Object.defineProperty(root, 'host', { value: this, configurable: true });
-    Object.defineProperty(root, 'mode', { value: init.mode, configurable: true });
+    root = document.createElement('celeris-shadow-root');
+    root.setAttribute('data-mode', init.mode);
+    if (init.delegatesFocus) root.setAttribute('data-delegates', '');
     this.insertBefore(root, this.firstChild);
-    return root;
+    return dressed(root);
   };
   Object.defineProperty(window.Element.prototype, 'shadowRoot', {
     configurable: true,
@@ -2317,6 +2401,11 @@
   ShadowRoot.prototype = Object.create(DocumentFragment.prototype);
   ShadowRoot.prototype.constructor = ShadowRoot;
   define(window, 'ShadowRoot', ShadowRoot);
+  [ShadowRoot, window.DocumentFragment].forEach(function (type) {
+    Object.defineProperty(type, Symbol.hasInstance, { configurable: true, value: function (value) {
+      return (this === type && !!value && value.tagName === SHADOW_ROOT_TAG) || Function.prototype[Symbol.hasInstance].call(this, value);
+    } });
+  });
   // DOMRect and DOMRectReadOnly.
   (function () {
     function DOMRectReadOnly(x, y, width, height) {

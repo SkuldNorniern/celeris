@@ -179,6 +179,9 @@ impl Images {
 
 /// Every `<img>` and image button: its node, source and whether it loads lazily.
 fn collect(node: &Node, picks: &HashMap<usize, String>, out: &mut Vec<(usize, String, bool)>) {
+    if node.is_element("template") {
+        return;
+    }
     let is_input = node.is_element("input") && node.get_attribute("type").is_some_and(|t| t.eq_ignore_ascii_case("image"));
     if (node.is_element("img") || is_input)
         && let Some(source) = picks.get(&node.id()).cloned().or_else(|| flow::image_source(node))
