@@ -21,7 +21,9 @@ impl Browser {
         for request in requests {
             match request {
                 PageRequest::OpenTab { .. } => page.requests.push(request),
-                PageRequest::Navigate { url, .. } => page.frame_links.push((node, url)),
+                PageRequest::Submit { new_tab: true, .. } => page.requests.push(request),
+                PageRequest::Navigate { url, .. } => page.frame_links.push((node, url, None)),
+                PageRequest::Submit { url, post, .. } => page.frame_links.push((node, url, Some(post))),
                 PageRequest::SelectPopup { options, selected, rect: [left, top, width, height] } => {
                     let scroll = child.scroll_offset();
                     let rect = [left + at.0 - scroll.0, top + at.1 - scroll.1, width, height];
@@ -77,9 +79,9 @@ impl Browser {
     /// Loads what the links the user followed inside frames lead to, each in its own frame.
     pub async fn follow_frame_links(&mut self) {
         let links = self.page.as_mut().map(|page| std::mem::take(&mut page.frame_links)).unwrap_or_default();
-        for (node, url) in links {
+        for (node, url, post) in links {
             let Some(child) = self.page.as_mut().and_then(|page| page.child_frames.remove(&node)) else { continue };
-            let (node, loaded) = crate::loading::load_frame(node, child, url).await;
+            let (node, loaded) = crate::loading::load_frame(node, child, url, post).await;
             if let (Some((child, list)), Some(page)) = (loaded, self.page.as_mut()) {
                 page.layout.frames.borrow_mut().insert(node, std::sync::Arc::new(list));
                 page.layout.mark_dirty();

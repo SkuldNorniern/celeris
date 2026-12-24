@@ -955,7 +955,13 @@
     configurable: true,
     get: function () {
       if (this.tagName !== 'FORM') return undefined;
-      var controls = Array.prototype.slice.call(this.querySelectorAll('input,select,textarea,button,fieldset,output,object'));
+      var form = this, listed = 'input,select,textarea,button,fieldset,output,object';
+      // A control may name its form and be anywhere in the document.
+      var apart = this.id && document.querySelector('[form]');
+      var controls = Array.prototype.filter.call((apart ? document : this).querySelectorAll(listed), function (control) {
+        var name = control.getAttribute('form');
+        return name === null || name === undefined ? !apart || control.closest('form') === form : name === form.id;
+      });
       Object.defineProperty(controls, 'namedItem', {
         value: function (name) {
           for (var i = 0; i < controls.length; i++) {

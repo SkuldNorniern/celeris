@@ -54,7 +54,7 @@ async fn cookies_set_during_a_redirect_reach_the_next_hop() {
     let network = NetworkManager::new();
     let response = network.fetch(&format!("{base}/login")).await.expect("fetch");
     assert_eq!(String::from_utf8_lossy(&response.body), "cookie=session=abc");
-    let document = network.fetch_document(&format!("{base}/login#top")).await.expect("fetch");
+    let document = network.fetch_document(&format!("{base}/login#top"), None).await.expect("fetch");
     assert_eq!(document.url, format!("{base}/home#top"), "the page has the address it came from");
 }
 

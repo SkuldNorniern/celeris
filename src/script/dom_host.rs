@@ -1781,8 +1781,7 @@ impl DocumentHost {
             }
             SELECT_OPTIONS => Ok(self.list(self.options_of(id), true, heap)),
             SELECT_SELECTED_OPTIONS => {
-                let selected = self.selected_index(id).map(|i| self.options_of(id)[i]).into_iter().collect();
-                Ok(self.list(selected, true, heap))
+                Ok(self.list(self.selected_options(id), true, heap))
             }
             SELECT_LENGTH => Ok(Value::Number(self.options_of(id).len() as f64)),
             OPTION_VALUE_GET => Ok(Value::String(JsStr::from(self.option_value(id)))),
@@ -1795,12 +1794,12 @@ impl DocumentHost {
             OPTION_LABEL => Ok(Value::String(JsStr::from(self.attribute(id, "label").unwrap_or_else(|| self.option_text(id))))),
             OPTION_SELECTED_GET => {
                 let owner = self.owning_select(id);
-                let selected = owner.and_then(|select| self.selected_index(select).map(|i| self.options_of(select)[i] == id));
-                Ok(Value::Bool(selected.unwrap_or(false)))
+                Ok(Value::Bool(owner.is_some_and(|select| self.selected_options(select).contains(&id))))
             }
             OPTION_SELECTED_SET => {
                 let on = args.first().is_some_and(truthy);
                 match (on, self.owning_select(id)) {
+                    (true, Some(select)) if self.attribute(select, "multiple").is_some() => self.set_attribute(id, "selected", Some(String::new())),
                     (true, Some(select)) => {
                         if let Some(index) = self.options_of(select).iter().position(|o| *o == id) {
                             self.choose_option(select, index);
@@ -1849,11 +1848,23 @@ impl DocumentHost {
         })
     }
 
-    /// The index of the selected option: the first one marked `selected`, else the first option
-    /// (what a single select shows). None when there are no options.
+    /// The options that are selected: all those marked in a select that takes several, else one.
+    fn selected_options(&self, select: usize) -> Vec<usize> {
+        let options = self.options_of(select);
+        if self.attribute(select, "multiple").is_some() {
+            return options.into_iter().filter(|o| self.attribute(*o, "selected").is_some()).collect();
+        }
+        self.selected_index(select).map(|i| options[i]).into_iter().collect()
+    }
+
+    /// The index of the selected option: the first one marked `selected`, else, in a select that
+    /// takes one, the first option that can be chosen. None when there is none.
     fn selected_index(&self, select: usize) -> Option<usize> {
         let options = self.options_of(select);
-        options.iter().position(|o| self.attribute(*o, "selected").is_some()).or(if options.is_empty() { None } else { Some(0) })
+        options.iter().position(|o| self.attribute(*o, "selected").is_some()).or_else(|| {
+            let single = self.attribute(select, "multiple").is_none();
+            options.iter().position(|o| single && self.attribute(*o, "disabled").is_none())
+        })
     }
 
     /// Makes option `index` the only selected one of the select.

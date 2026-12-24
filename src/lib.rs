@@ -20,6 +20,7 @@ pub mod storage;
 pub mod url;
 
 pub use loading::Loading;
+pub use forms::submission::FormPost;
 pub use script::{PageRequest, SelectOptionInfo};
 #[cfg(feature = "legacy-js")]
 mod javascript;
@@ -309,7 +310,7 @@ struct Page {
     /// timers and scripts going, and their changes repaint the frame.
     child_frames: std::collections::HashMap<usize, Browser>,
     /// Links followed inside frames, to load there.
-    frame_links: Vec<(usize, String)>,
+    frame_links: Vec<(usize, String, Option<FormPost>)>,
     /// What relative URLs in the page resolve against: its address, or its `<base href>`.
     base_url: String,
     /// The page's address.
@@ -963,16 +964,16 @@ impl Browser {
     }
 
     /// Submits the form `node` belongs to (pressing Enter in a field, or a
-    /// submit button). GET forms navigate to the action with the fields as
-    /// the query; other methods are not sent yet.
+    /// submit button).
     pub fn submit(&mut self, node: usize) -> bool {
         let Some(page) = self.page.as_ref() else { return false };
         let form = {
             let root = page.root.borrow();
-            form_of(&root, node)
+            forms::submission::form_of(&root, node)
         };
         let Some(form) = form else { return false };
-        let invalid = self.page.as_ref().map(|page| page.layout.invalid_controls(form)).unwrap_or_default();
+        let unchecked = |page: &Page| find_node(&page.root.borrow(), node).is_some_and(|n| n.get_attribute("formnovalidate").is_some());
+        let invalid = self.page.as_ref().filter(|page| !unchecked(page)).map(|page| page.layout.invalid_controls(form)).unwrap_or_default();
         if let Some(&first) = invalid.first() {
             for control in &invalid {
                 self.script.dispatch_event(*control, "invalid");
@@ -988,33 +989,47 @@ impl Browser {
     }
 
     /// The navigation a form submission makes once its submit event was not prevented:
-    /// a GET form navigates to its action with its fields as the query. `submitter` is the
+    /// a GET form navigates to its action with its fields as the query, a POST form sends them as
+    /// the body. `submitter` is the
     /// control that submitted it (its own button is included in the query).
     fn navigate_form(&mut self, form: usize, submitter: usize) -> bool {
         let Some(page) = self.page.as_mut() else { return false };
         let root = page.root.borrow();
         let Some(form_node) = find_node(&root, form) else { return false };
-        let method = form_node.get_attribute("method").unwrap_or("get").to_ascii_lowercase();
-        if method != "get" {
-            log::warn!(target: "browser", "form method {method} is not supported yet");
+        // The button that submits may say otherwise than the form.
+        let button = find_node(&root, submitter).filter(|_| submitter != form);
+        let says = |own: &str, form: &str| button.and_then(|b| b.get_attribute(own)).or_else(|| form_node.get_attribute(form)).map(|v| v.trim().to_string());
+        let method = says("formmethod", "method").unwrap_or_default().to_ascii_lowercase();
+        if method == "dialog" {
+            log::warn!(target: "browser", "form method dialog is not supported yet");
             return false;
         }
-        let action = form_node.get_attribute("action").filter(|a| !a.trim().is_empty()).unwrap_or(&page.url);
-        let Ok(mut url) = url::Url::parse_with_base(action.trim(), url::Url::parse(&page.base_url).ok().as_ref()) else {
+        let action = says("formaction", "action").filter(|a| !a.is_empty()).unwrap_or_else(|| page.url.clone());
+        let Ok(mut url) = url::Url::parse_with_base(&action, url::Url::parse(&page.base_url).ok().as_ref()) else {
             return false;
         };
-        let mut fields = Vec::new();
-        collect_form_fields(form_node, submitter, &mut fields);
-        let query: Vec<String> = fields
-            .iter()
-            .map(|(name, value)| format!("{}={}", form_encode(name), form_encode(value)))
-            .collect();
-        url.set_search(&query.join("&"));
-        url.set_hash("");
-        let new_tab = opens_new_tab(form_node.get_attribute("target"));
+        let entries = forms::submission::entries(&root, form_node, submitter);
+        let new_tab = opens_new_tab(says("formtarget", "target").as_deref());
+        let post = (method == "post" && matches!(url.scheme(), "http" | "https")).then(|| {
+            let (body, content_type) = forms::submission::encode(&entries, &says("formenctype", "enctype").unwrap_or_default());
+            let policy = forms::submission::referrer_policy(&root);
+            let (origin, referrer) = match url::Url::parse(&page.url) {
+                Ok(from) => forms::submission::sender(&policy, &from, &url),
+                Err(_) => ("null".to_string(), None),
+            };
+            FormPost { content_type, body, origin, referrer }
+        });
+        if post.is_none() {
+            url.set_search(&forms::submission::url_encoded(&entries));
+            url.set_hash("");
+        }
         drop(root);
         let url = url.to_string();
-        page.requests.push(if new_tab { PageRequest::OpenTab { url, background: false } } else { PageRequest::Navigate { url, replace: false } });
+        page.requests.push(match post {
+            Some(post) => PageRequest::Submit { url, post, new_tab },
+            None if new_tab => PageRequest::OpenTab { url, background: false },
+            None => PageRequest::Navigate { url, replace: false },
+        });
         true
     }
 
@@ -1543,9 +1558,14 @@ impl Browser {
     }
     
     pub async fn load_url(&mut self, url: &str) -> Result<(crate::rendering::DisplayList, String), Box<dyn Error>> {
+        self.load_from(url, None).await
+    }
+
+    /// Loads what the server answers to a form, or to a plain request without one.
+    async fn load_from(&mut self, url: &str, post: Option<&FormPost>) -> Result<(crate::rendering::DisplayList, String), Box<dyn Error>> {
         info!(target: "browser", "Starting request for URL: {}", url);
 
-        let fetched = self.networking.manager.fetch_document(url).await?;
+        let fetched = self.networking.manager.fetch_document(url, post).await?;
         debug!(target: "browser", "Status {} for {}", fetched.response.status.code, fetched.url);
         let raw_content = networking::document_text(&fetched.response, &fetched.url);
         self.load_html(&raw_content, &fetched.url).await
@@ -1885,7 +1905,7 @@ impl Browser {
     /// not nest further, and a page gets at most a few.
     async fn load_frames(&mut self) {
         for (node, child, url) in self.new_frames() {
-            let (node, Some((child, list))) = loading::load_frame(node, child, url).await else { continue };
+            let (node, Some((child, list))) = loading::load_frame(node, child, url, None).await else { continue };
             if let Some(page) = self.page.as_mut() {
                 page.layout.frames.borrow_mut().insert(node, std::sync::Arc::new(list));
                 page.layout.mark_dirty();
@@ -2587,6 +2607,102 @@ mod tests {
         let clip = items.iter().position(|i| matches!(i, crate::rendering::DisplayItem::Clip { width, height, .. } if *width == 200.0 && *height == 50.0));
         let text = items.iter().position(|i| matches!(i, crate::rendering::DisplayItem::Text { content, y, .. } if content == "inner" && *y >= 40.0));
         assert!(clip.is_some() && text.is_some() && clip < text, "{items:?}");
+    }
+
+    /// A server that hands each request it got to the test and answers with `answer(request)`.
+    fn telling_server(answer: impl Fn(&str) -> String + Send + 'static) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    let length = text.lines().find_map(|line| line.strip_prefix("content-length: ")?.parse::<usize>().ok()).unwrap_or(0);
+                    if read == 0 || text.split_once("\r\n\r\n").is_some_and(|(_, body)| body.len() >= length) {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                let _ = stream.write_all(answer(&request).as_bytes());
+                let _ = tell.send(request);
+            }
+        });
+        (base, told)
+    }
+
+    fn submitted(browser: &mut super::Browser) -> (String, super::FormPost, bool) {
+        let requests = browser.take_page_requests();
+        requests
+            .iter()
+            .find_map(|r| if let super::PageRequest::Submit { url, post, new_tab } = r { Some((url.clone(), post.clone(), *new_tab)) } else { None })
+            .unwrap_or_else(|| panic!("no form was sent: {requests:?}"))
+    }
+
+    #[tokio::test]
+    async fn a_login_form_is_posted_and_its_redirect_followed() {
+        let (base, told) = telling_server(|request| {
+            let (head, body) = if request.starts_with("POST /session") {
+                ("302 Found\r\nLocation: /home\r\nSet-Cookie: user=ann; HttpOnly; Path=/", "")
+            } else {
+                ("200 OK\r\nContent-Type: text/html", "<html><body>welcome</body></html>")
+            };
+            format!("HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+        });
+        let (mut browser, _rx) = page_with_log("<html></html>").await;
+        let html = "<html><body><form id=f action='/session?a=1' method=post><input type=hidden name=token value='a+b/c='><input id=l name=login><input name=password type=password value='p&amp;ss w\u{f6}rd'>\
+<input type=checkbox name=stay checked><input name=off value=1 disabled><fieldset disabled><input name=off2 value=1></fieldset><button name=commit value='Sign in' id=b>Go</button><button name=other>No</button></form><input form=f name=apart value=2></body></html>";
+        browser.load_html(html, &format!("{base}/login?next=1#x")).await.unwrap();
+        browser.script.run_host_call("document.getElementById('l').value = 'ann'; document.getElementById('b').click();");
+        browser.pump();
+        let (url, post, new_tab) = submitted(&mut browser);
+        assert_eq!((url.as_str(), new_tab), (format!("{base}/session?a=1").as_str(), false));
+        assert!(!format!("{post:?}").contains("ss"), "a password is never logged");
+        let loading = browser.begin_from(&url, Some(&post)).await.unwrap();
+        assert_eq!(loading.url(), format!("{base}/home"));
+        let sent = told.recv().unwrap();
+        assert!(sent.ends_with("\r\n\r\ntoken=a%2Bb%2Fc%3D&login=ann&password=p%26ss+w%C3%B6rd&stay=on&commit=Sign+in&apart=2"), "{sent}");
+        for line in ["POST /session?a=1 HTTP/1.1".to_string(), "content-type: application/x-www-form-urlencoded".into(), format!("origin: {base}"), format!("referer: {base}/login?next=1")] {
+            assert!(sent.lines().any(|l| l == line), "{line} in {sent}");
+        }
+        let followed = told.recv().unwrap();
+        assert!(followed.starts_with("GET /home") && followed.contains("cookie: user=ann"), "{followed}");
+        assert!(!followed.contains("content-") && !followed.contains("origin"), "{followed}");
+    }
+
+    #[tokio::test]
+    async fn a_button_says_where_and_how_its_form_is_sent() {
+        let (mut browser, rx) = page_with_log("<html><head><meta name=referrer content=no-referrer></head><body><form action='/a' id=f><input name='a\"b' value='1'><textarea name=t>x\ny</textarea><input type=file name=doc>\
+<select name=s><option disabled selected>none<option value=2>two</select><select name=m multiple><option selected>one  a<option selected>b</select>\
+<button id=b formmethod=POST formaction='/up' formenctype='multipart/form-data' formtarget=_blank>go</button><input type=image id=i name=p formmethod=post formenctype='text/plain'></form></body></html>").await;
+        browser.script.run_host_call("document.getElementById('b').click();");
+        browser.pump();
+        let (url, post, new_tab) = submitted(&mut browser);
+        assert!(url.ends_with("/up") && new_tab);
+        assert_eq!((post.origin.as_str(), &post.referrer), ("null", &None));
+        let boundary = post.content_type.strip_prefix("multipart/form-data; boundary=").unwrap();
+        let part = |name: &str, more: &str, value: &str| format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"{more}\r\n\r\n{value}\r\n");
+        let expected = [
+            part("a%22b", "", "1"),
+            part("t", "", "x\r\ny"),
+            part("doc", "; filename=\"\"\r\nContent-Type: application/octet-stream", ""),
+            part("m", "", "one a"),
+            part("m", "", "b"),
+            format!("--{boundary}--\r\n"),
+        ];
+        assert_eq!(String::from_utf8(post.body).unwrap(), expected.concat());
+        browser.script.run_host_call("document.getElementById('i').click();");
+        browser.pump();
+        let (_, post, _) = submitted(&mut browser);
+        assert!(String::from_utf8(post.body).unwrap().ends_with("m=b\r\np.x=0\r\np.y=0\r\n"));
+        logged(&rx);
+        let entries = page_log(&mut browser, &rx, "var d = new FormData(document.getElementById('f'), document.getElementById('b')); console.log(d.getAll('m').join(), d.get('t').length, d.get('doc').name === '', d.has('s'), d.get('a\"b'));");
+        assert_eq!(entries, ["one a,b 3 true false 1"]);
     }
 
     #[tokio::test]
@@ -6073,17 +6189,6 @@ fn parent_of(node: &dom::Node, id: usize) -> Option<usize> {
     walk(node, id).flatten()
 }
 
-fn form_of(node: &dom::Node, id: usize) -> Option<usize> {
-    fn walk(node: &dom::Node, id: usize, form: Option<usize>) -> Option<Option<usize>> {
-        let form = if node.is_element("form") { Some(node.id()) } else { form };
-        if node.id() == id {
-            return Some(form);
-        }
-        node.children().iter().find_map(|child| walk(child, id, form))
-    }
-    walk(node, id, None).flatten()
-}
-
 fn uncheck_radios(node: &mut dom::Node, group: &str) {
     if node.is_element("input")
         && node.get_attribute("type").is_some_and(|t| t.eq_ignore_ascii_case("radio"))
@@ -6096,87 +6201,3 @@ fn uncheck_radios(node: &mut dom::Node, group: &str) {
     }
 }
 
-/// The form data set a submission sends: named, enabled fields in tree
-/// order; checkboxes and radio buttons only when checked; of the submit
-/// buttons only `submitter`.
-fn collect_form_fields(node: &dom::Node, submitter: usize, out: &mut Vec<(String, String)>) {
-    let name = node.get_attribute("name").filter(|n| !n.is_empty());
-    let enabled = node.get_attribute("disabled").is_none();
-    if let (Some(name), true) = (name, enabled) {
-        if node.is_element("input") {
-            let kind = node.get_attribute("type").unwrap_or("text").to_ascii_lowercase();
-            let value = node.get_attribute("value").unwrap_or("").to_string();
-            match kind.as_str() {
-                "checkbox" | "radio" => {
-                    if node.get_attribute("checked").is_some() {
-                        out.push((name.to_string(), if value.is_empty() { "on".into() } else { value }));
-                    }
-                }
-                "submit" | "image" | "button" | "reset" => {
-                    if node.id() == submitter && kind == "submit" {
-                        out.push((name.to_string(), value));
-                    }
-                }
-                "file" => {}
-                _ => out.push((name.to_string(), value)),
-            }
-        } else if node.is_element("textarea") {
-            let mut text = String::new();
-            node.collect_text(&mut text);
-            out.push((name.to_string(), text));
-        } else if node.is_element("select") {
-            let mut options = Vec::new();
-            selected_options(node, &mut options);
-            for value in options {
-                out.push((name.to_string(), value));
-            }
-        } else if node.is_element("button") && node.id() == submitter {
-            out.push((name.to_string(), node.get_attribute("value").unwrap_or("").to_string()));
-        }
-    }
-    for child in node.children() {
-        collect_form_fields(child, submitter, out);
-    }
-}
-
-/// The values of a `<select>`'s selected options (the first option when
-/// none is marked).
-fn selected_options(select: &dom::Node, out: &mut Vec<String>) {
-    fn options<'a>(node: &'a dom::Node, out: &mut Vec<&'a dom::Node>) {
-        for child in node.children() {
-            if child.is_element("option") {
-                out.push(child);
-            } else {
-                options(child, out);
-            }
-        }
-    }
-    let mut all = Vec::new();
-    options(select, &mut all);
-    let value = |option: &dom::Node| {
-        option.get_attribute("value").map(str::to_string).unwrap_or_else(|| {
-            let mut text = String::new();
-            option.collect_text(&mut text);
-            text.trim().to_string()
-        })
-    };
-    let chosen: Vec<String> = all.iter().filter(|o| o.get_attribute("selected").is_some()).map(|o| value(o)).collect();
-    if chosen.is_empty() {
-        out.extend(all.first().map(|o| value(o)));
-    } else {
-        out.extend(chosen);
-    }
-}
-
-/// `application/x-www-form-urlencoded` serialization of one name or value.
-fn form_encode(text: &str) -> String {
-    let mut out = String::new();
-    for byte in text.bytes() {
-        match byte {
-            b'*' | b'-' | b'.' | b'_' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => out.push(byte as char),
-            b' ' => out.push('+'),
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
-}

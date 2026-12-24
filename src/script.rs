@@ -56,6 +56,8 @@ pub enum PageRequest {
     /// Load `url` (`location.href = ...`, `location.assign/replace/reload`).
     /// With `replace`, the new page takes the current history entry.
     Navigate { url: String, replace: bool },
+    /// Load what `url` answers to the form `post`, in a new tab when `new_tab` is set.
+    Submit { url: String, post: crate::FormPost, new_tab: bool },
     /// The document's URL changed without a load (`history.pushState`,
     /// `replaceState`, fragment changes): update the address and history.
     UrlChanged { url: String, replace: bool },

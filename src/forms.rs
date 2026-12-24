@@ -2,6 +2,7 @@
 //! fail `required`, `pattern`, `type=email|url|number`, `min` and `max`.
 
 mod pattern;
+pub mod submission;
 
 use crate::dom::Node;
 use crate::locale::Text;
@@ -50,7 +51,18 @@ pub fn value_of(node: &Node) -> String {
 }
 
 fn options(select: &Node) -> Vec<&Node> {
-    select.children().iter().filter(|c| c.is_element("option")).collect()
+    fn collect<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
+        for child in node.children() {
+            if child.is_element("option") {
+                out.push(child);
+            } else if child.is_element("optgroup") {
+                collect(child, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(select, &mut out);
+    out
 }
 
 fn selected_option(select: &Node) -> Option<&Node> {
@@ -58,14 +70,14 @@ fn selected_option(select: &Node) -> Option<&Node> {
     all.iter().copied().find(|o| o.get_attribute("selected").is_some()).or(all.first().copied())
 }
 
-/// An option's value: its `value` attribute, or its text.
+/// An option's value: its `value` attribute, or its text with the spaces collapsed.
 pub fn option_value(option: &Node) -> String {
     match option.get_attribute("value") {
         Some(v) => v.to_string(),
         None => {
             let mut text = String::new();
             option.collect_text(&mut text);
-            text
+            text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
         }
     }
 }

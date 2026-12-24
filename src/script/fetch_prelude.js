@@ -203,9 +203,50 @@
 
   // ---- FormData -----------------------------------------------------------------
 
-  function FormData(form) {
+  function FormData(form, submitter) {
+    if (!(this instanceof FormData)) throw new TypeError("Failed to construct 'FormData': Please use the 'new' operator");
     this.__entries = [];
+    if (form === undefined) return;
+    if (!form || form.tagName !== 'FORM') throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
+    var data = this;
+    Array.prototype.forEach.call(form.elements, function (control) {
+      if (control.disabled || control.closest('datalist')) return;
+      var group = control.closest('fieldset[disabled]');
+      if (group && !(group.firstElementChild && group.firstElementChild.tagName === 'LEGEND' && group.firstElementChild.contains(control))) return;
+      var name = control.getAttribute('name');
+      if (!name) return;
+      if (control.tagName === 'SELECT') {
+        Array.prototype.forEach.call(control.options, function (option) { if (option.selected && !option.disabled) data.append(name, option.value); });
+        return;
+      }
+      if (control.tagName === 'TEXTAREA') return data.append(name, control.value);
+      if (control.tagName === 'BUTTON') return control === submitter ? data.append(name, control.value) : undefined;
+      if (control.tagName !== 'INPUT') return;
+      switch (control.type) {
+        case 'checkbox': case 'radio':
+          if (control.checked) data.append(name, control.value);
+          break;
+        case 'submit':
+          if (control === submitter) data.append(name, control.value);
+          break;
+        case 'button': case 'reset': case 'image': break;
+        case 'file':
+          var files = control.files || [];
+          if (!files.length) data.append(name, new File([], '', { type: 'application/octet-stream' }));
+          for (var i = 0; i < files.length; i++) data.append(name, files[i]);
+          break;
+        default: data.append(name, control.value);
+      }
+    });
+    form.dispatchEvent(new FormDataEvent('formdata', { bubbles: true, formData: this }));
   }
+  function FormDataEvent(type, init) {
+    var event = Reflect.construct(Event, [type, init], FormDataEvent);
+    event.formData = init && init.formData;
+    return event;
+  }
+  FormDataEvent.prototype = Object.create(Event.prototype, { constructor: { value: FormDataEvent, writable: true, configurable: true } });
+  window.FormDataEvent = FormDataEvent;
   function asEntryValue(value, filename) {
     if (value instanceof Blob) {
       if (value instanceof File && filename === undefined) return value;

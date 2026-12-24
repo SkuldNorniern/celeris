@@ -107,9 +107,20 @@ impl NetworkManager {
     }
 
     /// Fetches the document at `url`, with the address it came from in the end: the page's own.
-    pub async fn fetch_document(&self, url: &str) -> Result<Fetched, NetworkError> {
+    /// A form's `post` is sent once, and its answer is never kept.
+    pub async fn fetch_document(&self, url: &str, post: Option<&crate::FormPost>) -> Result<Fetched, NetworkError> {
         let accept = "text/html,application/xhtml+xml,application/xml;q=0.9,image/*;q=0.8,*/*;q=0.7";
-        let mut fetched = self.fetch_with(url, vec![("Accept".into(), accept.into()), ("Upgrade-Insecure-Requests".into(), "1".into())]).await?;
+        let mut headers = vec![("Accept".to_string(), accept.to_string()), ("Upgrade-Insecure-Requests".into(), "1".into())];
+        let mut fetched = match post {
+            Some(post) => {
+                headers.extend([("Content-Type".into(), post.content_type.clone()), ("Origin".into(), post.origin.clone())]);
+                headers.extend(post.referrer.clone().map(|referrer| ("Referer".into(), referrer)));
+                // What was kept of the address is out of date once something is posted to it.
+                self.cache.lock().await.remove(url);
+                self.send_request(&OutgoingRequest { method: "POST".into(), headers, body: post.body.clone(), ..OutgoingRequest::get(url) }).await?
+            }
+            None => self.fetch_with(url, headers).await?,
+        };
         // A redirect that names no fragment keeps the one asked for.
         if let Some((_, fragment)) = url.split_once('#')
             && !fetched.url.contains('#')
@@ -168,6 +179,7 @@ impl NetworkManager {
         let mut method = spec.method.clone();
         let mut body = spec.body.clone();
         let mut current = spec.url.clone();
+        let mut headers = spec.headers.clone();
 
         for hop in 0..MAX_REDIRECTS {
             let uri = Uri::parse(&current)?;
@@ -183,7 +195,7 @@ impl NetworkManager {
                 .header("Accept", "*/*")
                 .header("Accept-Encoding", "gzip, deflate, identity")
                 .header("Accept-Language", user_agent::accept_language());
-            for (name, value) in &spec.headers {
+            for (name, value) in &headers {
                 builder = builder.header(name.as_str(), value.as_str());
             }
             if let Some(cookies) = cookie_header.as_deref() {
@@ -225,8 +237,23 @@ impl NetworkManager {
                     // 303 always becomes GET; 301 and 302 turn a POST into GET.
                     let becomes_get = code == 303 || (matches!(code, 301 | 302) && method == "POST");
                     if becomes_get {
-                        method = "GET".to_string();
+                        if method != "HEAD" {
+                            method = "GET".to_string();
+                        }
                         body.clear();
+                        headers.retain(|(name, _)| !name.to_ascii_lowercase().starts_with("content-"));
+                    }
+                    // Another site never sees the login of this one, and is told when the request
+                    // came to it by way of a third.
+                    let origin = |url: &str| crate::url::Url::parse(url).map(|url| url.origin()).unwrap_or_default();
+                    let (from, to) = (origin(&current), origin(&next));
+                    if from == to {
+                        headers.retain(|(name, value)| !becomes_get || !name.eq_ignore_ascii_case("origin") || *value != from);
+                    } else {
+                        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+                        for (_, value) in headers.iter_mut().filter(|(name, value)| name.eq_ignore_ascii_case("origin") && *value != from) {
+                            *value = "null".to_string();
+                        }
                     }
                     current = next;
                     continue;

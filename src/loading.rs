@@ -100,7 +100,12 @@ impl Browser {
     /// Starts loading `url`: when this returns the page is laid out and takes input, and
     /// `load_step` does the rest.
     pub async fn begin_url(&mut self, url: &str) -> Result<Loading, Box<dyn Error>> {
-        let fetched = self.networking.manager.fetch_document(url).await?;
+        self.begin_from(url, None).await
+    }
+
+    /// As `begin_url`, sending `post` when a form asked for the page.
+    pub async fn begin_from(&mut self, url: &str, post: Option<&crate::FormPost>) -> Result<Loading, Box<dyn Error>> {
+        let fetched = self.networking.manager.fetch_document(url, post).await?;
         self.begin_html(&networking::document_text(&fetched.response, &fetched.url), &fetched.url).await
     }
 
@@ -128,7 +133,7 @@ impl Browser {
             }
             loading.stage = Stage::Rest;
             for (node, child, url) in self.new_frames() {
-                loading.frames.push(Box::pin(load_frame(node, child, url)));
+                loading.frames.push(Box::pin(load_frame(node, child, url, None)));
             }
             return Some(true);
         }
@@ -184,8 +189,8 @@ impl Browser {
 }
 
 /// Loads one frame's document with its pictures.
-pub(crate) async fn load_frame(node: usize, mut child: Browser, url: String) -> (usize, Option<(Browser, rendering::DisplayList)>) {
-    match Box::pin(child.load_url(&url)).await {
+pub(crate) async fn load_frame(node: usize, mut child: Browser, url: String, post: Option<crate::FormPost>) -> (usize, Option<(Browser, rendering::DisplayList)>) {
+    match Box::pin(child.load_from(&url, post.as_ref())).await {
         Ok((list, _)) => {
             let list = if child.load_images().await { child.reflow().unwrap_or(list) } else { list };
             (node, Some((child, list)))
