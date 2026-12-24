@@ -2552,7 +2552,7 @@ impl<'a> Context<'a> {
                         continue;
                     }
                     let opacity = fades.get(id).copied().unwrap_or(1.0);
-                    let baseline = baseline - style.rise;
+                    let baseline = baseline - y - style.rise;
                     let top = baseline - style.font_size * 0.9 - decor.padding[0] - style.border[0];
                     let bottom = baseline + style.font_size * 0.25 + decor.padding[2] + style.border[2];
                     let (x0, x1) = (start + decor.margin_left_if(start == line.start_of(*id, &atoms)), end);
@@ -4208,6 +4208,7 @@ fn break_lines(atoms: &[Atom], room: &dyn Fn(f32) -> (f32, f32), line_estimate: 
         *width = room_w;
         lines.push(std::mem::replace(line, Line { placed: Vec::new(), width: 0.0, offset, room: room_w, forced: false }));
     };
+    let leads = |i: usize| matches!(atoms[i..].iter().find(|a| !matches!(a, Atom::Edge { .. })), Some(Atom::Word { .. } | Atom::Box { .. }));
     let mut i = 0;
     while i < atoms.len() {
         match &atoms[i] {
@@ -4224,7 +4225,8 @@ fn break_lines(atoms: &[Atom], room: &dyn Fn(f32) -> (f32, f32), line_estimate: 
                 x = 0.0;
                 i += 1;
             }
-            Atom::Edge { width: w, .. } => {
+            // The start of an inline box goes with what comes first in it.
+            Atom::Edge { width: w, .. } if !leads(i) => {
                 if let Some((si, sw)) = pending_space.take() {
                     line.placed.push((si, x));
                     x += sw;
@@ -4238,7 +4240,7 @@ fn break_lines(atoms: &[Atom], room: &dyn Fn(f32) -> (f32, f32), line_estimate: 
                 line.placed.push((i, x + gap));
                 i += 1;
             }
-            Atom::Word { .. } | Atom::Box { .. } => {
+            Atom::Edge { .. } | Atom::Word { .. } | Atom::Box { .. } => {
                 // A word and following glued pieces (no space between)
                 // break as one unit.
                 let mut j = i;
@@ -4252,8 +4254,8 @@ fn break_lines(atoms: &[Atom], room: &dyn Fn(f32) -> (f32, f32), line_estimate: 
                     };
                     j += 1;
                     let glued = j < atoms.len()
-                        && matches!(&atoms[j], Atom::Word { .. } | Atom::Edge { .. })
-                        && !matches!(&atoms[j - 1], Atom::Box { .. });
+                        && (matches!(&atoms[j], Atom::Word { .. } | Atom::Edge { .. }) && !matches!(&atoms[j - 1], Atom::Box { .. })
+                            || matches!(&atoms[j], Atom::Box { .. }) && atoms[i..j].iter().all(|a| matches!(a, Atom::Edge { .. })));
                     if !glued {
                         break;
                     }
@@ -4318,6 +4320,25 @@ mod tests {
         let cascade = StyleEngine::new(sheet).cascade(&root, &Media { width, height: 600.0, dark: false });
         let list = layout(&root, &cascade, &Fixed, Viewport { width, height: 600.0 }, &ImageSizes::new(), &Frames::new(), &Default::default());
         (list, ids)
+    }
+
+    #[test]
+    fn an_inline_box_on_a_later_line_is_painted_behind_its_own_text() {
+        // Each letter is 5 wide: "aaaa bbbb" fills the first line, the box goes to the third with its padding.
+        let (list, _) = laid_out("<p>aaaa bbbb cccc dddd <code>ee</code></p>", "body, p { margin: 0 } p { font-size: 10px; line-height: 20px } code { font-size: 10px; background: #ff0000; padding: 0 4px }", 48.0);
+        let mut boxes = Vec::new();
+        let mut text = None;
+        for item in list.items() {
+            match item {
+                DisplayItem::Rectangle { x, y, width, height, .. } => boxes.push((*x, *y, *width, *height)),
+                DisplayItem::Text { content, x, y, .. } if content == "ee" => text = Some((*x, *y)),
+                _ => {}
+            }
+        }
+        let (tx, ty) = text.expect("the box's text");
+        assert_eq!(boxes.len(), 1, "{boxes:?}");
+        let (x, y, w, h) = boxes[0];
+        assert!(ty > 40.0 && x == 0.0 && tx == 4.0 && w == 18.0 && y < ty && y + h > ty + 8.0, "{boxes:?} {tx} {ty}");
     }
 
     #[test]
