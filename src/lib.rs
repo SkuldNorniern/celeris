@@ -2394,31 +2394,28 @@ impl Browser {
 
         let mut entries: Vec<rendering::SheetEntry> = Vec::new();
         let mut css_sources = Vec::new();
-        let page_has_shadow = rendering::shadow::has_shadow_root_in(root);
 
         // Collect inline styles and external stylesheet URLs
         self.collect_css_sources(root, &mut css_sources);
         log::info!(target: "browser", "Found {} CSS sources", css_sources.len());
 
         for source in css_sources {
-            // Rules read before stay as they are; those of a shadow tree depend on the whole page.
+            // Rules read before stay as they are.
             let (CssSource::Inline(key, _, owner) | CssSource::External(key, _, owner)) = &source;
             let same = |entry: &&rendering::SheetEntry| entry.owner == *owner && entry.key == *key && !entry.rules.is_empty();
-            if !page_has_shadow && let Some(entry) = known.iter().find(same) {
+            if let Some(entry) = known.iter().find(same) {
                 entries.push(entry.clone());
                 continue;
             }
             match source {
                 CssSource::Inline(css, scope, owner) => {
-                    entries.push(rendering::SheetEntry { owner, key: css.clone(), rules: Vec::new() });
+                    entries.push(rendering::SheetEntry { owner, key: css.clone(), rules: Vec::new(), scope, edited: false });
                     log::debug!(target: "browser", "Parsing inline CSS ({} chars)", css.len());
                     let mut parser = css::parser::CssParser::new(css.clone());
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse())) {
                         Ok(parsed) => {
                             log::debug!(target: "browser", "Parsed {} CSS rules from inline styles", parsed.rules().len());
-                            for rule in rendering::shadow::stylesheet_rules(parsed.rules(), scope, page_has_shadow) {
-                                if let Some(entry) = entries.last_mut() { entry.rules.push(rule); }
-                            }
+                            if let Some(entry) = entries.last_mut() { entry.rules = parsed.rules().to_vec(); }
                         }
                         Err(e) => {
                             log::error!(target: "browser", "CSS parsing panic in inline styles: {:?}", e);
@@ -2427,7 +2424,7 @@ impl Browser {
                     }
                 }
                 CssSource::External(href, scope, owner) => {
-                    entries.push(rendering::SheetEntry { owner, key: href.clone(), rules: Vec::new() });
+                    entries.push(rendering::SheetEntry { owner, key: href.clone(), rules: Vec::new(), scope, edited: false });
                     let Some(base) = base_uri else { continue };
                     let resolved = match base.resolve_reference(&href) {
                         Ok(r) => r,
@@ -2462,9 +2459,7 @@ impl Browser {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse())) {
                         Ok(parsed) => {
                             log::debug!(target: "browser", "Parsed {} CSS rules from {}", parsed.rules().len(), resolved);
-                            for rule in rendering::shadow::stylesheet_rules(parsed.rules(), scope, page_has_shadow) {
-                                if let Some(entry) = entries.last_mut() { entry.rules.push(rule); }
-                            }
+                            if let Some(entry) = entries.last_mut() { entry.rules = parsed.rules().to_vec(); }
                         }
                         Err(e) => {
                             log::error!(target: "browser", "CSS parsing panic in {}: {:?}", resolved, e);

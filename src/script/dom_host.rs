@@ -118,7 +118,7 @@ const DECLARED: u32 = 7002;
 const INVALID: u32 = 7007;
 /// `element.__celerisValidationMessage()`: the message for the element's failed constraint, in the page's language.
 const VALIDATION_MESSAGE: u32 = 7023;
-/// `document.__celerisSetAdoptedCss(text)`: adds the rules of CSS text to the page.
+/// `document.__celerisSetAdoptedCss(text, root)`: adds the rules of CSS text to the page or to a shadow root.
 const SET_ADOPTED_CSS: u32 = 7003;
 /// `document.__celerisParseCss(text)`: the rules of CSS text as JSON, for the CSSOM.
 const PARSE_CSS: u32 = 7004;
@@ -569,7 +569,7 @@ impl DocumentHost {
             (WRAP_NODE, "__celeris_wrap", 1),
             (NODE_AT, "__celerisNodeAt", 2),
             (SHOW_MEDIA, "__celerisShowMedia", 4),
-            (SET_ADOPTED_CSS, "__celerisSetAdoptedCss", 1),
+            (SET_ADOPTED_CSS, "__celerisSetAdoptedCss", 2),
             (PARSE_CSS, "__celerisParseCss", 1),
             (SCROLL_POS, "__celerisScroll", 3),
             (CONTAINERS, "__celerisContainers", 0),
@@ -1186,7 +1186,8 @@ impl DocumentHost {
             }
             SET_ADOPTED_CSS => {
                 let text = string_argument(args, 0)?;
-                let added = self.layout.as_ref().map_or(0, |layout| layout.set_adopted_css(&text));
+                let scope = if matches!(args.get(1), Some(Value::Object(_))) { Some(self.node_argument(args, 1)?) } else { None };
+                let added = self.layout.as_ref().map_or(0, |layout| layout.set_adopted_css(scope, &text));
                 Ok(Value::Int(added as i32))
             }
             PARSE_DOCUMENT => {

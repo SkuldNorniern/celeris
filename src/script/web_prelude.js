@@ -898,7 +898,7 @@
     if (!(this instanceof CSSStyleSheet)) throw new TypeError("Failed to construct 'CSSStyleSheet': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
     this.__text = '';
     this.__cache = null;
-    this.__adopted = false;
+    this.__adopters = [];
     this.disabled = false;
     this.ownerNode = null;
     this.title = null;
@@ -931,7 +931,7 @@
     if (this.ownerNode) this.ownerNode.textContent = text;
     else this.__text = text;
     this.__cache = { text: text, model: model };
-    if (this.__adopted) syncAdopted();
+    syncAdopters(this);
   };
   Object.defineProperty(CSSStyleSheet.prototype, 'cssRules', {
     get: function () {
@@ -975,7 +975,7 @@
     if (this.ownerNode) this.ownerNode.textContent = String(text);
     else this.__text = String(text);
     this.__cache = null;
-    if (this.__adopted) syncAdopted();
+    syncAdopters(this);
   };
   CSSStyleSheet.prototype.replace = function (text) {
     this.replaceSync(text);
@@ -1049,26 +1049,48 @@
     },
     configurable: true, enumerable: true
   });
-  var adoptedSheets = [];
-  // The page's adopted rules are the adopted sheets' text, in order.
-  function syncAdopted() {
-    var text = adoptedSheets.map(function (sheet) { return sheet.__source(); }).join('\n');
-    if (typeof document.__celerisSetAdoptedCss === 'function') document.__celerisSetAdoptedCss(text);
+  // The sheets a document or shadow root adopted. Their rules are the sheets' text, in order.
+  var adoptedBy = new WeakMap();
+  function syncAdopted(target) {
+    var list = adoptedBy.get(target);
+    var text = list.sheets.filter(function (sheet) { return !sheet.disabled; }).map(function (sheet) { return sheet.__source(); }).join('\n');
+    if (list.text === text) return;
+    list.text = text;
+    if (typeof document.__celerisSetAdoptedCss === 'function') document.__celerisSetAdoptedCss(text, target === document ? undefined : target);
   }
-  Object.defineProperty(document, 'adoptedStyleSheets', {
-    get: function () { return adoptedSheets; },
-    set: function (value) {
-      var next = Array.prototype.slice.call(value || []);
-      for (var i = 0; i < next.length; i++) {
-        if (!(next[i] instanceof CSSStyleSheet)) throw new TypeError("Failed to set 'adoptedStyleSheets' on 'Document': Failed to convert value to 'CSSStyleSheet'.");
-      }
-      adoptedSheets.forEach(function (sheet) { sheet.__adopted = false; });
-      next.forEach(function (sheet) { sheet.__adopted = true; });
-      adoptedSheets = next;
-      syncAdopted();
-    },
+  function syncAdopters(sheet) { sheet.__adopters.forEach(syncAdopted); }
+  function setAdopted(target, value) {
+    var next = Array.prototype.slice.call(value || []);
+    for (var i = 0; i < next.length; i++) {
+      if (!(next[i] instanceof CSSStyleSheet)) throw new TypeError("Failed to set 'adoptedStyleSheets' on 'Document': Failed to convert value to 'CSSStyleSheet'.");
+    }
+    var list = adoptedBy.get(target);
+    if (list) list.sheets.forEach(function (sheet) { sheet.__adopters = sheet.__adopters.filter(function (other) { return other !== target; }); });
+    else adoptedBy.set(target, list = { sheets: [], text: '', shown: null });
+    list.sheets = next;
+    next.forEach(function (sheet) { if (sheet.__adopters.indexOf(target) < 0) sheet.__adopters.push(target); });
+    syncAdopted(target);
+  }
+  // The list itself can be changed too: `document.adoptedStyleSheets.push(sheet)`.
+  function adoptedOf(target) {
+    var list = adoptedBy.get(target);
+    if (!list) adoptedBy.set(target, list = { sheets: [], text: '', shown: null });
+    if (!list.shown || list.of !== list.sheets) {
+      list.of = list.sheets;
+      list.shown = new Proxy(list.sheets, { set: function (sheets, key, value) {
+        sheets[key] = value;
+        if (key === 'length') { list.sheets = []; setAdopted(target, sheets); list.sheets = list.of = sheets; }
+        return true;
+      } });
+    }
+    return list.shown;
+  }
+  var adoptedProperty = {
+    get: function () { return adoptedOf(this); },
+    set: function (value) { setAdopted(this, value); },
     configurable: true, enumerable: true
-  });
+  };
+  Object.defineProperty(window.Document.prototype, 'adoptedStyleSheets', adoptedProperty);
 
   // ---- WebSocket -----------------------------------------------------------------
   // The socket runs on its own thread in the engine; these events reach the
@@ -2249,6 +2271,8 @@
     var has = { host: root.parentNode, mode: root.getAttribute('data-mode'), nodeType: 11, nodeName: '#document-fragment',
       delegatesFocus: root.hasAttribute('data-delegates'), slotAssignment: 'named', clonable: false, serializable: false };
     for (var name in has) Object.defineProperty(root, name, { value: has[name], configurable: true });
+    Object.defineProperty(root, 'adoptedStyleSheets', adoptedProperty);
+    Object.defineProperty(root, 'styleSheets', { configurable: true, get: function () { return Array.prototype.map.call(this.querySelectorAll('style'), styleSheetOf); } });
     return root;
   }
   // The nodes a slot shows: its host's children that name it, the first such slot only.
@@ -2401,6 +2425,7 @@
   ShadowRoot.prototype = Object.create(DocumentFragment.prototype);
   ShadowRoot.prototype.constructor = ShadowRoot;
   define(window, 'ShadowRoot', ShadowRoot);
+  Object.defineProperty(ShadowRoot.prototype, 'adoptedStyleSheets', adoptedProperty);
   [ShadowRoot, window.DocumentFragment].forEach(function (type) {
     Object.defineProperty(type, Symbol.hasInstance, { configurable: true, value: function (value) {
       return (this === type && !!value && value.tagName === SHADOW_ROOT_TAG) || Function.prototype[Symbol.hasInstance].call(this, value);

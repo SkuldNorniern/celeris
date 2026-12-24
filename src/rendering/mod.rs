@@ -431,7 +431,7 @@ impl Renderer {
         frames: &flow::Frames,
     ) -> DisplayList {
         let viewport = (self.layout_engine.viewport_width(), self.layout_engine.viewport_height());
-        layout_page(root, styles, images, frames, self.layout_engine.measure(), viewport, false, &HashMap::new(), &mut HashMap::new(), None).0
+        layout_page(root, styles, images, frames, self.layout_engine.measure(), viewport, false, &HashMap::new(), &mut HashMap::new(), None, &shadow::Names::new()).0
     }
 
     /// The text measure layout uses, shared so a layout service can lay out with it too.
@@ -494,10 +494,11 @@ pub fn layout_page(
     scrolls: &HashMap<usize, f32>,
     sizes: &mut HashMap<usize, crate::css::container::ContainerBox>,
     known: Option<crate::css::style::Cascade>,
+    scopes: &shadow::Names,
 ) -> (DisplayList, crate::css::style::Cascade) {
     let viewport = computed::Viewport { width: width as f32, height: height as f32 };
     let media = crate::css::style::Media { width: viewport.width, height: viewport.height, dark };
-    let composed = crate::script::profile::part(crate::script::profile::COMPOSE, || shadow::compose(root));
+    let composed = crate::script::profile::part(crate::script::profile::COMPOSE, || shadow::compose(root, scopes));
     let root: &crate::dom::Node = &composed;
     let style = |sizes: &HashMap<usize, crate::css::container::ContainerBox>| {
         let cascading = crate::script::profile::enabled().then(std::time::Instant::now);
@@ -579,8 +580,15 @@ pub struct LayoutService {
     quirks: std::cell::Cell<bool>,
     /// Whether the page prefers a dark colour scheme.
     dark: std::cell::Cell<bool>,
-    /// The rules adopted sheets add, after the page's own.
-    adopted: std::cell::RefCell<Vec<crate::css::rules::Rule>>,
+    /// The sheets the page and its shadow roots adopted, each as one text, after their own.
+    adopted: std::cell::RefCell<Vec<Adopted>>,
+    /// The adopted sheets changed since `styles` was built.
+    adopted_changed: std::cell::Cell<bool>,
+    scopes: std::cell::RefCell<shadow::Names>,
+    /// What `styles` was built from.
+    built_from: std::cell::RefCell<Vec<String>>,
+    /// Whether the page had a shadow root then.
+    shadowed: std::cell::Cell<bool>,
     /// The border box of each element in the current layout (the union of its fragments).
     element_index: std::cell::RefCell<ElementIndex>,
     /// Whether `cascade` matches the page as it is now. A change clears it; a restyle or a layout sets it.
@@ -606,6 +614,17 @@ pub struct SheetEntry {
     pub owner: usize,
     pub key: String,
     pub rules: Vec<crate::css::rules::Rule>,
+    /// The shadow root it is in.
+    pub scope: Option<usize>,
+    /// A script changed the rules, which the text no longer tells.
+    pub edited: bool,
+}
+
+/// What a document (`None`) or a shadow root adopted.
+struct Adopted {
+    scope: Option<usize>,
+    text: String,
+    rules: std::rc::Rc<Vec<crate::css::rules::Rule>>,
 }
 
 /// A CSSOM change to a sheet's top-level rules.
@@ -626,11 +645,12 @@ pub(crate) fn parse_css(text: &str) -> Vec<crate::css::rules::Rule> {
 
 /// The `<style>` elements (keyed by their text) and `<link rel=stylesheet>`
 /// elements (keyed by their href) under `node`, in document order, as
-/// `(element, key, is_style)`.
-fn collect_sheet_nodes(node: &crate::dom::Node, out: &mut Vec<(usize, String, bool)>) {
+/// `(element, key, is_style, shadow root)`.
+fn collect_sheet_nodes(node: &crate::dom::Node, scope: Option<usize>, out: &mut Vec<(usize, String, bool, Option<usize>)>) {
     if node.is_element("template") {
         return;
     }
+    let scope = if node.is_element(shadow::SHADOW_ROOT_TAG) { Some(node.id()) } else { scope };
     if let crate::dom::NodeType::Element { tag_name, attributes, .. } = node.node_type() {
         if tag_name.eq_ignore_ascii_case("style") {
             let text: String = node
@@ -641,19 +661,19 @@ fn collect_sheet_nodes(node: &crate::dom::Node, out: &mut Vec<(usize, String, bo
                     _ => None,
                 })
                 .collect();
-            out.push((node.id(), text, true));
+            out.push((node.id(), text, true, scope));
         } else if tag_name.eq_ignore_ascii_case("link") {
             let stylesheet = attributes.iter().any(|a| {
                 a.name.eq_ignore_ascii_case("rel")
                     && a.value.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet"))
             });
             if let Some(href) = attributes.iter().find(|a| a.name.eq_ignore_ascii_case("href")).filter(|_| stylesheet) {
-                out.push((node.id(), href.value.clone(), false));
+                out.push((node.id(), href.value.clone(), false, scope));
             }
         }
     }
     for child in node.children() {
-        collect_sheet_nodes(child, out);
+        collect_sheet_nodes(child, scope, out);
     }
 }
 
@@ -694,6 +714,10 @@ impl LayoutService {
             quirks: std::cell::Cell::new(false),
             dark: std::cell::Cell::new(false),
             adopted: std::cell::RefCell::new(Vec::new()),
+            adopted_changed: Default::default(),
+            scopes: Default::default(),
+            built_from: Default::default(),
+            shadowed: Default::default(),
             element_index: Default::default(),
             style_fresh: std::cell::Cell::new(false),
             resolved: Default::default(),
@@ -710,7 +734,7 @@ impl LayoutService {
     /// document order). Adopted sheets apply after them.
     pub fn set_sheets(&self, sheets: Vec<SheetEntry>) {
         *self.sheets.borrow_mut() = sheets;
-        self.rebuild_styles();
+        self.rebuild_styles(true);
     }
 
     /// The page's own sheets as they are now.
@@ -718,13 +742,19 @@ impl LayoutService {
         self.sheets.borrow().clone()
     }
 
-    /// Replaces the rules adopted sheets add (the CSS text of every adopted
+    /// Replaces what the page, or the shadow root `scope`, adopted (the CSS text of every adopted
     /// sheet, in order). Returns how many rules the adopted CSS has.
-    pub fn set_adopted_css(&self, text: &str) -> usize {
-        let parsed = parse_css(text);
-        let count = parsed.len();
-        *self.adopted.borrow_mut() = parsed;
-        self.rebuild_styles();
+    pub fn set_adopted_css(&self, scope: Option<usize>, text: &str) -> usize {
+        let mut adopted = self.adopted.borrow_mut();
+        let known = adopted.iter().find(|entry| entry.text == text).map(|entry| std::rc::Rc::clone(&entry.rules));
+        let rules = known.unwrap_or_else(|| std::rc::Rc::new(parse_css(text)));
+        let count = rules.len();
+        adopted.retain(|entry| entry.scope != scope);
+        if !text.is_empty() {
+            adopted.push(Adopted { scope, text: text.to_string(), rules });
+        }
+        self.adopted_changed.set(true);
+        self.mark_dirty();
         count
     }
 
@@ -738,7 +768,9 @@ impl LayoutService {
         });
         let Some(at) = found else { return false };
         {
-            let rules = &mut self.sheets.borrow_mut()[at].rules;
+            let entry = &mut self.sheets.borrow_mut()[at];
+            entry.edited = true;
+            let rules = &mut entry.rules;
             match edit {
                 SheetEdit::Insert(index, text) => {
                     let index = index.min(rules.len());
@@ -757,19 +789,58 @@ impl LayoutService {
         true
     }
 
-    /// Rebuilds the page's rules from its sheets in order, then the adopted rules.
-    fn rebuild_styles(&self) {
+    /// Rebuilds the rules: those of each shadow tree, limited to it, then the page's own, which
+    /// win over what a tree says of its host. Trees with the same styles share their rules. Without
+    /// `force` nothing is done when the texts are the ones the rules were built from.
+    fn rebuild_styles(&self, force: bool) {
         self.sheets_edited.set(false);
-        let mut sheet = crate::css::StyleSheet::new();
-        for entry in self.sheets.borrow().iter() {
-            for rule in &entry.rules {
-                sheet.add_rule(rule.clone());
+        self.adopted_changed.set(false);
+        let shadowed = shadow::has_shadow_root_in(&self.root.borrow());
+        let sheets = self.sheets.borrow();
+        let adopted = self.adopted.borrow();
+        struct Tree<'a> {
+            scope: Option<usize>,
+            text: String,
+            rules: Vec<&'a [crate::css::rules::Rule]>,
+        }
+        let mut trees: Vec<Tree> = vec![Tree { scope: None, text: String::new(), rules: Vec::new() }];
+        let mut at: HashMap<Option<usize>, usize> = HashMap::from([(None, 0)]);
+        let own = sheets.iter().map(|entry| {
+            let mark = if entry.edited { format!("{}:", entry.owner) } else { String::new() };
+            (entry.scope, format!("{mark}{}:{}", entry.rules.len(), entry.key), entry.rules.as_slice())
+        });
+        for (scope, text, rules) in own.chain(adopted.iter().map(|entry| (entry.scope, entry.text.clone(), entry.rules.as_slice()))) {
+            let index = *at.entry(scope).or_insert_with(|| {
+                trees.push(Tree { scope, text: String::new(), rules: Vec::new() });
+                trees.len() - 1
+            });
+            trees[index].text.push_str(&text);
+            trees[index].text.push('\0');
+            trees[index].rules.push(rules);
+        }
+        let mut scopes = shadow::Names::new();
+        let mut first: HashMap<&str, usize> = HashMap::new();
+        for tree in &trees[1..] {
+            if let Some(scope) = tree.scope {
+                scopes.insert(scope, *first.entry(tree.text.as_str()).or_insert(scope));
             }
         }
-        for rule in self.adopted.borrow().iter() {
-            sheet.add_rule(rule.clone());
+        let is_first = |tree: &&Tree| tree.scope.is_none_or(|scope| scopes.get(&scope) == Some(&scope));
+        let mut texts: Vec<String> = trees.iter().filter(is_first).map(|tree| format!("{:?}{}", tree.scope, tree.text)).collect();
+        texts.push(shadowed.to_string());
+        let same = !force && *self.built_from.borrow() == texts;
+        if !same {
+            let mut sheet = crate::css::StyleSheet::new();
+            for tree in trees[1..].iter().filter(is_first).chain(&trees[..1]) {
+                for rule in tree.rules.iter().flat_map(|rules| shadow::stylesheet_rules(rules, tree.scope, shadowed)) {
+                    sheet.add_rule(rule);
+                }
+            }
+            *self.styles.borrow_mut() = crate::css::style::StyleEngine::new(sheet);
+            *self.built_from.borrow_mut() = texts;
         }
-        *self.styles.borrow_mut() = crate::css::style::StyleEngine::new(sheet);
+        self.shadowed.set(shadowed);
+        *self.scopes.borrow_mut() = scopes;
         self.mark_dirty();
     }
 
@@ -779,29 +850,38 @@ impl LayoutService {
     /// in document order only when a sheet changed.
     fn refresh_sheets(&self) {
         let mut found = Vec::new();
-        collect_sheet_nodes(&self.root.borrow(), &mut found);
+        collect_sheet_nodes(&self.root.borrow(), None, &mut found);
         let previous = std::mem::take(&mut *self.sheets.borrow_mut());
         let before: Vec<usize> = previous.iter().map(|entry| entry.owner).collect();
         let mut previous: Vec<Option<SheetEntry>> = previous.into_iter().map(Some).collect();
         let mut changed = found.len() != before.len();
         let mut next = Vec::new();
-        for (at, (owner, key, is_style)) in found.into_iter().enumerate() {
+        for (at, (owner, key, is_style, scope)) in found.into_iter().enumerate() {
             let same = |entry: &Option<SheetEntry>| entry.as_ref().is_some_and(|entry| entry.owner == owner && entry.key == key);
             let known = previous.iter().position(same);
             changed |= known != Some(at);
             match known.and_then(|index| previous[index].take()) {
-                Some(entry) => next.push(entry),
-                None if is_style => next.push(SheetEntry { owner, rules: parse_css(&key), key }),
+                Some(entry) => {
+                    changed |= entry.scope != scope;
+                    next.push(SheetEntry { scope, ..entry });
+                }
+                None if is_style => {
+                    // Components repeat their styles in every instance.
+                    let twin = next.iter().find(|entry: &&SheetEntry| entry.key == key && !entry.edited).map(|entry| entry.rules.clone());
+                    next.push(SheetEntry { owner, rules: twin.unwrap_or_else(|| parse_css(&key)), key, scope, edited: false });
+                }
                 // A stylesheet link whose text arrived (inserted after load): its rules.
                 None => {
                     let rules = self.link_texts.borrow().get(&owner).map(|text| parse_css(text)).unwrap_or_default();
-                    next.push(SheetEntry { owner, rules, key });
+                    next.push(SheetEntry { owner, rules, key, scope, edited: false });
                 }
             }
         }
         *self.sheets.borrow_mut() = next;
-        if changed || self.sheets_edited.get() {
-            self.rebuild_styles();
+        if self.sheets_edited.get() {
+            self.rebuild_styles(true);
+        } else if changed || self.adopted_changed.get() || self.shadowed.get() != shadow::has_shadow_root_in(&self.root.borrow()) {
+            self.rebuild_styles(false);
         }
     }
 
@@ -820,7 +900,7 @@ impl LayoutService {
             }
         };
         if existed {
-            self.rebuild_styles();
+            self.rebuild_styles(true);
         } else {
             self.refresh_sheets();
         }
@@ -1144,7 +1224,7 @@ impl LayoutService {
             let measure = self.measure.borrow().clone();
             let scrolls = self.scrolls.borrow();
             computed::with_quirks(self.quirks.get(), || {
-                layout_page(&root, &styles, &images, &frames, measure.as_ref(), css_viewport, self.dark.get(), &scrolls, &mut sizes, known)
+                layout_page(&root, &styles, &images, &frames, measure.as_ref(), css_viewport, self.dark.get(), &scrolls, &mut sizes, known, &self.scopes.borrow())
             })
         };
         let after = crate::script::profile::enabled().then(std::time::Instant::now);
@@ -1217,7 +1297,7 @@ impl LayoutService {
         let media = crate::css::style::Media { width: css_viewport.0 as f32, height: css_viewport.1 as f32, dark: self.dark.get() };
         let cascade = {
             let root = self.root.borrow();
-            let composed = shadow::compose(&root);
+            let composed = shadow::compose(&root, &self.scopes.borrow());
             let styles = self.styles.borrow();
             styles.cascade_sized(&composed, &media, &self.container_sizes.borrow())
         };

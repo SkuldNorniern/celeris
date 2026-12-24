@@ -143,10 +143,13 @@ fn parse_argument(name: &str, prefix: &str) -> Vec<Selector> {
     }
 }
 
+/// The scope each shadow root goes by: roots with the same styles share one.
+pub type Names = std::collections::HashMap<usize, usize>;
+
 /// The tree to style and lay out: `root` itself when no element has a shadow
 /// root, otherwise a copy with shadow trees composed in place of light children.
-pub fn compose(root: &Node) -> Cow<'_, Node> {
-    if has_shadow_root(root) { Cow::Owned(compose_node(root)) } else { Cow::Borrowed(root) }
+pub fn compose<'a>(root: &'a Node, names: &Names) -> Cow<'a, Node> {
+    if has_shadow_root(root) { Cow::Owned(compose_node(root, names)) } else { Cow::Borrowed(root) }
 }
 
 fn tag(node: &Node) -> Option<&str> {
@@ -172,26 +175,27 @@ struct Tree<'n, 'o> {
     outer: Option<&'o Tree<'n, 'o>>,
 }
 
-fn compose_node(node: &Node) -> Node {
+fn compose_node(node: &Node, names: &Names) -> Node {
     let mut out = node.without_children();
-    emit_children(node, None, &mut out);
+    emit_children(node, None, names, &mut out);
     out
 }
 
 /// Adds what is shown in `node` to `out`: its shadow tree when it has one.
-fn emit_children<'n, 'o>(node: &'n Node, tree: Option<&'o Tree<'n, 'o>>, out: &mut Node) {
+fn emit_children<'n, 'o>(node: &'n Node, tree: Option<&'o Tree<'n, 'o>>, names: &'o Names, out: &mut Node) {
     match node.children().iter().find(|child| tag(child) == Some(SHADOW_ROOT_TAG)) {
         Some(shadow) => {
-            set(out, HOST_ATTR, shadow.id());
+            let scope = names.get(&shadow.id()).copied().unwrap_or(shadow.id());
+            set(out, HOST_ATTR, scope);
             let light = node.children().iter().filter(|child| tag(child) != Some(SHADOW_ROOT_TAG)).collect();
-            let inner = Tree { scope: shadow.id(), light, outer: tree };
+            let inner = Tree { scope, light, outer: tree };
             for child in shadow.children() {
-                emit(child, Some(&inner), None, out);
+                emit(child, Some(&inner), None, names, out);
             }
         }
         None => {
             for child in node.children() {
-                emit(child, tree, None, out);
+                emit(child, tree, None, names, out);
             }
         }
     }
@@ -199,7 +203,7 @@ fn emit_children<'n, 'o>(node: &'n Node, tree: Option<&'o Tree<'n, 'o>>, out: &m
 
 /// Adds `node` of `tree` to `out`; in place of a slot, what is assigned to it. `slotted` is the
 /// tree whose slot took the node.
-fn emit<'n, 'o>(node: &'n Node, tree: Option<&'o Tree<'n, 'o>>, slotted: Option<usize>, out: &mut Node) {
+fn emit<'n, 'o>(node: &'n Node, tree: Option<&'o Tree<'n, 'o>>, slotted: Option<usize>, names: &'o Names, out: &mut Node) {
     crate::stack::grow(|| {
         if let (Some(within), Some("slot")) = (tree, tag(node)) {
             let name = node.get_attribute("name").unwrap_or("");
@@ -210,11 +214,11 @@ fn emit<'n, 'o>(node: &'n Node, tree: Option<&'o Tree<'n, 'o>>, slotted: Option<
             }).peekable();
             if assigned.peek().is_none() {
                 for child in node.children() {
-                    emit(child, tree, slotted, out);
+                    emit(child, tree, slotted, names, out);
                 }
             }
             for child in assigned {
-                emit(child, within.outer, Some(within.scope), out);
+                emit(child, within.outer, Some(within.scope), names, out);
             }
             return;
         }
@@ -227,7 +231,7 @@ fn emit<'n, 'o>(node: &'n Node, tree: Option<&'o Tree<'n, 'o>>, slotted: Option<
                 set(&mut shown, SLOTTED_ATTR, slotted);
             }
         }
-        emit_children(node, tree, &mut shown);
+        emit_children(node, tree, names, &mut shown);
         out.add_child(shown);
     });
 }
@@ -287,7 +291,7 @@ mod tests {
         let mut host = element("x-host", &[], light);
         host.add_child(shadow);
         let page = element("div", &[], vec![host]);
-        let composed = compose(&page);
+        let composed = compose(&page, &Names::new());
         let host = &composed.children()[0];
         assert_eq!(names(host), ["header", "i"]);
         assert_eq!(names(&host.children()[0]), ["b"]);
@@ -296,7 +300,7 @@ mod tests {
     #[test]
     fn trees_without_shadow_roots_are_borrowed() {
         let page = element("div", &[], vec![element("p", &[], vec![])]);
-        assert!(matches!(compose(&page), Cow::Borrowed(_)));
+        assert!(matches!(compose(&page, &Names::new()), Cow::Borrowed(_)));
     }
 
     #[tokio::test]
@@ -376,7 +380,7 @@ mod tests {
         let outer_root = element(SHADOW_ROOT_TAG, &[], vec![inner]);
         let host = element("x-outer", &[], vec![outer_root, element("i", &[], vec![]), element("b", &[("slot", "t")], vec![])]);
         let page = element("div", &[], vec![host]);
-        let composed = compose(&page);
+        let composed = compose(&page, &Names::new());
         let main = &composed.children()[0].children()[0].children()[0];
         assert_eq!(names(main), ["div", "b"]);
         assert_eq!(names(&main.children()[0]), ["i"]);
@@ -417,5 +421,37 @@ mod tests {
         for wanted in ["true open true 11 #document-fragment null", "one 1 I true", "true true", "8 ?lit$1$ 2", "same 0", "NotSupportedError"] {
             assert!(logs.iter().any(|log| log.contains(wanted)), "{wanted}: {logs:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn styles_added_by_scripts_keep_to_their_tree() {
+        let mut browser = crate::Browser::new(crate::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let html = "<html><body><p id=p>page</p><x-a id=a></x-a><x-a id=b></x-a><x-a id=c></x-a><script>
+            var color = function (e) { return getComputedStyle(e).color; }, p = document.getElementById('p');
+            var hosts = ['a', 'b', 'c'].map(function (id) {
+                var host = document.getElementById(id);
+                host.attachShadow({ mode: 'open' }).innerHTML = '<style>p{color:rgb(1,0,0)} :host{color:rgb(2,0,0)}</style><p>in</p><i>i</i>';
+                return host.shadowRoot;
+            });
+            console.log('one ' + [color(p), color(hosts[0].querySelector('p')), color(hosts[2].querySelector('p')), color(hosts[1].querySelector('i'))].join(' '));
+            var sheet = new CSSStyleSheet(); sheet.replaceSync('p{color:rgb(3,0,0)}');
+            hosts[1].adoptedStyleSheets = [sheet];
+            console.log('two ' + [color(p), color(hosts[0].querySelector('p')), color(hosts[1].querySelector('p')), hosts[1].adoptedStyleSheets.length].join(' '));
+            sheet.replaceSync('p{color:rgb(4,0,0)}');
+            hosts[0].adoptedStyleSheets.push(sheet);
+            console.log('three ' + [color(p), color(hosts[0].querySelector('p')), color(hosts[1].querySelector('p')), color(hosts[2].querySelector('p'))].join(' '));
+            document.adoptedStyleSheets.push(sheet);
+            console.log('four ' + [color(p), color(hosts[2].querySelector('p'))].join(' '));
+        </script></body></html>";
+        browser.load_html(html, "https://example.test/page").await.unwrap();
+        let logs: Vec<String> = rx.try_iter().map(|(_, text)| text).collect();
+        assert_eq!(logs, [
+            "one rgb(0, 0, 0) rgb(1, 0, 0) rgb(1, 0, 0) rgb(2, 0, 0)",
+            "two rgb(0, 0, 0) rgb(1, 0, 0) rgb(3, 0, 0) 1",
+            "three rgb(0, 0, 0) rgb(4, 0, 0) rgb(4, 0, 0) rgb(1, 0, 0)",
+            "four rgb(4, 0, 0) rgb(1, 0, 0)",
+        ]);
     }
 }

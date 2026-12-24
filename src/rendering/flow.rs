@@ -5004,6 +5004,16 @@ mod tests {
     }
 
     #[test]
+    fn a_page_in_one_column_keeps_it() {
+        let html = "<html><body class='l'><ul style='position:absolute'><li>x</li></ul><div id='a'>one two three</div><div id='b'>head</div><div id='c'>main</div><div id='d'>foot</div></body></html>";
+        let (list, ids) = laid_out(html, ".l{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:min-content min-content 1fr min-content;margin:0;margin-inline:auto;min-height:100svh}", 300.0);
+        let at = |id: &str| list.element_boxes().iter().find(|(node, _)| *node == ids[id]).map(|(_, b)| *b).unwrap_or_default();
+        assert_eq!([at("a")[0], at("b")[0], at("c")[0], at("d")[0]], [0.0; 4]);
+        assert_eq!(at("a")[2], 300.0);
+        assert!(at("d")[1] > at("c")[1] + 100.0, "{:?} {:?}", at("c"), at("d"));
+    }
+
+    #[test]
     fn a_table_of_plain_content_is_as_wide_as_that_content() {
         let css = "body{margin:0;font-size:10px} figure{display:table;margin:0;float:right} a{display:block} figure img{max-width:calc(100% - 8px);height:auto;margin:4px;vertical-align:top} figcaption{display:table-caption;caption-side:bottom} #t{display:table;width:auto} #n{display:table}";
         let html = "<html><body><figure><a href='x'><img width=100 height=50></a><figcaption>some words that go on and on and wrap below</figcaption></figure><div id=t>plain<i> words</i></div><div id=n><p style='margin:0'>one</p><div style='display:table-row'><div style='display:table-cell'>two</div></div></div></body></html>";
