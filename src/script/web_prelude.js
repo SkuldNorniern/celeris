@@ -2294,6 +2294,50 @@
   };
   window.DOMParser = DOMParser;
 
+  // navigator.storage and navigator.permissions. Only Web Storage counts towards the usage; there is
+  // no private file system, and no permission is ever granted, so those say so.
+  (function () {
+    function StorageManager() { throw new TypeError('Illegal constructor'); }
+    StorageManager.prototype.estimate = function estimate() {
+      var usage = 0;
+      for (var i = 0; i < localStorage.length; i++) {
+        var key = localStorage.key(i);
+        usage += 2 * (key.length + (localStorage.getItem(key) || '').length);
+      }
+      return Promise.resolve({ quota: 10 * 1024 * 1024, usage: usage });
+    };
+    StorageManager.prototype.persisted = function persisted() { return Promise.resolve(false); };
+    StorageManager.prototype.persist = function persist() { return Promise.resolve(false); };
+    StorageManager.prototype.getDirectory = function getDirectory() {
+      return Promise.reject(new DOMException('No private file system for this origin', 'SecurityError'));
+    };
+    function Permissions() { throw new TypeError('Illegal constructor'); }
+    function PermissionStatus() { throw new TypeError('Illegal constructor'); }
+    PermissionStatus.prototype = Object.create(EventTarget.prototype, {
+      constructor: { value: PermissionStatus, writable: true, configurable: true }
+    });
+    var known = ['geolocation', 'notifications', 'push', 'midi', 'camera', 'microphone', 'background-sync',
+      'persistent-storage', 'accelerometer', 'gyroscope', 'magnetometer', 'screen-wake-lock', 'storage-access',
+      'clipboard-read', 'clipboard-write', 'payment-handler', 'idle-detection', 'window-management', 'local-fonts'];
+    Permissions.prototype.query = function query(descriptor) {
+      var name = descriptor && descriptor.name;
+      if (known.indexOf(name) < 0) {
+        return Promise.reject(new TypeError("Failed to execute 'query' on 'Permissions': '" + name + "' is not a permission name"));
+      }
+      var status = Object.create(PermissionStatus.prototype);
+      Object.defineProperty(status, 'name', { value: name, enumerable: true });
+      Object.defineProperty(status, 'state', { value: 'denied', enumerable: true });
+      status.onchange = null;
+      return Promise.resolve(status);
+    };
+    [[StorageManager, 'storage'], [Permissions, 'permissions']].forEach(function (pair) {
+      Object.defineProperty(pair[0].prototype, Symbol.toStringTag, { value: pair[0].name, configurable: true });
+      window[pair[0].name] = pair[0];
+      Object.defineProperty(navigator, pair[1], { value: Object.create(pair[0].prototype), enumerable: true, configurable: true });
+    });
+    window.PermissionStatus = PermissionStatus;
+  })();
+
   // navigator.sendBeacon queues a POST that outlives the page; a keepalive fetch is the closest equivalent.
   if (window.navigator && typeof navigator.sendBeacon !== 'function') {
     navigator.sendBeacon = function (url, data) {

@@ -345,6 +345,7 @@ fn web_platform_globals_describe_the_page() {
         ("navigator.languages.indexOf('en') >= 0 && navigator.hardwareConcurrency > 0 && navigator.userAgentData.brands.length", "2"),
         ("innerWidth + 'x' + innerHeight + ' ' + matchMedia('(min-width: 700px)').matches + ' ' + matchMedia('(max-width: 700px)').matches", "800x600 true false"),
         ("localStorage.setItem('k', 1); localStorage.getItem('k') + ' ' + localStorage.length", "1 1"),
+        ("navigator.storage + ' ' + typeof navigator.storage.getDirectory + ' ' + (navigator.storage.estimate() instanceof Promise) + ' ' + navigator.permissions", "[object StorageManager] function true [object Permissions]"),
         ("document.cookie = 'a=1; path=/'; document.cookie = 'b=2'; document.cookie", "b=2; a=1"),
         ("atob(btoa('hello')) + ' ' + new TextDecoder().decode(new TextEncoder().encode('한글'))", "hello 한글"),
         ("var r = crypto.getRandomValues(new Uint8Array(32)); crypto.randomUUID().length + ' ' + (r.length === 32) + ' ' + /^[0-9a-f-]{36}$/.test(crypto.randomUUID())", "36 true true"),
