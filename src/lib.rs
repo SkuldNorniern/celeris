@@ -2706,6 +2706,37 @@ mod tests {
         assert!(!logs.iter().any(|line| line.contains("lost")), "a message for another origin is not delivered: {logs:?}");
     }
 
+    /// What DuckDuckGo does with a click on a result: a hidden frame moves the page.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_frame_sends_the_page_around_it_to_another_address() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buffer = [0; 2048];
+                let _ = stream.read(&mut buffer);
+                let body = "<html><body><script>window.addEventListener('message', function (e) { if (e.source === parent) parent.window.location.href = e.data; });</script></body></html>";
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        for (sandbox, moves) in [("", true), ("sandbox='allow-scripts'", false)] {
+            let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+            let html = format!("<html><body><iframe id='f' src='/inner' {sandbox}></iframe><script>document.getElementById('f').contentWindow.postMessage('https://example.test/result', location.origin);</script></body></html>");
+            browser.load_html(&html, &format!("{base}/page")).await.unwrap();
+            let mut asked = None;
+            for _ in 0..30 {
+                browser.pump();
+                asked = asked.or(browser.take_page_requests().into_iter().find_map(|request| match request {
+                    super::PageRequest::Navigate { url, .. } => Some(url),
+                    _ => None,
+                }));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(asked.as_deref(), moves.then_some("https://example.test/result"), "{sandbox}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn clicks_fire_pointer_events_and_follow_links() {
         let html = "<html><body style='margin:0'>\

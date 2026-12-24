@@ -114,6 +114,58 @@
       throw new DOMException("Failed to execute 'postMessage' on 'Window': Invalid target origin '" + target + "' in a call to 'postMessage'.", 'SyntaxError');
     }
   }
+  // The element of the frame with this node, if it is still in the page.
+  function frameElement(node) {
+    return Array.prototype.find.call(document.querySelectorAll('iframe'), function (frame) { return frame.__celeris_node() === node; });
+  }
+  // The address at the other end of a link, when a page of this origin is there.
+  function addressOf(node) {
+    var frame = node === 0 ? null : frameElement(node);
+    var address = node === 0 ? document.referrer : (frame && frame.src) || 'about:blank';
+    if (address === 'about:blank' || (address && new URL(address).origin === window.origin)) return new URL(address);
+    throw new DOMException("Blocked a frame with origin '" + window.origin + "' from accessing a cross-origin frame.", 'SecurityError');
+  }
+  // `location` of the window at the other end: any page may send it elsewhere, only one of its origin may read it.
+  function remoteLocation(node) {
+    function go(url, replace) {
+      __celeris_frame_send(node, JSON.stringify({
+        go: new URL(String(url), document.baseURI).href, replace: replace, origin: window.origin,
+        active: window.__celeris_user_active === true
+      }));
+    }
+    var location = {
+      assign: function (url) { go(url, false); },
+      replace: function (url) { go(url, true); },
+      reload: function () { go(addressOf(node).href, true); },
+      toString: function () { return addressOf(node).href; }
+    };
+    ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'].forEach(function (part) {
+      Object.defineProperty(location, part, {
+        enumerable: true,
+        get: function () { return addressOf(node)[part]; },
+        set: part === 'origin' ? undefined : function (value) {
+          if (part === 'href') { go(value, false); return; }
+          var url = addressOf(node);
+          url[part] = value;
+          go(url.href, false);
+        }
+      });
+    });
+    return location;
+  }
+  // A window across a link asked this page to go elsewhere. The page around a frame may always send
+  // it; a frame may send the page around it when it is of its origin or the user acted, and its
+  // sandbox, if any, allows it.
+  function goTo(node, message) {
+    if (!/^https?:/i.test(message.go)) return;
+    if (node !== 0) {
+      var frame = frameElement(node);
+      var sandbox = frame ? frame.getAttribute('sandbox') : '';
+      if (!frame || (sandbox !== null && !/(^|\s)allow-top-navigation(\s|$)/i.test(sandbox) && !(message.active && /allow-top-navigation-by-user-activation/i.test(sandbox)))) return;
+      if (message.origin !== window.origin && !message.active) return;
+    }
+    window.location[message.replace ? 'replace' : 'assign'](message.go);
+  }
   // The window at the other end of a link, as this page sees it.
   function remoteWindow(node) {
     var remote = {
@@ -127,6 +179,12 @@
       length: 0
     };
     remote.window = remote.self = remote.frames = remote;
+    var location = remoteLocation(node);
+    Object.defineProperty(remote, 'location', {
+      enumerable: true,
+      get: function () { return location; },
+      set: function (url) { location.href = url; }
+    });
     return remote;
   }
 
@@ -202,6 +260,7 @@
   // Called by the host with a message from the parent (node 0) or a frame.
   window.__celeris_frame_receive = function (node, text) {
     var message = JSON.parse(text);
+    if (message.go) { goTo(node, message); return; }
     var ports = message.ports.map(function (id) { return receivePort(node, id); });
     var data = clone.decode(message.data);
     if (message.port) {
