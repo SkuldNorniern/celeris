@@ -1350,7 +1350,8 @@ impl Browser {
             return ClickOutcome { node: Some(frame), default_prevented: outcome.default_prevented, navigate: None };
         }
         let pressed = if button == 0 { self.pressing.take() } else { None };
-        let out = self.dragging && self.out_of_view((x, y));
+        // Let go outside the window, over nothing: what the page has further down is not under it.
+        let out = self.out_of_view((x, y));
         if button == 0 {
             self.dragging = false;
         }
@@ -5321,6 +5322,16 @@ window.__log = log;
         browser.pointer_up(5000.0, 10.0);
         browser.pointer_move(300.0, 300.0);
         assert_eq!(logged(&rx), ["gotpointercapture 30 1 20", "pointermove 30 1 20", "pointermove 5000 1 4970", "pointerup 5000 0 0", "lostpointercapture 5000 0 0"]);
+    }
+
+    #[tokio::test]
+    async fn a_release_below_the_window_clicks_nothing_there() {
+        let (mut browser, rx) = page_with_log("<html><body style='margin:0'><div id=d style='height:3000px'></div><script>['mouseup','click'].forEach(function (t) { document.getElementById('d').addEventListener(t, function () { console.log(t); }); });</script></body></html>").await;
+        browser.set_viewport_size(400, 200);
+        browser.reflow();
+        browser.pointer_down(10.0, 100.0);
+        browser.pointer_up(10.0, 250.0);
+        assert!(logged(&rx).is_empty());
     }
 
     #[tokio::test]
