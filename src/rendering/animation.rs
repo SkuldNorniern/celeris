@@ -549,7 +549,7 @@ fn line(a: LineHeight, b: LineHeight, t: f32) -> Option<LineHeight> {
 }
 
 /// Between two colours, each weighted by how opaque it is.
-fn colour(a: Color, b: Color, t: f32) -> Color {
+pub(super) fn colour(a: Color, b: Color, t: f32) -> Color {
     let ((r1, g1, b1, a1), (r2, g2, b2, a2)) = (a.rgba(), b.rgba());
     let alpha = mix(a1 as f32, a2 as f32, t).clamp(0.0, 255.0);
     if alpha <= 0.0 {

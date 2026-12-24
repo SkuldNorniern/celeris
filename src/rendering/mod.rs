@@ -1083,6 +1083,7 @@ impl LayoutService {
     pub fn relayout(&self) {
         let started = crate::script::profile::enabled().then(std::time::Instant::now);
         let laying = std::time::Instant::now();
+        let step = self.motion_due.get() && !self.dirty.get();
         let mut motion = std::mem::take(&mut *self.motion.borrow_mut());
         motion.begin(self.motion_now(), self.styles.borrow().keyframes(&self.media()));
         let mut view = flow::FieldView { caret: self.field_caret.get(), scrolls: self.field_scrolls.borrow().clone() };
@@ -1092,8 +1093,9 @@ impl LayoutService {
         *self.motion.borrow_mut() = motion;
         self.motion_due.set(false);
         // A page that takes long to lay out moves in fewer steps, so it stays responsive.
-        let cost = laying.elapsed().as_secs_f64() * 1000.0;
-        self.motion_next.set(self.motion_now() + if cost < 25.0 { (15.0 - cost).max(cost) } else { cost * 8.0 });
+        // Only the steps themselves tell what one costs: a first layout also loads the fonts.
+        let cost = if step { laying.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
+        self.motion_next.set(self.motion_now() + if cost < 25.0 { (15.0 - cost).max(cost) } else { (cost * 5.0).min(400.0) });
         *self.kept.borrow_mut() = kept;
         *self.field_scrolls.borrow_mut() = view.scrolls;
         if let Some(started) = started {

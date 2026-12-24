@@ -4110,6 +4110,8 @@ fn escapes(style: &Style) -> bool {
 fn style_for_text(parent: &Style) -> Style {
     let mut s = parent.clone();
     s.display = Display::Inline;
+    s.translate = [Len::ZERO; 2];
+    s.transform_ops.clear();
     s.margin = [Len::ZERO; 4];
     s.padding = [Len::ZERO; 4];
     s.border = [0.0; 4];
@@ -5069,6 +5071,16 @@ mod tests {
         assert_eq!(at("menu"), [230.0, bottom]);
         assert_eq!(at("c"), [390.0, 110.0 + 2.0 + 50.0 + 3.0]);
         assert_eq!(at("page"), [7.0, 110.0 + 62.0 + 50.0]);
+    }
+
+    #[test]
+    fn loose_text_in_a_flex_box_moves_with_it_once() {
+        let items = render("<html><body><div>word</div></body></html>", "body{margin:0} div{display:flex;height:20px;transform:translateY(40px)}", 400.0);
+        let y = |items: &[DisplayItem]| texts(items).into_iter().find(|(text, _, _)| text == "word").unwrap().2;
+        let still = render("<html><body><div>word</div></body></html>", "body{margin:0} div{display:flex;height:20px}", 400.0);
+        assert_eq!(y(&items), y(&still) + 40.0);
+        let turned = render("<html><body><div>word</div></body></html>", "body{margin:0} div{display:flex;height:20px;transform:translateY(40px) scale(2)}", 400.0);
+        assert_eq!(turned.iter().filter(|i| matches!(i, DisplayItem::PushTransform { .. })).count(), 1);
     }
 
     #[test]
