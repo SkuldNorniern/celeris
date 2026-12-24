@@ -2404,7 +2404,7 @@ impl<'a> Context<'a> {
         for atom in atoms {
             match atom {
                 Atom::Word { text, width: word_w, style, href, owners, glue, owner, source }
-                    if word_w > width && style.overflow_wrap != OverflowWrap::Normal && !style.nowrap && !style.pre =>
+                    if word_w > width && style.overflow_wrap != OverflowWrap::Normal && !style.nowrap =>
                 {
                     let chars: Vec<char> = text.chars().collect();
                     let text_style = style.text_style();
@@ -2845,56 +2845,99 @@ impl<'a> Context<'a> {
         };
         let space_width = self.text_width(" ", &text_style).max(style.font_size * 0.25);
         let href = href.map(str::to_string);
-        if style.pre {
-            let normalized = text.replace("\r\n", "\n");
-            let mut lines = normalized.split('\n').peekable();
-            while let Some(line) = lines.next() {
-                let expanded = line.replace('\t', "        ");
-                if !expanded.is_empty() {
-                    out.push(Atom::Word { width: self.text_width(&expanded, &text_style), text: expanded, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), glue: true, owner, source: (node, 0) });
-                }
-                if lines.peek().is_some() {
-                    out.push(Atom::Break { style: Rc::clone(style) });
-                }
-            }
-            return;
-        }
-        let mut first = true;
-        // Character offsets in the node's text: words are slices of `text`, so their byte offsets
-        // give their place (text-transform changes the text, so its offsets are approximate then).
-        let char_at = |slice: &str| text[..(slice.as_ptr() as usize).saturating_sub(text.as_ptr() as usize)].chars().count();
-        if text.starts_with(char::is_whitespace) {
-            out.push(Atom::Space { width: space_width, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), owner, source: (node, 0) });
-        }
-        for word in text.split_whitespace() {
-            let start = char_at(word);
-            if !first {
-                out.push(Atom::Space { width: space_width, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), owner, source: (node, start.saturating_sub(1)) });
-            }
-            first = false;
-            if style.nowrap {
-                out.push(Atom::Word { width: self.text_width(word, &text_style), text: word.to_string(), style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), glue: true, owner, source: (node, start) });
-                continue;
-            }
-            // The word's pieces between break opportunities (CJK, hyphens, overflow-wrap); a zero-width
-            // space between two pieces is where a line may break.
+        // Places are characters in the node's text (text-transform changes the text, so they are
+        // approximate then).
+        let space = |width: f32, at: usize| Atom::Space { width, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), owner, source: (node, at) };
+        let piece = |text: String, glue: bool, at: usize| Atom::Word { width: self.text_width(&text, &text_style), text, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), glue, owner, source: (node, at) };
+        // A word's pieces between break opportunities (CJK, hyphens, overflow-wrap); a zero-width
+        // space between two pieces is where a line may break.
+        let word_pieces = |word: &str, at: usize, out: &mut Vec<Atom>| {
             let chars: Vec<char> = word.chars().collect();
-            let mut piece_start = 0usize;
+            let anywhere = min_content && style.overflow_wrap == crate::rendering::linebreak::OverflowWrap::Anywhere;
+            let mut from = 0usize;
             for i in 1..=chars.len() {
-                let anywhere = min_content && style.overflow_wrap == crate::rendering::linebreak::OverflowWrap::Anywhere;
                 if i < chars.len() && !crate::rendering::linebreak::may_break_at(&chars, i, style.word_break, anywhere) {
                     continue;
                 }
-                let piece: String = chars[piece_start..i].iter().collect();
-                out.push(Atom::Word { width: self.text_width(&piece, &text_style), text: piece, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), glue: false, owner, source: (node, start + piece_start) });
+                out.push(piece(chars[from..i].iter().collect(), false, at + from));
                 if i < chars.len() {
-                    out.push(Atom::Space { width: 0.0, style: Rc::clone(style), href: href.clone(), owners: owners.to_vec(), owner, source: (node, start + i) });
+                    out.push(space(0.0, at + i));
                 }
-                piece_start = i;
+                from = i;
             }
+        };
+        let normalized;
+        let text = if style.line_breaks && text.contains('\r') {
+            normalized = text.replace("\r\n", "\n");
+            &normalized
+        } else {
+            text
+        };
+        let mut at = 0;
+        let mut lines = if style.line_breaks { text.split('\n').collect::<Vec<_>>() } else { vec![text] }.into_iter().peekable();
+        while let Some(line) = lines.next() {
+            let length = line.chars().count();
+            if style.pre && style.nowrap {
+                if !line.is_empty() {
+                    out.push(piece(line.replace('\t', "        "), true, at));
+                }
+            } else if style.pre {
+                self.kept_spaces(line, at, &piece, &space, &word_pieces, space_width, out);
+            } else {
+                let char_at = |slice: &str| at + line[..(slice.as_ptr() as usize).saturating_sub(line.as_ptr() as usize)].chars().count();
+                if line.starts_with(char::is_whitespace) {
+                    out.push(space(space_width, at));
+                }
+                let mut first = true;
+                for word in line.split_whitespace() {
+                    let start = char_at(word);
+                    if !std::mem::take(&mut first) {
+                        out.push(space(space_width, start.saturating_sub(1)));
+                    }
+                    if style.nowrap {
+                        out.push(piece(word.to_string(), true, start));
+                    } else {
+                        word_pieces(word, start, out);
+                    }
+                }
+                if !first && line.ends_with(char::is_whitespace) {
+                    out.push(space(space_width, at + length));
+                }
+            }
+            if lines.peek().is_some() {
+                out.push(Atom::Break { style: Rc::clone(style) });
+            }
+            at += length + 1;
         }
-        if !first && text.ends_with(char::is_whitespace) {
-            out.push(Atom::Space { width: space_width, style: Rc::clone(style), href, owners: owners.to_vec(), owner, source: (node, text.chars().count()) });
+    }
+
+    /// A line of `pre-wrap` text: it may break after its spaces, and shows every one of them.
+    #[allow(clippy::too_many_arguments)]
+    fn kept_spaces(&self, line: &str, at: usize, piece: &dyn Fn(String, bool, usize) -> Atom, space: &dyn Fn(f32, usize) -> Atom, word_pieces: &dyn Fn(&str, usize, &mut Vec<Atom>), space_width: f32, out: &mut Vec<Atom>) {
+        let blank = |c: char| c == ' ' || c == '\t';
+        let mut rest = line;
+        let mut at = at;
+        while !rest.is_empty() {
+            let end = rest.find(blank).unwrap_or(rest.len());
+            if end > 0 {
+                word_pieces(&rest[..end], at, out);
+                at += rest[..end].chars().count();
+                rest = &rest[end..];
+            }
+            let spaces = rest.find(|c| !blank(c)).unwrap_or(rest.len());
+            if spaces == 0 {
+                continue;
+            }
+            // The last space between two words goes when the line breaks there; the others, and
+            // those at an end of the line, are shown like a word.
+            let between = end > 0 && spaces < rest.len() && rest[..spaces].ends_with(' ');
+            let shown = if between { &rest[..spaces - 1] } else { &rest[..spaces] };
+            if !shown.is_empty() {
+                out.push(piece(shown.replace('\t', "        "), false, at));
+            }
+            out.push(space(if between { space_width } else { 0.0 }, at + shown.len()));
+            at += spaces;
+            rest = &rest[spaces..];
         }
     }
 
@@ -5218,6 +5261,26 @@ mod tests {
         let css = ".l { counter-reset: n } .l > p::before { counter-increment: n; content: counters(n, '.') ' ' }";
         let shown = words(&render("<div class=l><p>a</p><p>b</p><div class=l><p>c</p></div><p>d</p></div>", css, 300.0)).join("|");
         assert_eq!(shown, "1|a|2|b|2.1|c|2.2|d");
+    }
+
+    #[test]
+    fn kept_white_space_wraps_unless_it_is_pre() {
+        let lines = |css: &str, text: &str| {
+            let mut lines: Vec<(f32, String)> = Vec::new();
+            for (word, _, y) in texts(&render(&format!("<div>{text}</div>"), &format!("body {{ margin: 0 }} div {{ width: 60px; font-size: 10px; {css} }}"), 300.0)) {
+                match lines.last_mut() {
+                    Some((at, line)) if *at == y => line.push_str(&word),
+                    _ => lines.push((y, word)),
+                }
+            }
+            lines.into_iter().map(|(_, line)| line).collect::<Vec<_>>()
+        };
+        assert_eq!(lines("white-space: pre-wrap", "one  two three\nfour"), ["one  two", "three", "four"]);
+        assert_eq!(lines("white-space: pre-wrap", "  a b "), ["  a b"]);
+        assert_eq!(lines("white-space: pre", "one  two three\nfour"), ["one  two three", "four"]);
+        assert_eq!(lines("white-space: pre-line", " one   two three\n four"), ["one two", "three", "four"]);
+        assert_eq!(lines("white-space: pre-wrap; text-wrap: nowrap", "one two three four"), ["one two three four"]);
+        assert_eq!(lines("white-space: pre; white-space: normal", "one two\nthree"), ["one two", "three"]);
     }
 
     #[test]

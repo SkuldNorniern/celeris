@@ -425,6 +425,8 @@ pub struct Style {
     pub line_height: LineHeight,
     pub align: Align,
     pub pre: bool,
+    /// Line breaks in the text are kept (`pre`, `pre-wrap`, `pre-line`).
+    pub line_breaks: bool,
     pub nowrap: bool,
     /// `word-break`: where Han, kana and Hangul may break (inherited).
     pub word_break: super::linebreak::WordBreak,
@@ -575,6 +577,7 @@ impl Style {
             line_height: LineHeight::Normal,
             align: Align::Start,
             pre: false,
+            line_breaks: false,
             nowrap: false,
             word_break: super::linebreak::WordBreak::Normal,
             overflow_wrap: super::linebreak::OverflowWrap::Normal,
@@ -639,6 +642,7 @@ impl Style {
             align: self.align,
             center_blocks: self.center_blocks,
             pre: self.pre,
+            line_breaks: self.line_breaks,
             nowrap: self.nowrap,
             word_break: self.word_break,
             overflow_wrap: self.overflow_wrap,
@@ -2129,7 +2133,7 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
         }
     }
     if tag == "pre" {
-        style.pre = true;
+        (style.pre, style.line_breaks, style.nowrap) = (true, true, true);
     }
     if tag == "th" {
         style.align = Align::Center;
@@ -2205,8 +2209,7 @@ fn presentational_hints(tag: &str, node: &Node, style: &mut Style, parent: &Styl
         style.weight = 400;
         style.italic = false;
         style.line_height = LineHeight::Normal;
-        style.pre = false;
-        style.nowrap = false;
+        (style.pre, style.line_breaks, style.nowrap) = (false, false, false);
     }
     match attr("align").map(|a| a.to_ascii_lowercase()).as_deref() {
         Some("center") | Some("middle") if tag != "img" => {
@@ -2854,23 +2857,30 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                 _ => super::linebreak::OverflowWrap::Normal,
             }
         }
-        "white-space" | "white-space-collapse" | "text-wrap" | "text-wrap-mode" => {
-            match k.as_deref() {
-                Some("pre") | Some("pre-wrap") | Some("break-spaces") | Some("preserve") => {
-                    style.pre = true;
-                    style.nowrap = k.as_deref() == Some("pre");
-                }
-                Some("nowrap") => {
-                    style.pre = false;
-                    style.nowrap = true;
-                }
-                Some("pre-line") | Some("normal") | Some("wrap") | Some("collapse") => {
-                    style.pre = false;
-                    style.nowrap = false;
-                }
-                _ => {}
-            }
+        "white-space" => {
+            let (pre, line_breaks, nowrap) = match k.as_deref() {
+                Some("pre") => (true, true, true),
+                Some("pre-wrap" | "break-spaces") => (true, true, false),
+                Some("pre-line") => (false, true, false),
+                Some("nowrap") => (false, false, true),
+                Some("normal") => (false, false, false),
+                _ => return,
+            };
+            (style.pre, style.line_breaks, style.nowrap) = (pre, line_breaks, nowrap);
         }
+        "white-space-collapse" => {
+            (style.pre, style.line_breaks) = match k.as_deref() {
+                Some("preserve" | "break-spaces") => (true, true),
+                Some("preserve-breaks") => (false, true),
+                Some("collapse") => (false, false),
+                _ => return,
+            };
+        }
+        "text-wrap" | "text-wrap-mode" => match k.as_deref() {
+            Some("nowrap") => style.nowrap = true,
+            Some("wrap" | "balance" | "pretty" | "stable") => style.nowrap = false,
+            _ => {}
+        },
         "text-decoration" | "text-decoration-line" => {
             let words: Vec<String> = parts(value).iter().filter_map(|v| keyword(v)).collect();
             style.underline = words.iter().any(|w| w == "underline");
@@ -3169,6 +3179,7 @@ fn inherit_one(property: &str, style: &mut Style, parent: &Style) {
         }
         "white-space" | "white-space-collapse" | "text-wrap" | "text-wrap-mode" => {
             style.pre = parent.pre;
+            style.line_breaks = parent.line_breaks;
             style.nowrap = parent.nowrap;
         }
         "word-break" => style.word_break = parent.word_break,
