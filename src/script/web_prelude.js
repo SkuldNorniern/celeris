@@ -2281,6 +2281,36 @@
   ShadowRoot.prototype = Object.create(DocumentFragment.prototype);
   ShadowRoot.prototype.constructor = ShadowRoot;
   define(window, 'ShadowRoot', ShadowRoot);
+  // DOMRect and DOMRectReadOnly.
+  (function () {
+    function DOMRectReadOnly(x, y, width, height) {
+      if (!new.target) throw new TypeError("Failed to construct 'DOMRect': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      Object.defineProperty(this, '__rect', { value: [+x || 0, +y || 0, +width || 0, +height || 0] });
+    }
+    function DOMRect(x, y, width, height) { return Reflect.construct(DOMRectReadOnly, [x, y, width, height], new.target || DOMRect); }
+    Object.setPrototypeOf(DOMRect, DOMRectReadOnly);
+    DOMRect.prototype = Object.create(DOMRectReadOnly.prototype, { constructor: { value: DOMRect, writable: true, configurable: true } });
+    ['x', 'y', 'width', 'height'].forEach(function (name, at) {
+      var get = function () { return this.__rect[at]; };
+      Object.defineProperty(DOMRectReadOnly.prototype, name, { get: get, enumerable: true, configurable: true });
+      Object.defineProperty(DOMRect.prototype, name, { get: get, set: function (value) { this.__rect[at] = +value; }, enumerable: true, configurable: true });
+    });
+    [
+      ['top', function (r) { return Math.min(r[1], r[1] + r[3]); }], ['left', function (r) { return Math.min(r[0], r[0] + r[2]); }],
+      ['bottom', function (r) { return Math.max(r[1], r[1] + r[3]); }], ['right', function (r) { return Math.max(r[0], r[0] + r[2]); }]
+    ].forEach(function (side) {
+      Object.defineProperty(DOMRectReadOnly.prototype, side[0], { get: function () { return side[1](this.__rect); }, enumerable: true, configurable: true });
+    });
+    DOMRectReadOnly.prototype.toJSON = function toJSON() {
+      return { x: this.x, y: this.y, width: this.width, height: this.height, top: this.top, right: this.right, bottom: this.bottom, left: this.left };
+    };
+    [DOMRect, DOMRectReadOnly].forEach(function (type) {
+      Object.defineProperty(type, 'fromRect', { value: function fromRect(other) { other = other || {}; return new type(other.x, other.y, other.width, other.height); }, writable: true, enumerable: true, configurable: true });
+      Object.defineProperty(type.prototype, Symbol.toStringTag, { value: type.name, configurable: true });
+      window[type.name] = type;
+    });
+  })();
+
   // DOMParser parses markup into a created document (the same tree type as document.implementation).
   // The markup goes through innerHTML on a holder, so a leading <html>/<head>/<body> tag is dropped while
   // its contents are kept; the nodes then move into the created document's body.

@@ -1019,6 +1019,32 @@
       set: function (value) { this.setAttribute('value', String(value)); }
     });
   }
+  // A textarea's default is the text it was written with; its value is painted as that text, so the
+  // default is noted before the value first differs.
+  if (window.HTMLTextAreaElement) {
+    var areaProto = window.HTMLTextAreaElement.prototype;
+    var defaults = new WeakMap();
+    var areaValue;
+    for (var owner = areaProto; owner && !areaValue; owner = Object.getPrototypeOf(owner)) areaValue = Object.getOwnPropertyDescriptor(owner, 'value');
+    if (areaValue && areaValue.set) {
+      Object.defineProperty(areaProto, 'value', {
+        configurable: true, enumerable: true, get: areaValue.get,
+        set: function (value) {
+          if (!defaults.has(this)) defaults.set(this, this.textContent);
+          areaValue.set.call(this, value === null ? '' : value);
+        }
+      });
+    }
+    Object.defineProperty(areaProto, 'defaultValue', {
+      configurable: true, enumerable: true,
+      get: function () { return defaults.has(this) ? defaults.get(this) : this.textContent; },
+      set: function (value) {
+        var typed = defaults.has(this) && defaults.get(this) !== this.textContent;
+        defaults.set(this, String(value));
+        if (!typed) this.textContent = String(value);
+      }
+    });
+  }
   ['HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'HTMLButtonElement'].forEach(function (name) {
     if (!window[name]) return;
     Object.defineProperty(window[name].prototype, 'form', {
@@ -1034,6 +1060,7 @@
       if (!this.dispatchEvent(new Event('reset', { bubbles: true, cancelable: true }))) return;
       Array.prototype.forEach.call(this.elements || [], function (control) {
         if (control.tagName === 'INPUT' && !/^(checkbox|radio|file|submit|button|reset|image|hidden)$/i.test(control.type)) control.value = control.defaultValue;
+        else if (control.tagName === 'TEXTAREA') control.value = control.defaultValue;
       });
     };
   }

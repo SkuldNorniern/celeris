@@ -280,6 +280,8 @@ struct Prototypes {
     unknown: usize,
     svg_element: usize,
     svg_svg: usize,
+    node_list: usize,
+    html_collection: usize,
     /// Lowercase tag name -> its interface's prototype.
     by_tag: HashMap<&'static str, usize>,
 }
@@ -591,6 +593,8 @@ impl DocumentHost {
         heap.set_prop(document, "nodeType", Value::Int(9));
         heap.set_prop(document, "nodeName", Value::String("#document".into()));
 
+        let node_list_proto = heap.alloc_object();
+        let html_collection_proto = heap.alloc_object();
         let html_element_proto = heap.alloc_object_with_prototype(Some(element_proto));
         let unknown_proto = heap.alloc_object_with_prototype(Some(html_element_proto));
         let svg_element_proto = heap.alloc_object_with_prototype(Some(element_proto));
@@ -651,6 +655,8 @@ impl DocumentHost {
             ("SVGElement", svg_element_proto),
             ("SVGGraphicsElement", svg_graphics_proto),
             ("SVGSVGElement", svg_svg_proto),
+            ("NodeList", node_list_proto),
+            ("HTMLCollection", html_collection_proto),
         ]
         .into_iter()
         .chain(tag_interfaces)
@@ -680,6 +686,8 @@ impl DocumentHost {
                 unknown: unknown_proto,
                 svg_element: svg_element_proto,
                 svg_svg: svg_svg_proto,
+                node_list: node_list_proto,
+                html_collection: html_collection_proto,
                 by_tag,
             },
             style_proto,
@@ -790,8 +798,9 @@ impl DocumentHost {
         id.map(|id| self.wrapper(id, heap)).unwrap_or(Value::Null)
     }
 
-    fn list(&self, ids: Vec<usize>, heap: &mut Heap) -> Value {
-        let array = heap.alloc_array();
+    /// A NodeList of the nodes, or an HTMLCollection.
+    fn list(&self, ids: Vec<usize>, elements: bool, heap: &mut Heap) -> Value {
+        let array = heap.alloc_list(if elements { self.protos.html_collection } else { self.protos.node_list });
         for id in ids {
             let wrapper = self.wrapper(id, heap);
             heap.array_push(array, wrapper);
@@ -936,7 +945,7 @@ impl DocumentHost {
                         out
                     })
                 };
-                Ok(if ids.is_empty() { Value::Undefined } else { self.list(ids, heap) })
+                Ok(if ids.is_empty() { Value::Undefined } else { self.list(ids, false, heap) })
             }
             PARSE_CSS => {
                 let text = string_argument(args, 0)?;
@@ -989,7 +998,7 @@ impl DocumentHost {
             }
             // When the tree's root is `<html>` rather than a document node,
             // that element is the document's only child.
-            CHILDREN | CHILD_NODES if !self.root_is_document() => Ok(self.list(vec![root_id], heap)),
+            CHILDREN | CHILD_NODES if !self.root_is_document() => Ok(self.list(vec![root_id], binding == CHILDREN, heap)),
             FIRST_CHILD | LAST_CHILD | FIRST_ELEMENT | LAST_ELEMENT if !self.root_is_document() => {
                 Ok(self.wrap(Some(root_id), heap))
             }
@@ -1064,7 +1073,7 @@ impl DocumentHost {
         if first_only {
             Ok(self.wrap(ids.first().copied(), heap))
         } else {
-            Ok(self.list(ids, heap))
+            Ok(self.list(ids, matches!(binding, BY_TAG | BY_CLASS), heap))
         }
     }
 
@@ -1348,7 +1357,7 @@ impl DocumentHost {
                         })
                         .unwrap_or_default()
                 });
-                let value = self.list(ids, heap);
+                let value = self.list(ids, binding == CHILDREN, heap);
                 self.child_lists.borrow_mut().insert(key, (version, value.clone()));
                 Ok(value)
             }
@@ -1453,10 +1462,10 @@ impl DocumentHost {
                 }
                 Ok(Value::Undefined)
             }
-            SELECT_OPTIONS => Ok(self.list(self.options_of(id), heap)),
+            SELECT_OPTIONS => Ok(self.list(self.options_of(id), true, heap)),
             SELECT_SELECTED_OPTIONS => {
                 let selected = self.selected_index(id).map(|i| self.options_of(id)[i]).into_iter().collect();
-                Ok(self.list(selected, heap))
+                Ok(self.list(selected, true, heap))
             }
             SELECT_LENGTH => Ok(Value::Number(self.options_of(id).len() as f64)),
             OPTION_VALUE_GET => Ok(Value::String(JsStr::from(self.option_value(id)))),

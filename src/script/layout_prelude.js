@@ -129,7 +129,7 @@
 
   // ---- ResizeObserver -------------------------------------------------------
   function DOMRectOf(x, y, width, height) {
-    return { x: x, y: y, top: y, left: x, right: x + width, bottom: y + height, width: width, height: height };
+    return new DOMRect(x, y, width, height);
   }
   function same(a, b) { return a.width === b.width && a.height === b.height; }
   function drop(list, item) {

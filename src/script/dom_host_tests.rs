@@ -1586,3 +1586,27 @@ fn custom_elements_leave_and_join_in_step_with_the_tree() {
         "A-A true", "made new ", "replaced outfalse,in 1",
     ]);
 }
+
+#[test]
+fn node_lists_are_no_arrays() {
+    let (mut engine, _root, rx) = fixture();
+    engine.run_script(r#"
+        var p = document.getElementById('target');
+        p.innerHTML = '<i id=a></i><b name=n></b><textarea>first</textarea>';
+        var all = p.querySelectorAll('*'), kids = p.children, area = p.lastChild, seen = [];
+        all.forEach(function (node, index) { seen.push(node.nodeName + index); });
+        console.log(Array.isArray(all), all instanceof Array, all instanceof NodeList, kids instanceof HTMLCollection, p.childNodes instanceof NodeList, String(all), String(kids));
+        console.log(seen.join(), [...all].length, Array.from(kids).length, all.item(1) === kids.namedItem('n'), kids.item(9), typeof all.map, [].concat(all).length, [].slice.call(all, 1).length, Array.isArray([].map.call(all, String)));
+        area.value = 'typed';
+        console.log(area.defaultValue, area.value);
+        var rect = new DOMRect(5, 6, -2, 3);
+        rect.x = 4;
+        console.log(rect.left, rect.right, rect.bottom, rect instanceof DOMRectReadOnly, JSON.stringify(DOMRect.fromRect({ width: 1 })));
+    "#, "lists.js").unwrap();
+    assert_eq!(rx.try_iter().map(|line| line.1).collect::<Vec<_>>(), [
+        "false false true true true [object NodeList] [object HTMLCollection]",
+        "I0,B1,TEXTAREA2 3 3 true null undefined 1 2 true",
+        "first typed",
+        r#"2 4 9 true {"x":0,"y":0,"width":1,"height":0,"top":0,"right":1,"bottom":0,"left":0}"#,
+    ]);
+}

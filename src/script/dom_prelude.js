@@ -610,33 +610,28 @@
     }
   });
 
-  // Node lists from the host are arrays; NodeList and HTMLCollection also have item(index).
-  // It is added as a non-enumerable property of each list the query methods return.
-  function withItem(list) {
-    if (list && typeof list === 'object' && typeof list.item !== 'function') {
-      Object.defineProperty(list, 'item', {
-        configurable: true,
-        value: function (index) { return this[index] === undefined ? null : this[index]; }
-      });
+  // Host node lists inherit from NodeList and HTMLCollection.
+  (function () {
+    function member(proto, name, value) {
+      Object.defineProperty(proto, name, { value: value, writable: true, enumerable: typeof name === 'string', configurable: true });
     }
-    return list;
-  }
-  var listMethods = ['querySelectorAll', 'getElementsByClassName', 'getElementsByTagName', 'getElementsByName'];
-  var listOwners = [document];
-  var listProto = window.Element && window.Element.prototype;
-  while (listProto && !Object.prototype.hasOwnProperty.call(listProto, 'querySelectorAll')) {
-    listProto = Object.getPrototypeOf(listProto);
-  }
-  if (listProto) listOwners.push(listProto);
-  for (var o = 0; o < listOwners.length; o++) {
-    for (var m = 0; m < listMethods.length; m++) {
-      (function (owner, name) {
-        var original = owner[name];
-        if (typeof original !== 'function') return;
-        owner[name] = function () { return withItem(original.apply(this, arguments)); };
-      })(listOwners[o], listMethods[m]);
-    }
-  }
+    function item(index) { index = index >>> 0; return index < this.length ? this[index] : null; }
+    var nodes = window.NodeList.prototype, elements = window.HTMLCollection.prototype, array = Array.prototype;
+    member(nodes, 'item', item);
+    ['forEach', 'entries', 'keys', 'values'].forEach(function (name) { member(nodes, name, array[name]); });
+    member(elements, 'item', item);
+    member(elements, 'namedItem', function namedItem(name) {
+      name = String(name);
+      for (var i = 0; name && i < this.length; i++) {
+        if (this[i].id === name || this[i].getAttribute('name') === name) return this[i];
+      }
+      return null;
+    });
+    [['NodeList', nodes], ['HTMLCollection', elements]].forEach(function (pair) {
+      member(pair[1], Symbol.iterator, array[Symbol.iterator]);
+      Object.defineProperty(pair[1], Symbol.toStringTag, { value: pair[0], configurable: true });
+    });
+  })();
 
   // Nodes live in one document here, so importing and adopting keep the node as it is.
   if (typeof document.importNode !== 'function') {
