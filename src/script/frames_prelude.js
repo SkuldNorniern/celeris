@@ -234,18 +234,37 @@
   window.parent = parentWindow;
   window.top = parentWindow;
 
+  // A blank frame's document. It is the page's to fill and read; it is not laid out.
+  function blankDocument(remote, frame) {
+    if (!remote.document) {
+      var made = document.implementation.createHTMLDocument();
+      Object.defineProperty(remote, 'document', { value: made, enumerable: true });
+      Object.defineProperty(remote, 'frameElement', { value: frame, configurable: true });
+      Object.defineProperty(made, 'defaultView', { value: remote, configurable: true });
+    }
+    return remote.document;
+  }
   // iframe.contentWindow reads the frame's node from its element.
   var iframeProto = Object.getPrototypeOf(document.createElement('iframe'));
   Object.defineProperty(iframeProto, 'contentWindow', {
     configurable: true,
     get: function () {
       var node = this.__celeris_node();
-      if (node === undefined || node < 0) return null;
+      if (node === undefined || node < 0 || !this.isConnected) return null;
       var remote = frameWindow(node);
-      if (isBlank(this)) shareBuiltins(remote);
+      if (isBlank(this)) {
+        shareBuiltins(remote);
+        blankDocument(remote, this);
+      }
       return remote;
     }
   });
+  // The document of a frame with an address is in a browser of its own, out of reach like one of another origin.
+  Object.defineProperty(iframeProto, 'contentDocument', {
+    configurable: true, enumerable: true,
+    get: function () { return this.isConnected && isBlank(this) ? this.contentWindow.document : null; }
+  });
+  iframeProto.getSVGDocument = function getSVGDocument() { return null; };
 
   window.postMessage = function (data, target, transfer) {
     var options = target !== null && typeof target === 'object' ? target : { targetOrigin: target, transfer: transfer };
