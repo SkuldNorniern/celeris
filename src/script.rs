@@ -299,7 +299,7 @@ pub(crate) fn plain(text: &str) -> String {
 
 #[cfg(feature = "liora")]
 mod liora_engine {
-    use super::{ConsoleSender, ScriptEngine, plain};
+    use super::{ConsoleSender, ScriptEngine, memory, plain};
     use liora::host::HostHooks;
     use super::{dom_host::DocumentHost, dom, web_host::WebHost, Rc, RefCell};
     use liora::runtime::{Heap, Value};
@@ -318,6 +318,8 @@ mod liora_engine {
         in_frame: bool,
         watch: std::sync::Arc<super::watchdog::Watch>,
         imports: Rc<RefCell<Vec<(u32, String, String)>>>,
+        /// The process's private bytes after the last collection.
+        settled_at: u64,
     }
 
     impl Default for LioraEngine {
@@ -334,6 +336,7 @@ mod liora_engine {
                 viewport: (1280, 800),
                 web: Rc::new(WebHost::default()),
                 watch: super::watchdog::Watch::new_page(),
+                settled_at: memory::private_bytes().unwrap_or(0),
             }
         }
     }
@@ -681,6 +684,7 @@ mod liora_engine {
             }
         }
         self.watch.end();
+        self.collect_garbage();
         // The page's memory is now known; a page over the limit may be the one stopped.
         self.watch.publish_bytes(self.realm.allocated_bytes() as u64);
         self.watch.enforce_memory_limit();
@@ -701,6 +705,32 @@ mod liora_engine {
         }
         self.dispatch_rejections();
         result
+    }
+
+    /// Frees what the page can no longer reach, once it allocated enough to be worth it.
+    fn collect_garbage(&mut self) {
+        const GROWTH: u64 = 256 << 20;
+        let stress = cfg!(test) && std::env::var_os("CELERIS_GC_STRESS").is_some();
+        // The heap counts what scripts allocate roughly; the process tells what it all comes to.
+        let grown = memory::private_bytes().is_some_and(|now| now > self.settled_at + GROWTH.max(self.settled_at / 2));
+        if !stress && !grown && !self.realm.wants_collection() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let stats = match self.document.clone() {
+            Some(document) => document.collect(&mut self.realm),
+            None => self.realm.collect(&mut |_| Vec::new()),
+        };
+        self.settled_at = memory::private_bytes().unwrap_or(0);
+        log::debug!(
+            target: "javascript",
+            "collected {} of {} MB in {} ms; {} of {} objects live",
+            stats.bytes_before.saturating_sub(stats.bytes_after) >> 20,
+            stats.bytes_before >> 20,
+            started.elapsed().as_millis(),
+            stats.objects,
+            stats.total_objects
+        );
     }
 }
 
@@ -1016,6 +1046,7 @@ impl ScriptEngine for LioraEngine {
 
         fn fire_event(&mut self, node: usize, event_type: &str) {
             let Some(document) = self.document.clone() else { return };
+            document.image_settled(node);
             let target = document.node_object(node, self.realm.heap_mut());
             self.realm.set_global("__celeris_event_target", target);
             self.realm.set_global("__celeris_event_type", Value::String(event_type.into()));

@@ -11,9 +11,13 @@ use super::dom_tree::{self, FRAGMENT, Forest};
 use crate::dom::{Attribute, Node, NodeType};
 use liora::{
     realm::Realm,
-    runtime::{Heap, Value},
+    runtime::{Heap, Value, heap::gc::GcStats},
 };
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 // Methods.
 const GET_BY_ID: u32 = 0;
@@ -269,6 +273,8 @@ pub(super) struct DocumentHost {
     created_scripts: RefCell<Vec<usize>>,
     /// Custom-named elements the page inserted or removed; `None` until it defines one.
     customs: RefCell<Option<Rc<RefCell<Vec<usize>>>>>,
+    /// Images whose `load` or `error` is still to come: they stay alive without a reference.
+    loading: RefCell<HashSet<usize>>,
 }
 
 /// The DOM interface prototypes node wrappers are created with.
@@ -703,6 +709,7 @@ impl DocumentHost {
             child_lists: RefCell::new(HashMap::new()),
             layout,
             created_scripts: RefCell::new(Vec::new()),
+            loading: RefCell::default(),
         }
     }
 
@@ -776,6 +783,105 @@ impl DocumentHost {
             // Custom elements (names with a hyphen) are HTMLElements.
             if tag.contains('-') { protos.html_element } else { protos.unknown }
         })
+    }
+
+    /// The image's `load` or `error` is being fired.
+    pub(super) fn image_settled(&self, id: usize) {
+        self.loading.borrow_mut().remove(&id);
+    }
+
+    /// Frees what neither scripts nor the document can reach: script values, and
+    /// the trees outside the document that no script holds a node of.
+    pub(super) fn collect(&self, realm: &mut Realm) -> GcStats {
+        /// A detached tree: it lives as a whole, once any of its objects does.
+        struct Tree {
+            root: usize,
+            objects: Vec<Value>,
+            alive: bool,
+        }
+        let protos = &self.protos;
+        let mut held: Vec<Value> = [
+            self.document,
+            self.style_proto,
+            self.class_proto,
+            protos.text,
+            protos.comment,
+            protos.fragment,
+            protos.html_element,
+            protos.unknown,
+            protos.svg_element,
+            protos.svg_svg,
+            protos.node_list,
+            protos.html_collection,
+        ]
+        .into_iter()
+        .chain(protos.by_tag.values().copied())
+        .map(Value::Object)
+        .collect();
+        let mut trees = Vec::new();
+        {
+            let (wrappers, styles, classes) = (self.wrappers.borrow(), self.style_of.borrow(), self.class_list_of.borrow());
+            let loading = self.loading.borrow();
+            let objects_of = |root: &Node, out: &mut Vec<Value>| {
+                let mut waits = false;
+                let mut left = vec![root];
+                while let Some(node) = left.pop() {
+                    let id = node.id();
+                    out.extend([&wrappers, &styles, &classes].iter().filter_map(|of| of.get(&id)).map(|object| Value::Object(*object)));
+                    waits |= loading.contains(&id);
+                    left.extend(node.children());
+                }
+                waits
+            };
+            objects_of(&self.root.borrow(), &mut held);
+            for (&root, node) in self.detached.borrow().iter() {
+                let mut objects = Vec::new();
+                let alive = objects_of(node, &mut objects);
+                if alive {
+                    held.append(&mut objects);
+                }
+                trees.push(Tree { root, objects, alive });
+            }
+        }
+        // Everything whose object did not survive is forgotten while the marks are at hand.
+        let mut object_lives: Vec<usize> = Vec::new();
+        let stats = realm.collect(&mut |marks| {
+            let mut found = std::mem::take(&mut held);
+            for tree in trees.iter_mut().filter(|tree| !tree.alive) {
+                if tree.objects.iter().any(|object| marks.is_live(object)) {
+                    tree.alive = true;
+                    found.append(&mut tree.objects);
+                }
+            }
+            if found.iter().all(|value| marks.is_live(value)) {
+                object_lives = self.nodes.borrow().keys().chain(self.styles.borrow().keys()).chain(self.class_lists.borrow().keys()).copied().filter(|id| marks.is_object_live(*id)).collect();
+                self.child_lists.borrow_mut().retain(|_, (_, list)| marks.is_live(list));
+            }
+            found
+        });
+        let lives: HashSet<usize> = object_lives.into_iter().collect();
+        for of in [&self.wrappers, &self.style_of, &self.class_list_of] {
+            of.borrow_mut().retain(|_, object| lives.contains(object));
+        }
+        for owners in [&self.nodes, &self.styles, &self.class_lists] {
+            owners.borrow_mut().retain(|object, _| lives.contains(object));
+        }
+        let dropped: Vec<Node> = {
+            let mut detached = self.detached.borrow_mut();
+            trees.iter().filter(|tree| !tree.alive).filter_map(|tree| detached.remove(&tree.root)).collect()
+        };
+        if !dropped.is_empty() {
+            let mut hints = self.node_hints.borrow_mut();
+            let mut left: Vec<&Node> = dropped.iter().collect();
+            let mut gone = HashSet::new();
+            while let Some(node) = left.pop() {
+                hints.remove(&node.id());
+                gone.insert(node.id());
+                left.extend(node.children());
+            }
+            self.created_scripts.borrow_mut().retain(|id| !gone.contains(id));
+        }
+        stats
     }
 
     /// The `<script>` elements scripts have created, oldest first.
@@ -1633,6 +1739,7 @@ impl DocumentHost {
             && let Some(source) = self.with_forest(|forest| forest.get_ref(id).filter(|n| n.is_element("img")).and_then(crate::rendering::flow::image_source))
         {
             layout.image_changes.borrow_mut().push((id, source));
+            self.loading.borrow_mut().insert(id);
         }
     }
 

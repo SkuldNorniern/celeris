@@ -1610,3 +1610,54 @@ fn node_lists_are_no_arrays() {
         r#"2 4 9 true {"x":0,"y":0,"width":1,"height":0,"top":0,"right":1,"bottom":0,"left":0}"#,
     ]);
 }
+
+/// Enough garbage that a collection follows.
+const LITTER: &str = "(function () { for (var i = 0; i < 80; i++) { var junk = { text: 'x'.repeat(1 << 20) + i }; } })();";
+
+#[test]
+fn what_a_page_can_reach_survives_a_collection() {
+    let (mut engine, _root, rx) = page("<html><body><div id='a'><b id='b'>text</b></div></body></html>");
+    engine
+        .run_script(
+            "var clicks = 0; document.getElementById('b').addEventListener('click', function () { clicks++; });
+             document.getElementById('a').mark = { v: 1 };
+             var inner; (function () { var tree = document.createElement('section'); tree.mark = 'kept'; tree.innerHTML = '<i><u>deep</u></i>'; inner = tree.querySelector('u'); })();
+             var list = document.getElementById('a').classList; list.add('x');
+             var timer = 0; setTimeout(function () { timer = document.getElementById('a').mark.v; }, 0);
+             var watcher = 0; new MutationObserver(function () { watcher++; }).observe(document.body, { childList: true });",
+            "keep.js",
+        )
+        .unwrap();
+    for _ in 0..3 {
+        engine.run_script(LITTER, "litter.js").unwrap();
+    }
+    engine.run_script("var fresh = document.createElement('p'); fresh.innerHTML = '<s></s><s></s>'; document.body.appendChild(fresh);", "fresh.js").unwrap();
+    engine.run_tasks();
+    engine
+        .run_script(
+            "document.getElementById('b').dispatchEvent(new Event('click'));
+             console.log(clicks, document.getElementById('a').mark.v, inner.parentNode.parentNode.mark, inner.textContent, document.body.childNodes.length, list.contains('x'), timer, watcher);",
+            "check.js",
+        )
+        .unwrap();
+    assert_eq!(logs(&rx), ["1 1 kept deep 2 true 1 1"]);
+}
+
+#[test]
+fn a_page_that_drops_what_it_makes_stays_small() {
+    let _alone = memory_tests_alone();
+    let (mut engine, _root, rx) = page("<html><body><div id='a'></div></body></html>");
+    let base = super::memory::private_bytes().expect("the process reports its memory");
+    engine.set_memory_limit(base + (512 << 20));
+    for _ in 0..80 {
+        engine
+            .run_script(
+                "var a = document.getElementById('a'); a.innerHTML = '<p><b>x</b></p>'.repeat(100);
+                 for (var p = a.firstChild; p; p = p.nextSibling) { p.onclick = function () { return p; }; p.data = { text: 'y'.repeat(1 << 17) + p }; }",
+                "churn.js",
+            )
+            .expect("a page that keeps nothing is never stopped");
+    }
+    engine.run_script("console.log(document.querySelectorAll('p').length)", "count.js").unwrap();
+    assert_eq!(logs(&rx), ["100"]);
+}
