@@ -74,6 +74,11 @@ const MODULE_REQUESTS: u32 = FIRST + 47;
 /// Bytes as hex text, and hex text as bytes, natively (no per-byte page loops).
 const OPEN_TAB: u32 = FIRST + 48;
 const FAVICON: u32 = FIRST + 49;
+/// The players of the page's media elements; see `media_prelude.js`.
+const MEDIA: u32 = FIRST + 50;
+const MEDIA_SUPPORTS: u32 = FIRST + 51;
+const MEDIA_OPEN: u32 = FIRST + 52;
+const MEDIA_APPEND: u32 = FIRST + 53;
 const HEX_ENCODE: u32 = FIRST + 38;
 const HEX_DECODE: u32 = FIRST + 39;
 const LATIN1_DECODE: u32 = FIRST + 40;
@@ -110,6 +115,7 @@ pub(super) struct WebHost {
     dynamic: RefCell<std::collections::VecDeque<DynamicScript>>,
     /// Stylesheets the page inserted after load (`<link rel=stylesheet>`), fetched: (element, text).
     link_sheets: RefCell<std::collections::VecDeque<(usize, String)>>,
+    media: RefCell<super::media_host::Media>,
 }
 
 /// A classic script inserted into the page after load: the element it came from
@@ -155,6 +161,10 @@ impl WebHost {
         self.workers.borrow_mut().set_network(network);
     }
 
+    pub(super) fn set_media_backend(&self, backend: Arc<dyn crate::media::MediaBackend>) {
+        self.media.borrow_mut().backend = Some(backend);
+    }
+
     pub(super) fn set_worker_link(&self, link: WorkerLink) {
         *self.worker_link.borrow_mut() = Some(link);
     }
@@ -171,6 +181,15 @@ impl WebHost {
 
     pub(super) fn set_cookies(&self, cookies: Arc<dyn CookieAccess + Send + Sync>) {
         *self.cookies.borrow_mut() = Some(cookies);
+    }
+}
+
+/// A number the prelude gave, 0 when it gave none.
+fn number(value: Option<&Value>) -> f64 {
+    match value {
+        Some(Value::Int(n)) => f64::from(*n),
+        Some(Value::Number(n)) => *n,
+        _ => 0.0,
     }
 }
 
@@ -255,6 +274,10 @@ pub(super) fn install(realm: &mut Realm) {
         (TRAVERSE, "__celeris_traverse", 1),
         (OPEN_TAB, "__celeris_open_tab", 2),
         (FAVICON, "__celeris_favicon", 1),
+        (MEDIA, "__celeris_media", 5),
+        (MEDIA_SUPPORTS, "__celeris_media_supports", 1),
+        (MEDIA_OPEN, "__celeris_media_open", 2),
+        (MEDIA_APPEND, "__celeris_media_append", 3),
         (COOKIE_GET, "__celeris_cookie_get", 1),
         (COOKIE_SET, "__celeris_cookie_set", 2),
         (UTF8_ENCODE, "__celeris_utf8_encode", 1),
@@ -514,6 +537,20 @@ pub(super) fn call(host: &WebHost, binding: u32, args: &[Value], heap: &mut Heap
             let url = text(0).unwrap_or_default();
             host.requests.borrow_mut().push(PageRequest::Favicon { url });
             Ok(Value::Undefined)
+        }
+        MEDIA => {
+            let action = text(1).unwrap_or_default();
+            Ok(host.media.borrow_mut().call(number(args.first()) as u64, &action, number(args.get(2)), number(args.get(3)), number(args.get(4))))
+        }
+        MEDIA_SUPPORTS => Ok(Value::Bool(host.media.borrow().supports(&text(0).unwrap_or_default()))),
+        MEDIA_OPEN => {
+            let file = bytes_of(args.first(), heap);
+            Ok(Value::Number(host.media.borrow_mut().open(file, matches!(args.get(1), Some(Value::Bool(true)))) as f64))
+        }
+        MEDIA_APPEND => {
+            let bytes = bytes_of(args.get(2), heap).ok_or_else(|| type_error("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'"))?;
+            let wrong = host.media.borrow().append(number(args.first()) as u64, number(args.get(1)) as usize, &bytes);
+            Ok(Value::String(JsStr::from(wrong)))
         }
         TRAVERSE => {
             let delta = match args.first() {

@@ -418,6 +418,7 @@
   window.__celeris_pointer_down = function (node, x, y, button, clicks) {
     __celeris_pointer_prevented = false;
     __celeris_pointer_holds = false;
+    window.__celeris_user_active = true;
     pressTarget = null;
     var b = button | 0;
     var first = held === 0;
@@ -1317,6 +1318,7 @@
     return true;
   };
   window.__celeris_key = function (type, key, code, mods) {
+    if (key !== 'Escape') window.__celeris_user_active = true;
     resetKeyResults();
     keyboardFocus = true;
     var target = focused || document.body;

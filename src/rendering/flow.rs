@@ -731,6 +731,7 @@ pub(super) fn shift(item: &mut DisplayItem, dx: f32, dy: f32) {
         DisplayItem::Text { x, y, .. }
         | DisplayItem::Rectangle { x, y, .. }
         | DisplayItem::Image { x, y, .. }
+        | DisplayItem::Video { x, y, .. }
         | DisplayItem::Button { x, y, .. }
         | DisplayItem::Link { x, y, .. }
         | DisplayItem::Control { x, y, .. }
@@ -2063,7 +2064,9 @@ impl<'a> Context<'a> {
             "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" => {
                 let src = self.picks.get(&node.id()).cloned().or_else(|| image_source(node)).or_else(|| node.get_attribute("data").map(str::to_string)).unwrap_or_default();
                 let loaded = self.images.get(&src);
-                let intrinsic = loaded.map(|i| (i.width, i.height)).or_else(|| match tag {
+                let video = if tag == "video" { crate::media::shown(node.id()) } else { None };
+                let natural = video.map(|(_, w, h)| (w, h)).filter(|(w, h)| *w > 0.0 && *h > 0.0);
+                let intrinsic = natural.or_else(|| loaded.map(|i| (i.width, i.height))).or_else(|| match tag {
                     "img" => None,
                     "svg" => node.get_attribute("viewBox").or_else(|| node.get_attribute("viewbox")).and_then(|vb| {
                         let n: Vec<f32> = vb.split([' ', ',']).filter_map(|p| p.parse().ok()).collect();
@@ -2128,6 +2131,21 @@ impl<'a> Context<'a> {
                     paint.push(DisplayItem::Clip { x: 0.0, y: 0.0, width: w, height: h });
                     paint.extend(frame.items().iter().cloned());
                     paint.push(DisplayItem::Unclip);
+                }
+                if let Some((player, ..)) = video.filter(|_| natural.is_some() && w > 0.0 && h > 0.0 && style.visible) {
+                    let [x, y, dw, dh] = background::fit(style.fit, &style.fit_position, natural.unwrap_or_default(), w, h);
+                    let radii = background::radii(&style.radii, w, h);
+                    let clip = if radii != [0.0; 4] {
+                        Some(DisplayItem::ClipRound { x: 0.0, y: 0.0, width: w, height: h, radii })
+                    } else {
+                        (dw > w + 0.5 || dh > h + 0.5).then_some(DisplayItem::Clip { x: 0.0, y: 0.0, width: w, height: h })
+                    };
+                    let clipped = clip.is_some();
+                    paint.extend(clip);
+                    paint.push(DisplayItem::Video { player, x, y, width: dw, height: dh });
+                    if clipped {
+                        paint.push(DisplayItem::Unclip);
+                    }
                 }
                 if tag == "img" && (w > 0.0 || h > 0.0) {
                     let [x, y, dw, dh] = background::fit(style.fit, &style.fit_position, intrinsic.unwrap_or((0.0, 0.0)), w, h);

@@ -10,6 +10,7 @@ mod import_map;
 pub mod image;
 pub mod indexed_db;
 pub mod logger;
+pub mod media;
 mod networking;
 pub mod parallel;
 mod prefetch;
@@ -115,6 +116,8 @@ pub struct Browser {
     frame_depth: u32,
     /// The embedder's text measurer, handed on to child frames.
     measure: Option<std::sync::Arc<dyn rendering::TextMeasure>>,
+    /// Plays the pages' video and sound.
+    media: Option<std::sync::Arc<dyn media::MediaBackend>>,
     /// Where `import()` requests complete: the graphs fetched for them, sent from their tasks.
     import_tx: std::sync::mpsc::Sender<(u32, Result<Vec<script::ModuleSource>, String>)>,
     import_rx: std::sync::mpsc::Receiver<(u32, Result<Vec<script::ModuleSource>, String>)>,
@@ -380,6 +383,7 @@ impl Browser {
             select_popup: None,
             frame_depth: 0,
             measure: None,
+            media: None,
             import_tx,
             import_rx,
         };
@@ -1082,6 +1086,12 @@ impl Browser {
         let rect = page.layout.element_box(node).unwrap_or([0.0; 4]);
         page.requests.push(PageRequest::SelectPopup { options, selected, rect });
         self.select_popup = Some(node);
+    }
+
+    /// Has the pages play their video and sound with `backend`. Without one nothing plays.
+    pub fn set_media_backend(&mut self, backend: std::sync::Arc<dyn media::MediaBackend>) {
+        self.script.set_media_backend(std::sync::Arc::clone(&backend));
+        self.media = Some(backend);
     }
 
     /// Sets the language of the engine's own strings (control labels and validation messages),
@@ -1888,6 +1898,9 @@ impl Browser {
             child.script.set_in_frame(true);
             if let Some(measure) = &self.measure {
                 child.set_text_measure(std::sync::Arc::clone(measure));
+            }
+            if let Some(media) = &self.media {
+                child.set_media_backend(std::sync::Arc::clone(media));
             }
             if let Some(console) = &self.console {
                 child.set_console_log_sender(console.clone());

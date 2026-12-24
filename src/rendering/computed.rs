@@ -2027,6 +2027,9 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
     if tag == "input" && node.get_attribute("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")) {
         style.display = Display::None;
     }
+    if tag == "video" {
+        style.fit = Fit::Contain;
+    }
     if tag == "audio" && node.get_attribute("controls").is_none() {
         style.display = Display::None;
     }

@@ -211,6 +211,14 @@ pub enum DisplayItem {
         /// The encoded file once it has loaded; the painter decodes it.
         data: Option<Arc<[u8]>>,
     },
+    /// The picture of a player of the embedder's [`MediaBackend`](crate::media::MediaBackend).
+    Video {
+        player: u64,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    },
     Button {
         text: String,
         x: f32,
@@ -1375,6 +1383,7 @@ impl DisplayList {
                 }
                 DisplayItem::Rectangle { x, y, width, height, .. }
                 | DisplayItem::Image { x, y, width, height, .. }
+                | DisplayItem::Video { x, y, width, height, .. }
                 | DisplayItem::Button { x, y, width, height, .. }
                 | DisplayItem::Mask { x, y, width, height, .. }
                 | DisplayItem::Vector { x, y, width, height, .. }

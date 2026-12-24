@@ -110,6 +110,8 @@ const NODE_ID: u32 = 7000;
 const WRAP_NODE: u32 = 7001;
 /// `document.__celerisNodeAt(x, y)`: the element painted at a point of the page (window pixels).
 const NODE_AT: u32 = 7031;
+/// `document.__celerisShowMedia(node, player, width, height)`: the element shows the player's picture.
+const SHOW_MEDIA: u32 = 7041;
 /// `element.__celerisDeclared(property)`: its computed value, unless that is the initial one.
 const DECLARED: u32 = 7002;
 /// `element.__celerisIsInvalid()`: whether the element fails a form constraint.
@@ -564,6 +566,7 @@ impl DocumentHost {
         methods(heap, document, &[
             (WRAP_NODE, "__celeris_wrap", 1),
             (NODE_AT, "__celerisNodeAt", 2),
+            (SHOW_MEDIA, "__celerisShowMedia", 4),
             (SET_ADOPTED_CSS, "__celerisSetAdoptedCss", 1),
             (PARSE_CSS, "__celerisParseCss", 1),
             (SCROLL_POS, "__celerisScroll", 3),
@@ -1015,6 +1018,18 @@ impl DocumentHost {
                 };
                 let node = self.layout.as_ref().and_then(|layout| layout.hit_test((coordinate(0), coordinate(1))));
                 Ok(self.wrap(node, heap))
+            }
+            SHOW_MEDIA => {
+                let number = |i: usize| match args.get(i) {
+                    Some(Value::Int(n)) => f64::from(*n),
+                    Some(Value::Number(n)) => *n,
+                    _ => 0.0,
+                };
+                crate::media::show(number(0) as usize, number(1) as u64, number(2) as f32, number(3) as f32);
+                if let Some(layout) = &self.layout {
+                    layout.mark_dirty();
+                }
+                Ok(Value::Undefined)
             }
             WRAP_NODE => {
                 let node = match args.first() {

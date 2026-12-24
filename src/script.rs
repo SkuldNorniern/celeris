@@ -17,6 +17,7 @@ use crate::dom;
 mod dom_host;
 #[cfg(feature = "liora")]
 mod web_host;
+mod media_host;
 mod indexed_db_host;
 mod worker_host;
 mod memory;
@@ -172,6 +173,9 @@ pub trait ScriptEngine {
 
     /// The profile's network, which dedicated workers fetch their scripts with.
     fn set_network(&mut self, _network: std::sync::Arc<crate::networking::NetworkManager>) {}
+
+    /// What plays the page's video and sound.
+    fn set_media_backend(&mut self, _backend: std::sync::Arc<dyn crate::media::MediaBackend>) {}
 
     /// Makes this engine a dedicated worker's: its messages go to the page through `link`.
     fn set_worker_link(&mut self, _link: worker_host::WorkerLink) {}
@@ -375,6 +379,7 @@ mod liora_engine {
     const POINTER_PRELUDE: &str = include_str!("script/pointer_prelude.js");
     const SCROLL_PRELUDE: &str = include_str!("script/scroll_prelude.js");
     /// Element geometry, the scroll and resize events, and the observers that follow the layout.
+    const MEDIA_PRELUDE: &str = include_str!("script/media_prelude.js");
     const LAYOUT_PRELUDE: &str = include_str!("script/layout_prelude.js");
 
     /// The document finished parsing and its scripts ran: the load events
@@ -887,6 +892,10 @@ impl ScriptEngine for LioraEngine {
             self.web.set_network(network);
         }
 
+        fn set_media_backend(&mut self, backend: std::sync::Arc<dyn crate::media::MediaBackend>) {
+            self.web.set_media_backend(backend);
+        }
+
         fn set_worker_link(&mut self, link: super::worker_host::WorkerLink) {
             self.web.set_worker_link(link);
         }
@@ -978,7 +987,7 @@ impl ScriptEngine for LioraEngine {
             for (name, value) in environment {
                 self.realm.set_global(name, value);
             }
-            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (PERFORMANCE_PRELUDE, "performance prelude"), (RANGE_PRELUDE, "range prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude"), (FRAMES_PRELUDE, "frames prelude"), (POINTER_PRELUDE, "pointer prelude"), (SCROLL_PRELUDE, "scroll prelude"), (LAYOUT_PRELUDE, "layout prelude")] {
+            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (PERFORMANCE_PRELUDE, "performance prelude"), (RANGE_PRELUDE, "range prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude"), (FRAMES_PRELUDE, "frames prelude"), (POINTER_PRELUDE, "pointer prelude"), (SCROLL_PRELUDE, "scroll prelude"), (LAYOUT_PRELUDE, "layout prelude"), (MEDIA_PRELUDE, "media prelude")] {
                 if let Err(e) = self.run_native_script(source, origin) {
                     log::error!(target: "javascript", "{} failed: {}", origin, e);
                     if let Some(console) = &self.console {
