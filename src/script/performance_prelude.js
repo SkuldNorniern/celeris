@@ -137,6 +137,8 @@
     measure: function measure(name, from, to) {
       if (arguments.length === 0) throw new TypeError("Failed to execute 'measure' on 'Performance': 1 argument required, but only 0 present.");
       var options = from !== null && typeof from === 'object' ? from : null;
+      // One that says nothing is none.
+      if (options && ['start', 'end', 'duration', 'detail'].every(function (name) { return options[name] === undefined; })) { options = null; from = undefined; }
       var duration;
       if (options) {
         if (to !== undefined) throw new TypeError("Failed to execute 'measure' on 'Performance': If a non-empty PerformanceMeasureOptions object was passed, |end_mark| must not be passed.");
