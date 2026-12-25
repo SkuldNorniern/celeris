@@ -3971,6 +3971,24 @@ window.addEventListener('mousemove', function (e) { console.log('mouse ' + e.cli
         assert!(lines.contains(&"deleted 0 rgb(0, 0, 0)".to_string()), "{lines:?}");
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn names_of_any_letters_are_escaped_and_found() {
+        let mut browser = super::Browser::new(super::BrowserConfig {
+            headless: true, debug: false, enable_javascript: true,
+        }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html("<html><body><p>x</p></body></html>", "https://example.test/").await.unwrap();
+        browser.evaluate_script(
+            "var p = document.querySelector('p'); console.log(['2xl', '-2', '-', 'a:b', '\\u66a01', 'a b', '', '\\x01'].map(function (name) { return CSS.escape(name); }).join('|'));\
+             console.log(['2xl', '-2', 'a:b', '\\u66a01', ':r1:'].map(function (name) { p.id = name; return document.querySelector('#' + CSS.escape(name)) === p; }).join());\
+             var sheet = new CSSStyleSheet(); sheet.insertRule('.\\u66a01.x { color: red }'); document.adoptedStyleSheets = [sheet]; p.className = '\\u66a01 x'; console.log(getComputedStyle(p).color);",
+            "escape.js",
+        ).unwrap();
+        let lines: Vec<String> = rx.try_iter().map(|(_, m)| m).collect();
+        assert_eq!(lines, [r"\32 xl|-\32 |\-|a\:b|暠1|a\ b||\1 ", "true,true,true,true,true", "rgb(255, 0, 0)"]);
+    }
+
     #[tokio::test]
     async fn rules_inserted_into_a_style_element_apply_in_place() {
         let mut browser = super::Browser::new(super::BrowserConfig {

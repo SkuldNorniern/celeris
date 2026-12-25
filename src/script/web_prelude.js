@@ -1696,7 +1696,18 @@
     supports: function (property, value) {
       return arguments.length > 1 ? __celeris_css_supports(String(property), String(value)) : __celeris_css_supports(String(property));
     },
-    escape: function (text) { return String(text).replace(/([^\w-])/g, '\\$1'); }
+    escape: function (text) {
+      if (arguments.length === 0) throw new TypeError("Failed to execute 'escape' on 'CSS': 1 argument required, but only 0 present.");
+      text = String(text);
+      if (text === '-') return '\\-';
+      return text.replace(/^-?\d|[\0-\x7f]/g, function (part) {
+        if (part.length === 2) return '-\\' + part.charCodeAt(1).toString(16) + ' ';
+        var code = part.charCodeAt(0);
+        if (code === 0) return '\ufffd';
+        if (code < 32 || code === 127) return '\\' + code.toString(16) + ' ';
+        return /[\w-]/.test(part) ? part : '\\' + part;
+      }).replace(/^\d/, function (digit) { return '\\' + digit.charCodeAt(0).toString(16) + ' '; });
+    }
   });
   // ---- Custom elements ---------------------------------------------------
   // A definition is upgraded onto the elements already in the page and onto

@@ -118,6 +118,22 @@ mod regression_tests {
     }
 
     #[test]
+    fn names_hold_escapes_and_any_letters() {
+        let of = |css: &str| {
+            let sheet = CssParser::new(format!("{css} {{ color: red }}")).parse();
+            let Some(Rule::StyleRule { selectors, .. }) = sheet.rules().first().cloned() else { panic!("{css}") };
+            selectors[0].components.clone()
+        };
+        let class = |name: &str| vec![SelectorComponent::Class(name.into())];
+        assert_eq!(of(".\u{66a0}1"), class("\u{66a0}1"));
+        assert_eq!(of(r".\32 xl\:w"), class("2xl:w"));
+        assert_eq!(of(r".a\00003Ab"), class("a:b"));
+        assert_eq!(of("_x"), vec![SelectorComponent::Type("_x".into())]);
+        CssParser::new("\\".into()).parse();
+        CssParser::new(".a \\".into()).parse();
+    }
+
+    #[test]
     fn media_rule_recovers_after_an_unsupported_child() {
         let sheet = CssParser::new("@media screen { svg|a { color: blue } p { color: red } } h1 { color: black }".into()).parse();
         assert_eq!(sheet.rules().len(), 2);
@@ -858,8 +874,12 @@ impl CssParser {
                     if !self.expect_char(']') { return None; }
                     components.push(SelectorComponent::Attribute(crate::dom::attribute_name(&attr_name).into_owned(), attr_value));
                 }
-                c if c.is_ascii_alphabetic() => {
-                    components.push(SelectorComponent::Type(self.parse_identifier()));
+                c if c.is_ascii_alphabetic() || matches!(c, '_' | '\\') || !c.is_ascii() => {
+                    let name = self.parse_identifier();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    components.push(SelectorComponent::Type(name));
                 }
                 _ => break,
             }
@@ -1030,7 +1050,7 @@ impl CssParser {
                     Some(Value::Keyword(self.parse_identifier()))
                 }
             },
-            'a'..='z' | 'A'..='Z' => {
+            'a'..='z' | 'A'..='Z' | '_' | '\u{80}'.. => {
                 // Could be a keyword or function name
                 let identifier = self.parse_identifier();
                 if identifier.is_empty() {
@@ -1051,26 +1071,7 @@ impl CssParser {
                 let mut value = String::new();
                 while !self.eof() && self.peek_char() != quote_char {
                     if self.peek_char() == '\\' && self.position + 1 < self.input.len() {
-                        // `\` + 1-6 hex digits (+ one optional space) is a
-                        // code point; `\` + newline continues the line;
-                        // `\` + anything else is that character.
-                        self.next_char(); // consume '\'
-                        let mut hex = String::new();
-                        while hex.len() < 6 && !self.eof() && self.peek_char().is_ascii_hexdigit() {
-                            hex.push(self.next_char());
-                        }
-                        if !hex.is_empty() {
-                            if !self.eof() && self.peek_char().is_whitespace() {
-                                self.next_char();
-                            }
-                            let code = u32::from_str_radix(&hex, 16).unwrap_or(0xFFFD);
-                            value.push(char::from_u32(code).filter(|c| *c != '\0').unwrap_or('\u{FFFD}'));
-                        } else if !self.eof() {
-                            let escaped = self.next_char();
-                            if escaped != '\n' {
-                                value.push(escaped);
-                            }
-                        }
+                        value.extend(self.parse_escape());
                     } else {
                         value.push(self.next_char());
                     }
@@ -1231,6 +1232,24 @@ impl CssParser {
         }
     }
 
+    /// Reads `\` and what it escapes: 1 to 6 hex digits, and a space after them, are a code point,
+    /// a line end is nothing, and any other character is itself.
+    fn parse_escape(&mut self) -> Option<char> {
+        self.next_char();
+        let mut hex = String::new();
+        while hex.len() < 6 && self.peek_char().is_ascii_hexdigit() {
+            hex.push(self.next_char());
+        }
+        if hex.is_empty() {
+            return if self.eof() { None } else { Some(self.next_char()).filter(|escaped| *escaped != '\n') };
+        }
+        if self.peek_char().is_whitespace() {
+            self.next_char();
+        }
+        let code = u32::from_str_radix(&hex, 16).unwrap_or(0);
+        Some(char::from_u32(code).filter(|c| *c != '\0').unwrap_or('\u{FFFD}'))
+    }
+
     fn parse_identifier(&mut self) -> String {
         let mut result = String::new();
         let mut iterations = 0;
@@ -1241,17 +1260,13 @@ impl CssParser {
             
             // Handle escape sequences
             if ch == '\\' && self.position + 1 < self.input.len() {
-                self.next_char(); // consume '\'
-                if !self.eof() {
-                    let escaped = self.next_char();
-                    result.push(escaped);
-                    iterations += 1;
-                    continue;
-                }
+                result.extend(self.parse_escape());
+                iterations += 1;
+                continue;
             }
             
             // Valid identifier characters
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || !ch.is_ascii() {
                 result.push(self.next_char());
                 iterations += 1;
             } else {
