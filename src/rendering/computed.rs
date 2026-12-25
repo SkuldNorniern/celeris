@@ -405,6 +405,10 @@ impl PartialEq for Var {
     }
 }
 
+/// The value last worked out for each declaration, by the address of its name: it is mostly the
+/// same for all the elements the declaration is for.
+type Made = HashMap<usize, Rc<(String, Option<Value>)>>;
+
 impl Vars {
     fn under(up: &Rc<Vars>) -> Self {
         if up.own.is_empty() && up.up.is_none() {
@@ -449,33 +453,37 @@ impl Vars {
         }
     }
 
-    fn set(&mut self, name: &str, value: Option<Value>) {
-        self.put(Var::Made(Rc::new((name.to_string(), value))));
+    fn set(&mut self, declaration: &Declaration, value: Option<Value>, made: &mut Made) {
+        let key = declaration.property.as_ptr() as usize;
+        let same = made.get(&key).filter(|made| made.0 == declaration.property && made.1 == value);
+        let var = same.map_or_else(|| Rc::new((declaration.property.clone(), value)), Rc::clone);
+        made.insert(key, Rc::clone(&var));
+        self.put(Var::Made(var));
     }
 
     /// The custom properties of an element that declares `custom` and inherits `up`.
-    fn declared(custom: &[&Declaration], up: &Rc<Vars>) -> Rc<Vars> {
+    fn declared(custom: &[&Declaration], up: &Rc<Vars>, made: &mut Made) -> Rc<Vars> {
         let mut vars = Vars::under(up);
         for declaration in custom {
             // `initial` is the guaranteed-invalid value: references to the property use their fallback.
             if matches!(&declaration.value, Value::Keyword(k) if k.eq_ignore_ascii_case("initial")) {
-                vars.set(&declaration.property, None);
+                vars.set(declaration, None, made);
             } else {
                 vars.put(Var::Given((*declaration).clone()));
             }
         }
         // A property that refers to itself, directly or through others, is invalid.
-        let looped: Vec<&str> = custom.iter().map(|d| d.property.as_str()).filter(|name| refers_to(vars.get(name), name, &vars, &mut HashSet::new())).collect();
-        for name in looped {
-            vars.set(name, None);
+        let looped: Vec<&Declaration> = custom.iter().copied().filter(|d| refers_to(vars.get(&d.property), &d.property, &vars, &mut HashSet::new())).collect();
+        for declaration in looped {
+            vars.set(declaration, None, made);
         }
         // References are resolved here, with this element's values, and inherited resolved.
-        let resolved: Vec<(&str, Value)> = custom
+        let resolved: Vec<(&Declaration, Value)> = custom
             .iter()
-            .filter_map(|d| vars.get(&d.property).filter(|v| has_reference(v)).map(|v| (d.property.as_str(), substitute(v, &vars, 0))))
+            .filter_map(|d| vars.get(&d.property).filter(|v| has_reference(v)).map(|v| (*d, substitute(v, &vars, 0))))
             .collect();
-        for (name, value) in resolved {
-            vars.set(name, Some(value).filter(|value| !matches!(value, Value::None)));
+        for (declaration, value) in resolved {
+            vars.set(declaration, Some(value).filter(|value| !matches!(value, Value::None)), made);
         }
         vars.own.shrink_to_fit();
         Rc::new(vars)
@@ -487,6 +495,7 @@ impl Vars {
 #[derive(Default)]
 pub struct SharedVars {
     made: std::cell::RefCell<HashMap<(usize, usize), (Rc<Vars>, Rc<Vars>)>>,
+    values: std::cell::RefCell<Made>,
 }
 
 impl SharedVars {
@@ -496,7 +505,7 @@ impl SharedVars {
         if let Some((_, vars)) = self.made.borrow().get(&key) {
             return Rc::clone(vars);
         }
-        let vars = Vars::declared(custom, up);
+        let vars = Vars::declared(custom, up, &mut self.values.borrow_mut());
         self.made.borrow_mut().insert(key, (Rc::clone(up), Rc::clone(&vars)));
         vars
     }
@@ -930,7 +939,7 @@ pub fn compute_sharing(node: &Node, own: &[Declaration], parent: &Style, viewpor
     // Custom properties first: they may be used by any other declaration.
     let custom: Vec<&Declaration> = own.iter().filter(|d| d.property.starts_with("--")).collect();
     if !custom.is_empty() {
-        style.vars = shared.map_or_else(|| Vars::declared(&custom, &style.vars), |shared| shared.of(own, &custom, &style.vars));
+        style.vars = shared.map_or_else(|| Vars::declared(&custom, &style.vars, &mut Made::new()), |shared| shared.of(own, &custom, &style.vars));
     }
     // What the browser's own rules give, for `revert`.
     let plain = own.iter().any(|d| reset(&d.value) == Some(Reset::Revert)).then(|| style.clone());
@@ -3876,7 +3885,7 @@ mod tests {
         let mut under = first;
         for level in 0..30 {
             let one = [Declaration::new("--a".into(), Value::Keyword(format!("{level}")))];
-            under = Vars::declared(&one.iter().collect::<Vec<_>>(), &under);
+            under = Vars::declared(&one.iter().collect::<Vec<_>>(), &under, &mut Made::new());
             assert_eq!(under.get("--a"), Some(&Value::Keyword(format!("{level}"))));
             assert_eq!(under.get("--c"), Some(&Value::Keyword("--c".into())));
         }

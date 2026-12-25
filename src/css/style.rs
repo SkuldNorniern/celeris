@@ -901,7 +901,8 @@ fn keep<'a>(declaration: &'a Declaration, rank: Rank, winners: &mut Winners<'a>)
 fn in_order(winners: Winners<'_>) -> Arc<Vec<Declaration>> {
     let mut own: Vec<(Rank, &Declaration)> = winners.into_values().collect();
     own.sort_by_key(|(rank, _)| *rank);
-    Arc::new(own.into_iter().map(|(_, d)| d.clone()).collect())
+    // By reference: collecting what is taken out of `own` would keep its much larger buffer.
+    Arc::new(own.iter().map(|(_, d)| (*d).clone()).collect())
 }
 
 /// The lists kept between cascades at most.
