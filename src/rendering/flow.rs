@@ -487,7 +487,7 @@ struct Context<'a> {
     cb_height: Cell<f32>,
     /// The metrics of the fonts used so far, by family list, size, weight and slant.
     #[allow(clippy::type_complexity)]
-    font_lines: RefCell<HashMap<(Vec<String>, u32, u16, bool), FontLine>>,
+    font_lines: RefCell<HashMap<(Arc<[String]>, u32, u16, bool), FontLine>>,
     /// The least width of the content of flex items that have a width of their own.
     content_floor: RefCell<HashMap<usize, f32>>,
     /// The element whose background pictures the canvas paints.
@@ -516,6 +516,36 @@ struct FloatBox {
     h: f32,
 }
 
+/// The boxes inside a box. Copies share them until one changes: a flex item is kept for the case
+/// that it is laid out the same way again, which must not cost its whole content twice.
+#[derive(Default, Clone)]
+struct Boxes(Rc<Vec<Frag>>);
+
+impl Boxes {
+    fn into_vec(self) -> Vec<Frag> {
+        Rc::unwrap_or_clone(self.0)
+    }
+}
+
+impl From<Vec<Frag>> for Boxes {
+    fn from(boxes: Vec<Frag>) -> Self {
+        Self(Rc::new(boxes))
+    }
+}
+
+impl std::ops::Deref for Boxes {
+    type Target = Vec<Frag>;
+    fn deref(&self) -> &Vec<Frag> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Boxes {
+    fn deref_mut(&mut self) -> &mut Vec<Frag> {
+        Rc::make_mut(&mut self.0)
+    }
+}
+
 /// A laid-out box. Coordinates are relative to the parent's border box.
 #[derive(Default, Clone)]
 struct Frag {
@@ -529,7 +559,7 @@ struct Frag {
     decoration: Vec<DisplayItem>,
     /// Text, images and links, relative to this box.
     items: Vec<DisplayItem>,
-    children: Vec<Frag>,
+    children: Boxes,
     /// Painted after in-flow children (positioned boxes).
     overlays: Vec<Frag>,
     /// The `z-index` of a positioned box (0 for auto): overlays paint in this order.
@@ -874,7 +904,7 @@ fn part(frag: &mut Frag, at: f32) -> Option<Frag> {
     for child in &mut rest {
         child.y -= top;
     }
-    let below = Frag { element: frag.element, node: frag.node, href: frag.href.clone(), fade: frag.fade, x: frag.x, w: frag.w, h: (frag.h - top).max(0.0), children: rest, ..Frag::default() };
+    let below = Frag { element: frag.element, node: frag.node, href: frag.href.clone(), fade: frag.fade, x: frag.x, w: frag.w, h: (frag.h - top).max(0.0), children: rest.into(), ..Frag::default() };
     frag.h = frag.children.last().map_or(0.0, |child| child.y + child.h);
     Some(below)
 }
@@ -1385,7 +1415,7 @@ impl<'a> Context<'a> {
         let legend = legend.and_then(|id| frag.children.iter().position(|c| c.element == Some(id)));
         if let Some(at) = legend {
             let up = border[0].min(frag.children[at].h);
-            for child in &mut frag.children {
+            for child in frag.children.iter_mut() {
                 child.y -= up;
             }
             frag.children[at].y = 0.0;
@@ -1410,7 +1440,7 @@ impl<'a> Context<'a> {
         let mut baseline = baseline;
         if tag == "button" && h > content_h && !sizing.measure && !style.display.is_flex() && !style.display.is_grid() {
             let down = ((h - content_h) / 2.0).floor();
-            for child in &mut frag.children {
+            for child in frag.children.iter_mut() {
                 child.y += down;
             }
             baseline = baseline.map(|b| b + down);
@@ -1514,9 +1544,9 @@ impl<'a> Context<'a> {
                 None => low = middle,
             }
         }
-        let boxes = best.unwrap_or(tall.children);
+        let boxes = best.unwrap_or_else(|| tall.children.into_vec());
         let used = boxes.iter().map(|b| b.y + b.h).fold(0.0f32, f32::max);
-        for (from, to) in [(boxes, &mut frag.children), (tall.overlays, &mut frag.overlays)] {
+        for (from, to) in [(boxes, &mut *frag.children), (tall.overlays, &mut frag.overlays)] {
             to.extend(from.into_iter().map(|b| Frag { x: b.x + x, y: b.y + y, ..b }));
         }
         (height.unwrap_or(used), count as f32 * pitch - gap, baseline)
@@ -2428,7 +2458,7 @@ impl<'a> Context<'a> {
         let mut atoms = self.split_overlong(atoms, width);
         if !atoms.iter().any(|a| matches!(a, Atom::Word { .. } | Atom::Box { .. } | Atom::Break { .. } | Atom::Edge { .. })) {
             let children: Vec<Frag> = atoms.into_iter().filter_map(|a| if let Atom::Placed { frag, .. } = a { Some(frag) } else { None }).collect();
-            let lines = if children.is_empty() { Vec::new() } else { vec![Frag { children, ..Frag::default() }] };
+            let lines = if children.is_empty() { Vec::new() } else { vec![Frag { children: children.into(), ..Frag::default() }] };
             return (lines, 0.0, 0.0, None);
         }
         if let Some((text, style)) = self.lead.take() {
@@ -3157,7 +3187,7 @@ impl<'a> Context<'a> {
     fn flex_item(&self, node: &Node, style: &Style, parent: &Style, cb: f32, sizing: Sizing) -> Laid {
         if let NodeType::Text(_) = node.node_type() {
             let (lines, h, used, baseline) = self.layout_inline(&[(node, None)], parent, sizing.width.unwrap_or(cb), sizing.measure, None, usize::MAX);
-            let mut frag = Frag { w: sizing.width.unwrap_or(used), h, children: lines, ..Frag::default() };
+            let mut frag = Frag { w: sizing.width.unwrap_or(used), h, children: lines.into(), ..Frag::default() };
             if sizing.measure {
                 frag.w = used;
             }

@@ -55,7 +55,7 @@ impl FontLine {
 /// Font settings shared by layout and the embedder's text painter.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextStyle {
-    pub families: Vec<String>,
+    pub families: std::sync::Arc<[String]>,
     pub size: f32,
     pub weight: u16,
     pub line_height: f32,
@@ -68,7 +68,7 @@ impl From<&layout::ComputedStyle> for TextStyle {
     fn from(style: &layout::ComputedStyle) -> Self {
         use layout::{FontWeight, LineHeight};
         Self {
-            families: style.font_family.clone(),
+            families: style.font_family.clone().into(),
             size: style.font_size,
             weight: match style.font_weight {
                 FontWeight::Bold | FontWeight::Bolder => 700,

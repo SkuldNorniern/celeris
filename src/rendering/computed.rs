@@ -606,7 +606,7 @@ pub struct Style {
     pub transform_origin: [Len; 2],
     // Inherited.
     pub color: Color,
-    pub families: Vec<String>,
+    pub families: std::sync::Arc<[String]>,
     pub font_size: f32,
     /// The metrics of the font, once the layout has asked for them.
     pub font_line: super::FontLine,
@@ -768,7 +768,7 @@ impl Style {
             transform_ops: Vec::new(),
             transform_origin: [Len::Fixed { px: 0.0, pct: 50.0 }; 2],
             color: Color::new(0, 0, 0, 255),
-            families: vec!["serif".into()],
+            families: ["serif".into()].into(),
             font_size: ROOT_FONT,
             font_line: super::FontLine::estimated(ROOT_FONT),
             weight: 400,
@@ -2524,7 +2524,7 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
         _ => {}
     }
     if matches!(tag, "code" | "kbd" | "samp" | "tt" | "pre") {
-        style.families = vec!["monospace".into()];
+        style.families = ["monospace".into()].into();
         if (parent.font_size - ROOT_FONT).abs() < 0.01 {
             style.font_size = 13.0;
         }
@@ -2541,7 +2541,7 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
     }
     if matches!(tag, "input" | "button" | "select" | "textarea") {
         style.font_size = 13.33;
-        style.families = vec!["sans-serif".into()];
+        style.families = ["sans-serif".into()].into();
         style.weight = 400;
         style.italic = false;
         style.line_height = LineHeight::Normal;
@@ -2566,7 +2566,7 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
             style.color = Color::new(0, 0, 0, 255);
         }
         match kind.as_str() {
-            _ if tag == "textarea" => style.families = vec!["monospace".into()],
+            _ if tag == "textarea" => style.families = ["monospace".into()].into(),
             "range" if tag == "input" => {
                 style.border = [0.0; 4];
                 style.background = None;
@@ -3226,7 +3226,7 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                 families.push(current);
             }
             if !families.is_empty() {
-                style.families = families;
+                style.families = families.into();
             }
         }
         "font-weight" => {
@@ -3907,7 +3907,7 @@ mod tests {
         assert_eq!(s.background, Some(Color::new(10, 20, 30, 255)));
         assert!(s.italic && s.weight == 700);
         assert_eq!(s.line_px(), 48.0);
-        assert_eq!(s.families, ["Georgia", "serif"]);
+        assert_eq!(*s.families, ["Georgia", "serif"]);
         assert_eq!(s.width.resolve(200.0), Some(90.0));
     }
 

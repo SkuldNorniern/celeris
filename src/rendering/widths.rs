@@ -12,7 +12,7 @@ const MOST: usize = 100_000;
 const LONGEST: usize = 256;
 
 struct FontWidths {
-    families: Vec<String>,
+    families: Arc<[String]>,
     size: u32,
     weight: u16,
     italic: bool,
@@ -108,7 +108,7 @@ mod tests {
     fn a_text_is_measured_once_for_each_font() {
         let asked = Arc::new(AtomicUsize::new(0));
         let measure = KeptWidths::over(Arc::new(Counting(Arc::clone(&asked))));
-        let style = |size: f32, weight: u16| TextStyle { families: vec!["Arial".into()], size, weight, line_height: 1.0, italic: false, tracking: 0.0 };
+        let style = |size: f32, weight: u16| TextStyle { families: ["Arial".into()].into(), size, weight, line_height: 1.0, italic: false, tracking: 0.0 };
         for _ in 0..3 {
             assert_eq!(measure.width_styled("word", &style(10.0, 400)), 40.0);
             assert_eq!(measure.width_styled("word", &style(20.0, 400)), 80.0);
