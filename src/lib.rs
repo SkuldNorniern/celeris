@@ -4861,8 +4861,19 @@ window.__log = log;
         browser.load_html("<html><body><img src='/a.png'><a href='/x'>x</a><a name='n'></a><form></form></body></html>", "https://example.test/coll").await.unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         browser.set_console_log_sender(tx);
-        let seen = page_log(&mut browser, &rx, "var before = document.images.length; var img = document.createElement('img'); document.body.appendChild(img); console.log('DOC ' + before + ' ' + document.images.length + ' ' + document.links.length + ' ' + document.anchors.length + ' ' + document.forms.length + ' ' + document.scripts.length + ' ' + document.images.namedItem('zz') + ' ' + (document.all.length > 5));");
-        assert_eq!(seen, ["DOC 1 2 1 1 1 0 null true"]);
+        let seen = page_log(&mut browser, &rx, "var before = document.images.length; var img = document.createElement('img'); document.body.appendChild(img); console.log('DOC ' + before + ' ' + document.images.length + ' ' + document.links.length + ' ' + document.anchors.length + ' ' + document.forms.length + ' ' + document.scripts.length + ' ' + document.images.namedItem('zz') + ' ' + (document.all.length > 5) + ' ' + (document.all === document.all && document.forms === document.forms && 0 in document.all && document.all.item(0) === document.documentElement && document.all[1] === document.head)); img.id = 'late'; console.log('LATE', document.images.late === img, document.all.late === img, document.images.namedItem('late') === img);");
+        assert_eq!(seen, ["DOC 1 2 1 1 1 0 null true true", "LATE true true true"]);
+    }
+
+    #[tokio::test]
+    async fn boxes_report_whole_pixel_measures() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let page = "<!DOCTYPE html><html><head><style>body{margin:0} #a{position:relative;width:100px;height:50px;border:3px solid;margin:10px} #b{position:absolute;left:20px;top:7px;width:200.6px;height:90px;padding:2px} #f{position:fixed;width:5px;height:5px} #n{display:none} #tall{height:2000px}</style></head><body><div id=a><p id=p style='margin:0'><b id=b><i id=i>x</i></b></p></div><div id=f></div><div id=n></div><div id=tall></div></body></html>";
+        browser.load_html(page, "https://example.test/measure").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let seen = page_log(&mut browser, &rx, "function m(id) { var e = id ? document.getElementById(id) : document.documentElement; var p = e.offsetParent; return [p && (p.id || p.tagName), e.offsetLeft, e.offsetTop, e.offsetWidth, e.offsetHeight, e.clientLeft, e.clientTop, e.clientWidth, e.clientHeight, e.scrollWidth, e.scrollHeight].join(' '); } console.log(m('a')); console.log(m('b')); console.log(m('f').split(' ')[0] + '|' + m('n')); console.log(m('').split(' ').slice(7).join(' '), innerWidth, innerHeight, Object.keys(document.getElementById('a')).length);");
+        assert_eq!(seen, ["BODY 10 10 106 56 3 3 100 50 225 101", "a 20 7 205 94 0 0 205 94 205 94", "| 0 0 0 0 0 0 0 0 0 0", "1920 1080 1920 2076 1920 1080 0"]);
     }
 
     #[tokio::test]

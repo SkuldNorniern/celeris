@@ -1163,6 +1163,11 @@ impl LayoutService {
         }
     }
 
+    /// The size of the view in page pixels.
+    pub fn viewport(&self) -> (u32, u32) {
+        self.viewport.get()
+    }
+
     pub fn set_viewport(&self, width: u32, height: u32) {
         self.viewport.set((width, height));
         self.mark_dirty();
@@ -1358,6 +1363,23 @@ impl LayoutService {
             })
         }
         find(node, &self.element_index.borrow())
+    }
+
+    /// How far right and down the boxes of the elements inside `node` go.
+    pub fn reach(&self, node: &crate::dom::Node) -> (f32, f32) {
+        self.ensure_layout();
+        let index = self.element_index.borrow();
+        let (mut right, mut bottom) = (0.0f32, 0.0f32);
+        let mut left: Vec<_> = node.children().iter().collect();
+        while let Some(node) = left.pop() {
+            for [x, y, width, height] in [index.boxes.get(&node.id()), index.inline.get(&node.id())].into_iter().flatten() {
+                if *width != 0.0 || *height != 0.0 {
+                    (right, bottom) = (right.max(x + width), bottom.max(y + height));
+                }
+            }
+            left.extend(node.children());
+        }
+        (right, bottom)
     }
 
     /// The box of an element the layout gave one (see [`LayoutService::node_box`] for the others).

@@ -140,6 +140,18 @@ const PARSE_CSS: u32 = 7004;
 const SCROLL_POS: u32 = 7005;
 /// `element.__celerisHasBox()`: whether the layout has a box for the element.
 const HAS_BOX: u32 = 7030;
+/// `offsetWidth` and the other whole-number measures of an element's box.
+const OFFSET_PARENT: u32 = 7049;
+const OFFSET_LEFT: u32 = 7050;
+const OFFSET_TOP: u32 = 7051;
+const OFFSET_WIDTH: u32 = 7052;
+const OFFSET_HEIGHT: u32 = 7053;
+const CLIENT_LEFT: u32 = 7054;
+const CLIENT_TOP: u32 = 7055;
+const CLIENT_WIDTH: u32 = 7056;
+const CLIENT_HEIGHT: u32 = 7057;
+const SCROLL_WIDTH: u32 = 7058;
+const SCROLL_HEIGHT: u32 = 7059;
 /// `element.__celerisEdges()`: its border widths, then its padding (top, right, bottom, left).
 const EDGES: u32 = 7033;
 /// `element.__celerisScrollBox([y])`: "scrollTop,content height,height" of an overflow container
@@ -538,6 +550,17 @@ impl DocumentHost {
         ]);
         accessors(heap, element_proto, &[
             ("innerText", TEXT_GET, Some(TEXT_SET)),
+            ("offsetParent", OFFSET_PARENT, None),
+            ("offsetLeft", OFFSET_LEFT, None),
+            ("offsetTop", OFFSET_TOP, None),
+            ("offsetWidth", OFFSET_WIDTH, None),
+            ("offsetHeight", OFFSET_HEIGHT, None),
+            ("clientLeft", CLIENT_LEFT, None),
+            ("clientTop", CLIENT_TOP, None),
+            ("clientWidth", CLIENT_WIDTH, None),
+            ("clientHeight", CLIENT_HEIGHT, None),
+            ("scrollWidth", SCROLL_WIDTH, None),
+            ("scrollHeight", SCROLL_HEIGHT, None),
             ("innerHTML", HTML_GET, Some(HTML_SET)),
             ("outerHTML", OUTER_HTML, None),
             ("tagName", TAG_NAME, None),
@@ -1590,6 +1613,8 @@ impl DocumentHost {
                 Ok(Value::Object(object))
             }
             HAS_BOX => Ok(Value::Bool(self.box_of(id).is_some())),
+            OFFSET_PARENT => Ok(self.wrap(self.offset_parent(id), heap)),
+            OFFSET_LEFT..=SCROLL_HEIGHT if binding != OFFSET_PARENT => Ok(Value::Number(f64::from(self.measure(id, binding)))),
             EDGES => {
                 let edges = self.layout.as_ref().map(|layout| layout.edges(id).map(|v| v / layout.zoom())).unwrap_or_default();
                 Ok(Value::String(JsStr::from(edges.map(|v| v.to_string()).join(","))))
@@ -1634,6 +1659,87 @@ impl DocumentHost {
     fn box_of(&self, id: usize) -> Option<[f32; 4]> {
         let layout = self.layout.as_ref()?;
         layout.element_box(id).or_else(|| self.with_forest(|forest| forest.get_ref(id).and_then(|node| layout.node_box(node))))
+    }
+
+    /// The `<html>` element.
+    fn html(&self) -> Option<usize> {
+        let root = self.root.borrow().id();
+        if self.root_is_document() { self.first_tag(root, "html") } else { Some(root) }
+    }
+
+    fn body(&self) -> Option<usize> {
+        let root = self.root.borrow().id();
+        self.first_tag(root, "body")
+    }
+
+    fn offset_parent(&self, id: usize) -> Option<usize> {
+        let layout = self.layout.as_ref()?;
+        let position = |id: usize| layout.resolved_text(id, "position");
+        let body = self.body();
+        self.box_of(id)?;
+        if Some(id) == body || Some(id) == self.html() || position(id).as_deref() == Some("fixed") {
+            return None;
+        }
+        let mut at = id;
+        loop {
+            // Out of a shadow tree the way goes on at its host.
+            let up = self.with_forest(|forest| {
+                let (parent, _) = forest.parent_of(at)?;
+                let parent = if forest.get_ref(parent).is_some_and(dom_tree::is_shadow) { forest.parent_of(parent)?.0 } else { parent };
+                forest.get_ref(parent).is_some_and(|node| matches!(node.node_type(), NodeType::Element { .. }) && !node.is_element(DOCUMENT)).then_some(parent)
+            });
+            match up {
+                Some(up) if Some(up) != body => {
+                    if position(up).is_some_and(|position| position != "static") {
+                        return Some(up);
+                    }
+                    at = up;
+                }
+                _ => return body,
+            }
+        }
+    }
+
+    /// What `offsetWidth` and its like report, in whole CSS pixels.
+    fn measure(&self, id: usize, binding: u32) -> f32 {
+        let Some(layout) = self.layout.as_ref() else { return 0.0 };
+        let zoom = layout.zoom();
+        let whole = |v: f32| (v / zoom + 0.5).floor() + 0.0;
+        let [x, y, width, height] = self.box_of(id).unwrap_or_default();
+        // Border top, right, bottom and left.
+        let edges = || layout.edges(id);
+        let root = matches!(binding, CLIENT_WIDTH | CLIENT_HEIGHT | SCROLL_WIDTH | SCROLL_HEIGHT) && Some(id) == self.html();
+        let view = layout.viewport();
+        match binding {
+            OFFSET_LEFT | OFFSET_TOP => {
+                let own = if binding == OFFSET_LEFT { x } else { y };
+                let body = self.body();
+                // The body counts from the start of the page.
+                let Some(parent) = self.offset_parent(id).filter(|parent| Some(*parent) != body) else { return whole(own) };
+                let [px, py, ..] = self.box_of(parent).unwrap_or_default();
+                let edges = layout.edges(parent);
+                whole(if binding == OFFSET_LEFT { own - px - edges[3] } else { own - py - edges[0] })
+            }
+            OFFSET_WIDTH => whole(width),
+            OFFSET_HEIGHT => whole(height),
+            CLIENT_LEFT => whole(edges()[3]),
+            CLIENT_TOP => whole(edges()[0]),
+            CLIENT_WIDTH | SCROLL_WIDTH if root => whole(view.0 as f32),
+            CLIENT_HEIGHT if root => whole(view.1 as f32),
+            SCROLL_HEIGHT if root => whole(layout.page_height()).max(whole(view.1 as f32)),
+            CLIENT_WIDTH => { let edges = edges(); whole(width - edges[3] - edges[1]).max(0.0) }
+            CLIENT_HEIGHT => { let edges = edges(); whole(height - edges[0] - edges[2]).max(0.0) }
+            SCROLL_HEIGHT if let Some(container) = layout.container(id) => whole(container.content_height).max(self.measure(id, CLIENT_HEIGHT)),
+            _ => {
+                let reach = self.with_forest(|forest| forest.get_ref(id).map(|node| layout.reach(node))).unwrap_or_default();
+                // Counted from inside the border.
+                if binding == SCROLL_WIDTH {
+                    whole(reach.0 - x - edges()[3]).max(self.measure(id, CLIENT_WIDTH))
+                } else {
+                    whole(reach.1 - y - edges()[0]).max(self.measure(id, CLIENT_HEIGHT))
+                }
+            }
+        }
     }
 
     fn move_node(&self, parent: usize, child: usize, before: Option<usize>, heap: &mut Heap) -> Result<(), Value> {

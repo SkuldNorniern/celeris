@@ -984,7 +984,7 @@
   window.CSSStyleSheet = CSSStyleSheet;
 
   // document.images, forms, links, scripts, anchors, embeds and all: the document's collections,
-  // read from the live tree each time they are read.
+  // each made again when it is read after the page changed.
   function namedCollection(list) {
     for (var i = list.length - 1; i >= 0; i--) {
       [list[i].getAttribute('name'), list[i].id].forEach(function (name) {
@@ -1001,7 +1001,20 @@
     return list;
   }
   function documentCollection(selector) {
-    return { get: function () { return namedCollection(document.querySelectorAll(selector)); }, configurable: true };
+    var kept = keptCollection(selector);
+    return { get: kept, configurable: true };
+  }
+  function keptCollection(selector) {
+    var list = null, tree = -1, attributes = -1;
+    return function () {
+      var treeNow = document.__celerisTreeVersion(), attributesNow = document.__celerisAttrVersion();
+      if (!list || tree !== treeNow || attributes !== attributesNow) {
+        list = namedCollection(document.querySelectorAll(selector));
+        tree = treeNow;
+        attributes = attributesNow;
+      }
+      return list;
+    };
   }
   Object.defineProperty(document, 'images', documentCollection('img'));
   Object.defineProperty(document, 'forms', documentCollection('form'));
@@ -1009,15 +1022,18 @@
   Object.defineProperty(document, 'scripts', documentCollection('script'));
   Object.defineProperty(document, 'anchors', documentCollection('a[name]'));
   Object.defineProperty(document, 'embeds', documentCollection('embed'));
-  // document.all: every element, by index and name; the one collection that is also callable.
-  Object.defineProperty(document, 'all', {
-    configurable: true,
-    get: function () {
-      var every = namedCollection(document.querySelectorAll('*'));
-      every.item = function (index) { return index === undefined ? null : (this[index] || null); };
-      return every;
-    }
+  // document.all: every element, by index and name. Libraries read it only to compare values
+  // with it, so the elements are gathered when something is read from it.
+  var every = keptCollection('*');
+  var all = new Proxy({}, {
+    get: function (_, key) {
+      if (key === Symbol.toStringTag) return 'HTMLAllCollection';
+      if (key === 'item') return function (index) { return index === undefined ? null : (every()[index] || null); };
+      return every()[key];
+    },
+    has: function (_, key) { return key in every(); }
   });
+  Object.defineProperty(document, 'all', { configurable: true, get: function () { return all; } });
   // A <style> element's sheet, kept per element.
   var styleSheetsOf = new WeakMap();
   function styleSheetOf(style) {

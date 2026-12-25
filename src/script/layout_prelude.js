@@ -8,7 +8,6 @@
   }
   function box(element) { return element.getBoundingClientRect(); }
   function rootOf(element) { return element === document.documentElement; }
-  function pageHeight() { return Number(document.__celerisScroll(3, 0, 0).split(',')[2]) || 0; }
   // [scrollTop, content height, visible height] of an overflow container, or null.
   function scroller(element) {
     var parts = element.__celerisScrollBox();
@@ -19,54 +18,6 @@
   // The widths of an element's borders and padding.
   var TOP = 0, RIGHT = 1, BOTTOM = 2, LEFT = 3, PADDING = 4;
   function edges(element) { return element.__celerisEdges().split(',').map(Number); }
-  define('offsetParent', function () {
-    if (!this.__celerisHasBox() || rootOf(this) || this === document.body) return null;
-    if (getComputedStyle(this).getPropertyValue('position') === 'fixed') return null;
-    for (var node = this.__celerisUp; node && node !== document.body && node.nodeType === 1; node = node.__celerisUp) {
-      if (getComputedStyle(node).getPropertyValue('position') !== 'static') return node;
-    }
-    return document.body || null;
-  });
-  function offset(element, side) {
-    var parent = element.offsetParent;
-    var own = box(element)[side];
-    // The body counts from the start of the page.
-    if (!parent || parent === document.body) return Math.round(own + (side === 'top' ? window.scrollY : window.scrollX));
-    return Math.round(own - box(parent)[side] - edges(parent)[side === 'top' ? TOP : LEFT]);
-  }
-  define('offsetLeft', function () { return offset(this, 'left'); });
-  define('offsetTop', function () { return offset(this, 'top'); });
-  define('offsetWidth', function () { return Math.round(box(this).width); });
-  define('offsetHeight', function () { return Math.round(box(this).height); });
-  define('clientLeft', function () { return Math.round(edges(this)[LEFT]); });
-  define('clientTop', function () { return Math.round(edges(this)[TOP]); });
-  define('clientWidth', function () {
-    if (rootOf(this)) return window.innerWidth;
-    var own = edges(this);
-    return Math.max(0, Math.round(box(this).width - own[LEFT] - own[RIGHT]));
-  });
-  define('clientHeight', function () {
-    if (rootOf(this)) return window.innerHeight;
-    var own = edges(this);
-    return Math.max(0, Math.round(box(this).height - own[TOP] - own[BOTTOM]));
-  });
-  // How far the descendants of a box reach past its start.
-  function extent(element, start, size) {
-    var rect = box(element);
-    var far = rect[start] + rect[size];
-    var inside = element.querySelectorAll('*');
-    for (var i = 0; i < inside.length; i++) {
-      var other = box(inside[i]);
-      if (other.width || other.height) far = Math.max(far, other[start] + other[size]);
-    }
-    return Math.round(far - rect[start]);
-  }
-  define('scrollWidth', function () { return rootOf(this) ? window.innerWidth : Math.max(this.clientWidth, extent(this, 'left', 'width')); });
-  define('scrollHeight', function () {
-    if (rootOf(this)) return Math.max(window.innerHeight, Math.round(pageHeight()));
-    var own = scroller(this);
-    return Math.max(this.clientHeight, own ? Math.round(own[1]) : extent(this, 'top', 'height'));
-  });
   define('scrollTop', function () {
     if (rootOf(this)) return window.scrollY;
     var own = scroller(this);
