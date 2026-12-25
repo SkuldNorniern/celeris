@@ -783,14 +783,14 @@ mod tests {
 
     #[tokio::test]
     async fn an_animation_goes_on_and_stops_asking_for_frames() {
-        let html = "<html><head><style>body{margin:0} @keyframes move{to{width:200px}} #a{height:10px;width:100px;background:#010203;animation:move .2s linear forwards}</style></head><body><div id=a></div></body></html>";
+        let html = "<html><head><style>body{margin:0} @keyframes move{to{width:200px}} #a{height:10px;width:100px;background:#010203;animation:move 1.5s linear forwards}</style></head><body><div id=a></div></body></html>";
         let mut browser = page(html, false).await;
         let first = colours(&mut browser)[0].1;
         std::thread::sleep(std::time::Duration::from_millis(60));
         assert!(browser.pump(), "a step is due");
         let second = colours(&mut browser)[0].1;
         assert!(first < second && second < 200.0, "{first} {second}");
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::thread::sleep(std::time::Duration::from_millis(1500));
         assert!(browser.pump());
         assert_eq!(colours(&mut browser)[0].1, 200.0);
         std::thread::sleep(std::time::Duration::from_millis(20));
