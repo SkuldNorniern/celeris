@@ -5,6 +5,7 @@
 //!
 //! Events live in JavaScript (`dom_prelude.js`): listeners are plain JS
 //! functions and the host fires an event by running one line of script.
+use liora::fast_hash::{HashMap as IdMap, HashSet as IdSet};
 use crate::rendering::shadow::SHADOW_ROOT_TAG;
 use liora::runtime::JsStr;
 
@@ -277,20 +278,20 @@ pub(super) struct DocumentHost {
     style_proto: usize,
     class_proto: usize,
     /// Node ID -> wrapper object.
-    wrappers: RefCell<HashMap<usize, usize>>,
+    wrappers: RefCell<IdMap<usize, usize>>,
     /// Wrapper object -> node ID.
-    nodes: RefCell<HashMap<usize, usize>>,
+    nodes: RefCell<IdMap<usize, usize>>,
     /// `style` and `classList` objects -> the node they belong to.
-    styles: RefCell<HashMap<usize, usize>>,
-    class_lists: RefCell<HashMap<usize, usize>>,
-    style_of: RefCell<HashMap<usize, usize>>,
-    class_list_of: RefCell<HashMap<usize, usize>>,
+    styles: RefCell<IdMap<usize, usize>>,
+    class_lists: RefCell<IdMap<usize, usize>>,
+    style_of: RefCell<IdMap<usize, usize>>,
+    class_list_of: RefCell<IdMap<usize, usize>>,
     /// Bumped by every attribute write (see `ATTR_VERSION`).
     attr_version: std::cell::Cell<u64>,
     /// Bumped by every change of the tree (any node handed out for mutation).
     tree_version: std::cell::Cell<u64>,
     /// The `children` and `childNodes` arrays of each element, with the tree version they were made at.
-    child_lists: RefCell<HashMap<(usize, bool), (u64, Value)>>,
+    child_lists: RefCell<IdMap<(usize, bool), (u64, Value)>>,
     /// The page's layout: element geometry is read through it, and DOM changes mark it dirty.
     layout: Option<Rc<crate::rendering::LayoutService>>,
     /// `<script>` elements made by `createElement`: they run once inserted.
@@ -298,11 +299,11 @@ pub(super) struct DocumentHost {
     /// Custom-named elements the page inserted or removed; `None` until it defines one.
     customs: RefCell<Option<Rc<RefCell<Vec<usize>>>>>,
     /// Images whose `load` or `error` is still to come: they stay alive without a reference.
-    loading: RefCell<HashSet<usize>>,
+    loading: RefCell<IdSet<usize>>,
     /// Whether scripts made a document besides the page's.
     other_documents: std::cell::Cell<bool>,
     /// Roots of detached trees that belong to such a document -> that document.
-    owners: RefCell<HashMap<usize, usize>>,
+    owners: RefCell<IdMap<usize, usize>>,
     /// Links and scripts whose files are to be loaded, as they came into the document.
     loads: RefCell<Vec<dom_tree::Load>>,
     /// Every id and name an element had so far: other names need no search (see `named`).
@@ -742,15 +743,15 @@ impl DocumentHost {
             },
             style_proto,
             class_proto,
-            wrappers: RefCell::new(HashMap::new()),
-            nodes: RefCell::new(HashMap::new()),
-            styles: RefCell::new(HashMap::new()),
-            class_lists: RefCell::new(HashMap::new()),
-            style_of: RefCell::new(HashMap::new()),
-            class_list_of: RefCell::new(HashMap::new()),
+            wrappers: RefCell::default(),
+            nodes: RefCell::default(),
+            styles: RefCell::default(),
+            class_lists: RefCell::default(),
+            style_of: RefCell::default(),
+            class_list_of: RefCell::default(),
             attr_version: std::cell::Cell::new(0),
             tree_version: std::cell::Cell::new(0),
-            child_lists: RefCell::new(HashMap::new()),
+            child_lists: RefCell::default(),
             layout,
             created_scripts: RefCell::new(Vec::new()),
             loading: RefCell::default(),
@@ -977,7 +978,7 @@ impl DocumentHost {
             }
             found
         });
-        let lives: HashSet<usize> = object_lives.into_iter().collect();
+        let lives: IdSet<usize> = object_lives.into_iter().collect();
         for of in [&self.wrappers, &self.style_of, &self.class_list_of] {
             of.borrow_mut().retain(|_, object| lives.contains(object));
         }
@@ -991,9 +992,9 @@ impl DocumentHost {
         if !dropped.is_empty() {
             let mut hints = self.node_hints.borrow_mut();
             let mut left: Vec<&Node> = dropped.iter().collect();
-            let mut gone = HashSet::new();
+            let mut gone = IdSet::default();
             while let Some(node) = left.pop() {
-                hints.remove(&node.id());
+                hints.remove(node.id());
                 gone.insert(node.id());
                 left.extend(node.children());
             }
@@ -2033,7 +2034,7 @@ impl DocumentHost {
     }
 
     /// The node's `style` or `classList` object, made once.
-    fn companion(&self, id: usize, heap: &mut Heap, of: &RefCell<HashMap<usize, usize>>, owners: &RefCell<HashMap<usize, usize>>, proto: usize) -> Value {
+    fn companion(&self, id: usize, heap: &mut Heap, of: &RefCell<IdMap<usize, usize>>, owners: &RefCell<IdMap<usize, usize>>, proto: usize) -> Value {
         if let Some(object) = of.borrow().get(&id) {
             return Value::Object(*object);
         }

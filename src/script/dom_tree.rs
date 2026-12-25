@@ -6,7 +6,7 @@ use crate::css::selector::Selector;
 use crate::css::style::matches_selector;
 use crate::dom::{Node, NodeType};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use liora::fast_hash::HashMap;
 
 /// Tag name of the element standing in for a `DocumentFragment`.
 pub(super) const FRAGMENT: &str = "#document-fragment";
@@ -19,7 +19,53 @@ pub(super) type Detached = HashMap<usize, Node>;
 
 /// Where each node was last seen: its parent's ID and its index there. Only a hint, checked on
 /// every use, so changes made without the forest (the parser, form state) cannot mislead it.
-pub(super) type Hints = RefCell<HashMap<usize, (usize, usize)>>;
+pub(super) type Hints = RefCell<Spots>;
+
+const PAGE: usize = 256;
+
+/// `(parent, index)` by node ID, in pages: a document's nodes have IDs close to each other.
+#[derive(Default)]
+pub(super) struct Spots {
+    pages: Vec<Option<Box<[(u32, u32); PAGE]>>>,
+    count: usize,
+}
+
+impl Spots {
+    /// No node.
+    const NONE: (u32, u32) = (u32::MAX, 0);
+
+    fn get(&self, id: usize) -> Option<(usize, usize)> {
+        let spot = self.pages.get(id / PAGE)?.as_ref()?[id % PAGE];
+        (spot != Self::NONE).then_some((spot.0 as usize, spot.1 as usize))
+    }
+
+    /// IDs beyond 32 bits are not kept, and their nodes not found.
+    fn insert(&mut self, id: usize, parent: usize, index: usize) {
+        let (Ok(_), Ok(parent), Ok(index)) = (u32::try_from(id), u32::try_from(parent), u32::try_from(index)) else { return };
+        if parent == Self::NONE.0 {
+            return;
+        }
+        if self.pages.len() <= id / PAGE {
+            self.pages.resize_with(id / PAGE + 1, || None);
+        }
+        let spot = &mut self.pages[id / PAGE].get_or_insert_with(|| Box::new([Self::NONE; PAGE]))[id % PAGE];
+        self.count += usize::from(*spot == Self::NONE);
+        *spot = (parent, index);
+    }
+
+    pub(super) fn remove(&mut self, id: usize) {
+        if let Some(Some(page)) = self.pages.get_mut(id / PAGE)
+            && page[id % PAGE] != Self::NONE
+        {
+            page[id % PAGE] = Self::NONE;
+            self.count -= 1;
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
 
 /// The document plus nodes scripts created or removed and still hold.
 pub(super) struct Forest<'a> {
@@ -73,9 +119,9 @@ struct Place {
 }
 
 /// Records where every node below `node` is.
-fn note_children(node: &Node, hints: &mut HashMap<usize, (usize, usize)>) {
+fn note_children(node: &Node, hints: &mut Spots) {
     for (index, child) in node.children().iter().enumerate() {
-        hints.insert(child.id(), (node.id(), index));
+        hints.insert(child.id(), node.id(), index);
         note_children(child, hints);
     }
 }
@@ -92,21 +138,18 @@ impl Forest<'_> {
     }
 
     /// The place of `id` from the hints: up to a tree's root, then down again checking each step.
-    fn hinted(&self, id: usize) -> Option<Place> {
+    fn hinted(&self, id: usize) -> Option<(Place, &Node)> {
         let mut hints = self.hints.borrow_mut();
-        let mut chain = Vec::new();
+        let mut chain = Vec::with_capacity(32);
         let mut current = id;
-        let mut node = loop {
-            if let Some(tree) = self.tree(current) {
-                break tree;
-            }
-            let &(parent, index) = hints.get(&current)?;
-            if chain.len() > hints.len() {
+        while let Some((parent, index)) = hints.get(current) {
+            if chain.len() > hints.count {
                 return None;
             }
             chain.push((current, index));
             current = parent;
-        };
+        }
+        let mut node = self.tree(current)?;
         let mut path = Vec::with_capacity(chain.len());
         for &(child, index) in chain.iter().rev() {
             let children = node.children();
@@ -114,16 +157,16 @@ impl Forest<'_> {
                 index
             } else {
                 let at = children.iter().position(|c| c.id() == child)?;
-                hints.insert(child, (node.id(), at));
+                hints.insert(child, node.id(), at);
                 at
             };
             path.push(at);
             node = &children[at];
         }
-        Some(Place { tree: current, path })
+        Some((Place { tree: current, path }, node))
     }
 
-    fn place(&self, id: usize) -> Option<Place> {
+    fn find(&self, id: usize) -> Option<(Place, &Node)> {
         self.hinted(id).or_else(|| {
             {
                 let mut hints = self.hints.borrow_mut();
@@ -135,6 +178,10 @@ impl Forest<'_> {
             }
             self.hinted(id)
         })
+    }
+
+    fn place(&self, id: usize) -> Option<Place> {
+        self.find(id).map(|(place, _)| place)
     }
 
     pub fn get(&mut self, id: usize) -> Option<&mut Node> {
@@ -151,19 +198,14 @@ impl Forest<'_> {
     }
 
     pub fn get_ref(&self, id: usize) -> Option<&Node> {
-        let place = self.place(id)?;
-        let mut node = self.tree(place.tree)?;
-        for index in place.path {
-            node = node.children().get(index)?;
-        }
-        Some(node)
+        self.find(id).map(|(_, node)| node)
     }
 
     /// `(parent, index)` of `id`; `None` for the document root and the
     /// roots of detached trees.
     pub fn parent_of(&self, id: usize) -> Option<(usize, usize)> {
         let index = *self.place(id)?.path.last()?;
-        let (parent, _) = *self.hints.borrow().get(&id)?;
+        let (parent, _) = self.hints.borrow().get(id)?;
         Some((parent, index))
     }
 
@@ -185,7 +227,7 @@ impl Forest<'_> {
     /// Keeps `node` as a tree of its own.
     pub fn detach(&mut self, node: Node) {
         note_children(&node, &mut self.hints.borrow_mut());
-        self.hints.borrow_mut().remove(&node.id());
+        self.hints.borrow_mut().remove(node.id());
         self.detached.insert(node.id(), node);
     }
 
@@ -251,7 +293,7 @@ impl Forest<'_> {
         target.children_mut().splice(index..index, moved);
         let mut hints = self.hints.borrow_mut();
         for (offset, id) in ids.into_iter().enumerate() {
-            hints.insert(id, (parent, index + offset));
+            hints.insert(id, parent, index + offset);
         }
         Ok(())
     }
@@ -564,7 +606,7 @@ mod tests {
         let p_id = p.id();
         body.add_child(p);
         root.add_child(body);
-        let mut detached = super::Detached::new();
+        let mut detached = super::Detached::default();
         let hints = super::Hints::default();
         let div = element("div");
         let div_id = div.id();
@@ -582,7 +624,7 @@ mod tests {
     fn nodes_are_found_after_changes_made_behind_the_forest() {
         let mut root = element("html");
         let ids: Vec<usize> = (0..5).map(|_| { let li = element("li"); let id = li.id(); root.add_child(li); id }).collect();
-        let mut detached = super::Detached::new();
+        let mut detached = super::Detached::default();
         let hints = super::Hints::default();
         let find = |root: &mut crate::dom::Node, detached: &mut super::Detached, id| Forest { root, detached, hints: &hints, mutated: false, layout_touched: false, customs: None, loads: None }.parent_of(id).map(|(_, at)| at);
         assert_eq!(find(&mut root, &mut detached, ids[4]), Some(4));
