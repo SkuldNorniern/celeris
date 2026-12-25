@@ -57,12 +57,36 @@ pub enum AtRule {
     },
 }
 
-/// CSS declaration (property-value pair)
-#[derive(Clone, Debug, PartialEq)]
-pub struct Declaration {
+/// A declaration: a property and its value. Rules, the cascade of every element they match and
+/// custom properties all hold the same one, so a clone is only another handle.
+#[derive(Clone)]
+pub struct Declaration(std::sync::Arc<Declared>);
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Declared {
     pub property: String,
     pub value: Value,
-    pub important: bool, // For !important declarations
+    /// `!important`
+    pub important: bool,
+}
+
+impl std::ops::Deref for Declaration {
+    type Target = Declared;
+    fn deref(&self) -> &Declared {
+        &self.0
+    }
+}
+
+impl PartialEq for Declaration {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl std::fmt::Debug for Declaration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
 /// Keyframe rule for animations
@@ -134,26 +158,18 @@ impl StyleSheet {
 
 impl Declaration {
     pub fn new(property: String, value: Value) -> Self {
-        Self {
-            property,
-            value,
-            important: false,
-        }
+        Self(std::sync::Arc::new(Declared { property, value, important: false }))
     }
 
     pub fn important(mut self, important: bool) -> Self {
-        self.important = important;
+        std::sync::Arc::make_mut(&mut self.0).important = important;
         self
     }
 }
 
 impl Default for Declaration {
     fn default() -> Self {
-        Self {
-            property: String::new(),
-            value: Value::None,
-            important: false,
-        }
+        Self::new(String::new(), Value::None)
     }
 }
 

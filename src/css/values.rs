@@ -1,7 +1,7 @@
 //! CSS value types and parsing
 
 /// CSS value types
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub enum Value {
     Keyword(String),
     Length(f32, Unit),
@@ -10,6 +10,7 @@ pub enum Value {
     Function(String, Vec<Value>), // For functions like calc(), var(), url(), etc.
     Variable(String), // For CSS custom properties (--variable-name)
     String(String), // For string values
+    #[default]
     None,
 }
 

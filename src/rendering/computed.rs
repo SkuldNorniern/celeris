@@ -4,7 +4,7 @@
 //! `font-size: 2em` does not compound down the tree).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::Color;
@@ -369,10 +369,40 @@ pub enum LineHeight {
 /// The custom properties an element sees: its own over the ones it inherits.
 #[derive(Clone, Debug, Default)]
 pub struct Vars {
-    /// `None`: invalid here, whatever is inherited.
-    own: HashMap<String, Option<Value>>,
+    /// Sorted by name.
+    own: Vec<Var>,
     up: Option<Rc<Vars>>,
     depth: u8,
+}
+
+#[derive(Clone, Debug)]
+enum Var {
+    /// As declared.
+    Given(Declaration),
+    /// Worked out; `None` is invalid here, whatever is inherited.
+    Made(Rc<(String, Option<Value>)>),
+}
+
+impl Var {
+    fn name(&self) -> &str {
+        match self {
+            Var::Given(declaration) => &declaration.property,
+            Var::Made(made) => &made.0,
+        }
+    }
+
+    fn value(&self) -> Option<&Value> {
+        match self {
+            Var::Given(declaration) => Some(&declaration.value),
+            Var::Made(made) => made.1.as_ref(),
+        }
+    }
+}
+
+impl PartialEq for Var {
+    fn eq(&self, other: &Self) -> bool {
+        self.name() == other.name() && self.value() == other.value()
+    }
 }
 
 impl Vars {
@@ -381,35 +411,94 @@ impl Vars {
             return Self::default();
         }
         if up.depth < 12 {
-            return Self { own: HashMap::new(), up: Some(Rc::clone(up)), depth: up.depth + 1 };
+            return Self { own: Vec::new(), up: Some(Rc::clone(up)), depth: up.depth + 1 };
         }
         // Deep trees start over with one table, so a lookup stays short.
-        let mut own = HashMap::new();
+        let mut own: Vec<Var> = Vec::new();
         let mut level = Some(up);
         while let Some(vars) = level {
-            for (name, value) in &vars.own {
-                if !own.contains_key(name) {
-                    own.insert(name.clone(), value.clone());
-                }
-            }
+            own.extend(vars.own.iter().cloned());
             level = vars.up.as_ref();
         }
-        own.retain(|_, value| value.is_some());
+        // The sort keeps the nearest of a name first.
+        own.sort_by(|a, b| a.name().cmp(b.name()));
+        own.dedup_by(|far, near| far.name() == near.name());
+        own.retain(|var| var.value().is_some());
+        own.shrink_to_fit();
         Self { own, up: None, depth: 0 }
+    }
+
+    fn find(&self, name: &str) -> Result<usize, usize> {
+        self.own.binary_search_by(|var| var.name().cmp(name))
     }
 
     pub fn get(&self, name: &str) -> Option<&Value> {
         let mut vars = self;
         loop {
-            if let Some(value) = vars.own.get(name) {
-                return value.as_ref();
+            if let Ok(at) = vars.find(name) {
+                return vars.own[at].value();
             }
             vars = vars.up.as_deref()?;
         }
     }
 
+    fn put(&mut self, var: Var) {
+        match self.find(var.name()) {
+            Ok(at) => self.own[at] = var,
+            Err(at) => self.own.insert(at, var),
+        }
+    }
+
     fn set(&mut self, name: &str, value: Option<Value>) {
-        self.own.insert(name.to_string(), value);
+        self.put(Var::Made(Rc::new((name.to_string(), value))));
+    }
+
+    /// The custom properties of an element that declares `custom` and inherits `up`.
+    fn declared(custom: &[&Declaration], up: &Rc<Vars>) -> Rc<Vars> {
+        let mut vars = Vars::under(up);
+        for declaration in custom {
+            // `initial` is the guaranteed-invalid value: references to the property use their fallback.
+            if matches!(&declaration.value, Value::Keyword(k) if k.eq_ignore_ascii_case("initial")) {
+                vars.set(&declaration.property, None);
+            } else {
+                vars.put(Var::Given((*declaration).clone()));
+            }
+        }
+        // A property that refers to itself, directly or through others, is invalid.
+        let looped: Vec<&str> = custom.iter().map(|d| d.property.as_str()).filter(|name| refers_to(vars.get(name), name, &vars, &mut HashSet::new())).collect();
+        for name in looped {
+            vars.set(name, None);
+        }
+        // References are resolved here, with this element's values, and inherited resolved.
+        let resolved: Vec<(&str, Value)> = custom
+            .iter()
+            .filter_map(|d| vars.get(&d.property).filter(|v| has_reference(v)).map(|v| (d.property.as_str(), substitute(v, &vars, 0))))
+            .collect();
+        for (name, value) in resolved {
+            vars.set(name, Some(value).filter(|value| !matches!(value, Value::None)));
+        }
+        vars.own.shrink_to_fit();
+        Rc::new(vars)
+    }
+}
+
+/// The variable tables made in one layout: elements with the same declarations that inherit the
+/// same table share theirs. By the address of both, each kept alive while it is a key.
+#[derive(Default)]
+pub struct SharedVars {
+    made: std::cell::RefCell<HashMap<(usize, usize), (Rc<Vars>, Rc<Vars>)>>,
+}
+
+impl SharedVars {
+    /// `own` must live as long as this does.
+    fn of(&self, own: &[Declaration], custom: &[&Declaration], up: &Rc<Vars>) -> Rc<Vars> {
+        let key = (own.as_ptr() as usize, Rc::as_ptr(up) as usize);
+        if let Some((_, vars)) = self.made.borrow().get(&key) {
+            return Rc::clone(vars);
+        }
+        let vars = Vars::declared(custom, up);
+        self.made.borrow_mut().insert(key, (Rc::clone(up), Rc::clone(&vars)));
+        vars
     }
 }
 
@@ -817,6 +906,11 @@ fn draws_line(tag: &str, node: &Node) -> bool {
 
 /// Computes `node`'s style. `own` is its cascaded declarations.
 pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewport) -> Style {
+    compute_sharing(node, own, parent, viewport, None)
+}
+
+/// `compute`, taking variable tables from `shared` when it has them; `own` must outlive it.
+pub fn compute_sharing(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewport, shared: Option<&SharedVars>) -> Style {
     let mut style = parent.inherit();
     let Some(tag) = tag_of(node) else {
         return style;
@@ -836,29 +930,7 @@ pub fn compute(node: &Node, own: &[Declaration], parent: &Style, viewport: Viewp
     // Custom properties first: they may be used by any other declaration.
     let custom: Vec<&Declaration> = own.iter().filter(|d| d.property.starts_with("--")).collect();
     if !custom.is_empty() {
-        let mut vars = Vars::under(&style.vars);
-        for declaration in &custom {
-            // `initial` is the guaranteed-invalid value: references to the property use their fallback.
-            if matches!(&declaration.value, Value::Keyword(k) if k.eq_ignore_ascii_case("initial")) {
-                vars.set(&declaration.property, None);
-            } else {
-                vars.set(&declaration.property, Some(declaration.value.clone()));
-            }
-        }
-        // A property that refers to itself, directly or through others, is invalid.
-        let looped: Vec<&String> = custom.iter().map(|d| &d.property).filter(|name| refers_to(vars.get(*name), name, &vars, 0)).collect();
-        for name in looped {
-            vars.set(name, None);
-        }
-        // References are resolved here, with this element's values, and inherited resolved.
-        let resolved: Vec<(String, Value)> = custom
-            .iter()
-            .filter_map(|d| vars.get(&d.property).filter(|v| has_reference(v)).map(|v| (d.property.clone(), substitute(v, &vars, 0))))
-            .collect();
-        for (name, value) in resolved {
-            vars.set(&name, Some(value).filter(|value| !matches!(value, Value::None)));
-        }
-        style.vars = Rc::new(vars);
+        style.vars = shared.map_or_else(|| Vars::declared(&custom, &style.vars), |shared| shared.of(own, &custom, &style.vars));
     }
     // What the browser's own rules give, for `revert`.
     let plain = own.iter().any(|d| reset(&d.value) == Some(Reset::Revert)).then(|| style.clone());
@@ -1661,22 +1733,46 @@ fn has_reference(value: &Value) -> bool {
     }
 }
 
-/// Whether `value` leads back to the custom property `target` through `var()` references.
-fn refers_to(value: Option<&Value>, target: &str, vars: &Vars, depth: u8) -> bool {
-    let Some(value) = value.filter(|_| depth < 32) else { return false };
-    let through = |name: &str| name == target || refers_to(vars.get(name), target, vars, depth + 1);
+/// Whether `value` leads back to the custom property `target` through `var()` references. Those
+/// followed go in `seen`: properties that repeat each other have ways without end between them.
+fn refers_to<'a>(value: Option<&'a Value>, target: &str, vars: &'a Vars, seen: &mut HashSet<&'a str>) -> bool {
+    let Some(value) = value else { return false };
+    let mut through = |name: &'a str, seen: &mut HashSet<&'a str>| name == target || (seen.len() < 1_000 && seen.insert(name) && refers_to(vars.get(name), target, vars, seen));
     match value {
-        Value::Variable(name) => through(name),
+        Value::Variable(name) => through(name, seen),
         Value::Function(name, args) => {
-            (name == "var" && matches!(args.first(), Some(Value::Keyword(name)) if through(name))) || args.iter().any(|a| refers_to(Some(a), target, vars, depth + 1))
+            (name == "var" && matches!(args.first(), Some(Value::Keyword(name)) if through(name, seen))) || args.iter().any(|a| refers_to(Some(a), target, vars, seen))
         }
-        Value::Multiple(values) => values.iter().any(|v| refers_to(Some(v), target, vars, depth + 1)),
+        Value::Multiple(values) => values.iter().any(|v| refers_to(Some(v), target, vars, seen)),
         _ => false,
     }
 }
 
-/// Replaces `var(--x)` references, depth-limited against cycles.
+/// Values one substitution may write, counting long texts for more: variables that repeat each
+/// other grow without end otherwise.
+const LARGEST_SUBSTITUTION: usize = 100_000;
+
+thread_local!(static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// Replaces `var(--x)` references, depth-limited against cycles. What gets too large is invalid.
 pub(super) fn substitute(value: &Value, vars: &Vars, depth: u8) -> Value {
+    if depth > 0 {
+        return replaced(value, vars, depth);
+    }
+    LEFT.set(LARGEST_SUBSTITUTION);
+    let value = replaced(value, vars, 0);
+    if LEFT.get() == 0 { Value::None } else { value }
+}
+
+fn replaced(value: &Value, vars: &Vars, depth: u8) -> Value {
+    let size = match value {
+        Value::Keyword(text) | Value::String(text) | Value::Variable(text) => 1 + text.len() / 64,
+        _ => 1,
+    };
+    LEFT.set(LEFT.get().saturating_sub(size));
+    if LEFT.get() == 0 {
+        return Value::None;
+    }
     if depth > 8 {
         return value.clone();
     }
@@ -3753,6 +3849,37 @@ mod tests {
             style = compute(node, &own, &style, viewport());
         }
         style
+    }
+
+    #[test]
+    fn variables_that_repeat_each_other_do_not_grow_without_end() {
+        let mut css = String::from("* { --v0: 1px 2px 3px 4px; color: red }");
+        for level in 1..9 {
+            css.push_str(&format!("* {{ --v{level}: {} }}", format!("var(--v{}) ", level - 1).repeat(60)));
+        }
+        css.push_str("#t { margin: var(--v8); padding-left: var(--v0); width: 7px }");
+        let began = std::time::Instant::now();
+        let s = style_of(&css, r#"<div><p id="t">x</p></div>"#);
+        assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
+        assert_eq!(s.width, Len::px(7.0));
+    }
+
+    #[test]
+    fn elements_share_variable_tables() {
+        let own: Vec<Declaration> = ["--b", "--a", "--c"].map(|name| Declaration::new(name.into(), Value::Keyword(name.into()))).to_vec();
+        let custom: Vec<&Declaration> = own.iter().collect();
+        let (shared, root) = (SharedVars::default(), Rc::new(Vars::default()));
+        let first = shared.of(&own, &custom, &root);
+        assert!(Rc::ptr_eq(&first, &shared.of(&own, &custom, &root)));
+        assert_eq!(first.get("--a"), Some(&Value::Keyword("--a".into())));
+        // Past the depth where tables start over, the nearest value still wins.
+        let mut under = first;
+        for level in 0..30 {
+            let one = [Declaration::new("--a".into(), Value::Keyword(format!("{level}")))];
+            under = Vars::declared(&one.iter().collect::<Vec<_>>(), &under);
+            assert_eq!(under.get("--a"), Some(&Value::Keyword(format!("{level}"))));
+            assert_eq!(under.get("--c"), Some(&Value::Keyword("--c".into())));
+        }
     }
 
     #[test]

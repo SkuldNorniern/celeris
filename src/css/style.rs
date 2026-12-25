@@ -859,9 +859,7 @@ impl StyleEngine {
         // inherited value. Author declarations on pre still take precedence.
         if node.is_element("pre") && !winners.contains_key("white-space") {
             styles.retain(|d| d.property != "white-space");
-            styles.push(Declaration {
-                property: "white-space".into(), value: super::Value::Keyword("pre".into()), important: false,
-            });
+            styles.push(Declaration::new("white-space".into(), super::Value::Keyword("pre".into())));
         }
         let mut matched: Vec<_> = winners.into_values().collect();
         matched.sort_by_key(|(rank, _)| rank.2);

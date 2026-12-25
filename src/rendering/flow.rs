@@ -339,6 +339,7 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         frames,
         scrolls,
         styles: RefCell::new(HashMap::new()),
+        vars: Default::default(),
         max_content: RefCell::new(HashMap::new()),
         probed: Cell::new(None),
         items: RefCell::new(HashMap::new()),
@@ -466,6 +467,8 @@ struct Context<'a> {
     /// The scroll offset of each scroll container, by element.
     scrolls: &'a HashMap<usize, f32>,
     styles: RefCell<HashMap<usize, Rc<Style>>>,
+    /// Tables of custom properties, by lists of `cascade` and what they inherit.
+    vars: computed::SharedVars,
     max_content: RefCell<HashMap<usize, f32>>,
     /// The box whose own content is being measured: its width keywords wait for the answer.
     probed: Cell<Option<usize>>,
@@ -1019,7 +1022,7 @@ impl<'a> Context<'a> {
             return style;
         }
         let own = list.map_or(&[][..], |own| own.as_slice());
-        let mut style = profile::part(profile::STYLES, || computed::compute(node, own, parent, self.viewport));
+        let mut style = profile::part(profile::STYLES, || computed::compute_sharing(node, own, parent, self.viewport, Some(&self.vars)));
         if style.display == Display::Contents {
             // It has no box: only what its children inherit is left of it.
             style = Style { display: Display::Contents, is_item: style.is_item, ..style.inherit() };
