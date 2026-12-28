@@ -1147,6 +1147,8 @@ impl DocumentHost {
                     Some(Value::Int(n)) if *n >= 0 => Some(*n as usize),
                     _ => None,
                 };
+                // An event may come after the page dropped its node.
+                let node = node.filter(|&id| self.with_forest(|forest| forest.get_ref(id).is_some()));
                 Ok(self.wrap(node, heap))
             }
             GET_BY_ID => {

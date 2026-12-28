@@ -32,6 +32,16 @@ fn lookup_preserves_identity_across_scripts_and_attribute_changes() {
 }
 
 #[test]
+fn an_event_for_a_dropped_node_goes_nowhere() {
+    let (mut engine, _root, rx) = fixture();
+    engine.run_script("console.log(document.__celeris_wrap(987654) === null); __celeris_schedule_event(987654, 'animationend', 'fade', 1, '');", "late.js").unwrap();
+    assert_eq!(rx.try_recv().unwrap().1, "true");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    engine.pump_due();
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn document_owner_document_is_null() {
     let (mut engine, _root, rx) = fixture();
     engine.run_script("console.log(document.ownerDocument === null, (document.ownerDocument || document) === document);", "owner.js").unwrap();
@@ -1487,7 +1497,7 @@ fn a_page_that_grows_the_dom_forever_is_stopped() {
     let _alone = memory_tests_alone();
     let (mut engine, _root, rx) = page("<html><body></body></html>");
     let base = super::memory::private_bytes().expect("the process reports its memory");
-    engine.set_memory_limit(base + (96 << 20));
+    engine.set_memory_limit(base + (48 << 20));
     let stopped = engine.run_script(
         "while (true) { var p = document.createElement('p'); p.textContent = 'x'; document.body.appendChild(p); }",
         "dom-forever.js",
