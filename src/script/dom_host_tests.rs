@@ -168,6 +168,21 @@ fn logs(rx: &std::sync::mpsc::Receiver<(String, String)>) -> Vec<String> {
 }
 
 #[test]
+fn a_template_set_again_gives_its_new_contents() {
+    let (mut engine, _root, rx) = page("<html><body></body></html>");
+    engine.run_script(r#"
+        var t = document.createElement('template');
+        t.innerHTML = '<p>one</p>';
+        var content = t.content, first = content.removeChild(content.firstChild);
+        t.innerHTML = '<div><pre><!></pre></div><!>';
+        console.log(first.outerHTML, t.content === content, content.childNodes.length, content.firstChild.nodeName, t.innerHTML, t.childNodes.length);
+        t.innerHTML = '';
+        console.log(content.firstChild, t.innerHTML === '');
+    "#, "template.js").unwrap();
+    assert_eq!(logs(&rx), ["<p>one</p> true 2 DIV <div><pre><!----></pre></div><!----> 0", "null true"]);
+}
+
+#[test]
 fn scripts_build_and_edit_the_tree() {
     let (mut engine, root, rx) = page("<html><head><title>T</title></head><body><h1 id='h'>Old &amp; plain</h1><ul id='list'></ul><p class='a b'>x</p></body></html>");
     engine.run_script(r#"

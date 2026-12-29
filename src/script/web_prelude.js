@@ -2452,6 +2452,16 @@
       return this.__celerisContent;
     }
   });
+  // Its markup is that of the fragment, also when it is set again.
+  (function () {
+    var markup = Object.getOwnPropertyDescriptor(window.Element.prototype, 'innerHTML');
+    Object.defineProperty(window.HTMLTemplateElement.prototype, 'innerHTML', {
+      configurable: true,
+      enumerable: markup.enumerable,
+      get: function () { return markup.get.call(this.__celerisContent || this); },
+      set: function (value) { markup.set.call(this.__celerisContent || this, value); }
+    });
+  })();
 
   define(window, 'DOMException', function DOMException(message, name) {
     this.message = message === undefined ? '' : String(message);
