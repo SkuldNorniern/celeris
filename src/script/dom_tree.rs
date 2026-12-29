@@ -505,7 +505,7 @@ pub(super) fn parse_inside(forest: &Forest, context: usize, html: &str) -> Vec<N
 
 /// Parses a selector list such as `div.a > p, #b`. `None` when invalid.
 pub(super) fn parse_selectors(text: &str) -> Option<Vec<Selector>> {
-    if text.trim().is_empty() || text.contains(['{', '}']) {
+    if text.trim().is_empty() || text.contains(['{', '}']) || !crate::css::parser::valid_selectors(text) {
         return None;
     }
     let mut parser = crate::css::parser::CssParser::new(format!("{text} {{}}"));

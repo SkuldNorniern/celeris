@@ -12,7 +12,7 @@ pub struct CssParser {
 }
 
 /// Splits a selector list at its top-level commas (not those inside `()`).
-fn split_top_commas(text: &str) -> Vec<String> {
+pub(crate) fn split_top_commas(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut current = String::new();
@@ -33,6 +33,23 @@ fn split_top_commas(text: &str) -> Vec<String> {
         parts.push(current.trim().to_string());
     }
     parts
+}
+
+/// Whether `text` is a whole selector list with nothing in it browsers do not know.
+pub(crate) fn valid_selectors(text: &str) -> bool {
+    let mut parser = CssParser::new(text.to_string());
+    let parsed = parser.parse_selectors();
+    parser.consume_whitespace();
+    parser.eof() && !text.trim_end().ends_with(',') && parsed.is_some_and(|list| known(&list))
+}
+
+/// The first selector of `text`.
+pub(crate) fn selector_of(text: &str) -> Option<Selector> {
+    CssParser::new(text.to_string()).parse_selectors().and_then(|list| list.into_iter().next())
+}
+
+fn known(selectors: &[Selector]) -> bool {
+    selectors.iter().all(|selector| selector.components.iter().all(SelectorComponent::is_known))
 }
 
 /// The selector list a nested rule means under `parent`: `&` stands for the
@@ -255,7 +272,7 @@ impl CssParser {
             if self.position == start { self.next_char(); }
         }
         if skipped > 0 {
-            log::warn!(target: "css", "Skipped {} unsupported or malformed rules; continued parsing", skipped);
+            log::debug!(target: "css", "Skipped {} unsupported or malformed rules; continued parsing", skipped);
         }
         stylesheet
     }
@@ -321,6 +338,11 @@ impl CssParser {
 
         if !self.expect_char('{') {
             log::trace!(target: "css", "parse_rule: expected '{{', found '{}'", self.peek_char());
+            return None;
+        }
+
+        // One unknown selector in the list makes the whole rule invalid.
+        if prelude.ends_with(',') || !known(&selectors) {
             return None;
         }
 
@@ -416,7 +438,7 @@ impl CssParser {
         self.expect_char('}');
         let grandchildren = std::mem::replace(&mut self.nested, saved);
         let selectors = CssParser::new(composed.clone()).parse_selectors().unwrap_or_default();
-        if selectors.is_empty() {
+        if selectors.is_empty() || !known(&selectors) {
             return;
         }
         self.nested.push(Rule::StyleRule { selectors, declarations });
