@@ -5,6 +5,7 @@
 use crate::css::selector::Selector;
 use crate::css::style::matches_selector;
 use crate::dom::{Node, NodeType};
+use crate::html::parser::Parser;
 use std::cell::RefCell;
 use liora::fast_hash::HashMap;
 
@@ -477,13 +478,29 @@ pub(super) fn serialize_children(node: &Node, out: &mut String) {
 
 /// Parses markup into nodes, as setting `innerHTML` does.
 pub(crate) fn parse_fragment(html: &str) -> Vec<Node> {
-    let mut holder = Node::new(NodeType::Element {
-        tag_name: "div".into(),
-        attributes: Vec::new(),
-        events: Vec::new(),
-    });
-    holder.set_inner_html(html);
-    std::mem::take(holder.children_mut())
+    Parser::parse_fragment(html.to_string())
+}
+
+/// Parses markup set as the content of `context`, which decides what can stand in it.
+pub(super) fn parse_inside(forest: &Forest, context: usize, html: &str) -> Vec<Node> {
+    let Some(name) = forest.get_ref(context).and_then(Node::tag_name) else { return parse_fragment(html) };
+    let name = match name {
+        // Only a template's fragment has markup of its own.
+        FRAGMENT => "template",
+        crate::rendering::shadow::SHADOW_ROOT_TAG | DOCUMENT => "div",
+        name => name,
+    };
+    // The innermost of the elements around it that says which language this is.
+    let mut around = Some(context);
+    let svg = loop {
+        let Some(id) = around else { break false };
+        match forest.get_ref(id).and_then(Node::tag_name) {
+            Some("svg") => break true,
+            Some("foreignObject" | "desc" | "body") => break id == context && name != "body",
+            _ => around = forest.parent_of(id).map(|(parent, _)| parent),
+        }
+    };
+    Parser::parse_fragment_in(html.to_string(), name, svg)
 }
 
 /// Parses a selector list such as `div.a > p, #b`. `None` when invalid.

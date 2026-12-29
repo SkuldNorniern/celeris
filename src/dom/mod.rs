@@ -121,15 +121,7 @@ impl Node {
     }
     
     pub fn set_inner_html(&mut self, html: &str) {
-        // Parse HTML and set as children
-        // For now, if it looks like HTML (contains <), try to parse it
-        // Otherwise, treat as text
-        if html.contains('<') {
-            self.children = crate::html::parser::Parser::parse_fragment(html.to_string());
-        } else {
-            // Plain text
-            self.set_text_content(html);
-        }
+        self.children = crate::html::parser::Parser::parse_fragment_in(html.to_string(), self.tag_name().unwrap_or("div"), false);
     }
     
     // Find and modify a child element by ID

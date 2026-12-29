@@ -1,432 +1,335 @@
+//! Splits markup into tags, text and comments as the HTML standard does. What an element holds
+//! can change how its content is read, so the tree builder asks for raw text itself.
+
+use super::entities::{decode_attribute_value, decode_html_entities};
 use crate::dom::Attribute;
 
 #[derive(Debug, PartialEq)]
+pub struct Tag {
+    pub name: String,
+    pub attributes: Vec<Attribute>,
+    pub self_closing: bool,
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Token {
-    StartTag {
-        name: String,
-        attributes: Vec<Attribute>,
-        self_closing: bool,
-        namespace: Option<String>,
-    },
-    EndTag {
-        name: String,
-        namespace: Option<String>,
-    },
+    Start(Tag),
+    End(String),
     Text(String),
     Comment(String),
-    Doctype {
-        name: Option<String>,
-        public_id: Option<String>,
-        system_id: Option<String>,
-        force_quirks: bool,
-    },
-    CData(String), // For SVG/MathML
-    ProcessingInstruction {
-        target: String,
-        data: String,
-    },
-    CharacterReference(String), // &#123; or &amp;
-    EntityReference(String), // &amp;
+    /// What stands between `<!doctype` and `>`.
+    Doctype(String),
+}
+
+/// How an element's content is read when it is text up to the element's end tag.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RawText {
+    /// With no character references (`<style>`).
+    Raw,
+    /// With character references (`<title>`).
+    Escapable,
+    /// A script, which may hold a commented-out script with its own end tag.
+    Script,
 }
 
 pub struct Tokenizer {
-    input: Vec<char>,
-    position: usize,
-    pending_text: Option<String>,
-    /// Whether the document runs scripts: then `<noscript>` holds text.
-    scripting: bool,
+    input: String,
+    at: usize,
+    /// Names are kept as written and `<![CDATA[` holds text: XML, or SVG and MathML in HTML.
+    xml: bool,
+    foreign: bool,
 }
 
-/// How an element's content is tokenized after its start tag.
-enum TextContent {
-    /// Text up to the end tag, with no character references (`<style>`).
-    Raw,
-    /// Text up to the end tag, with character references (`<title>`).
-    Escapable,
+const fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
 }
 
 impl Tokenizer {
-    pub fn new(input: String) -> Self {
-        Self {
-            input: input.chars().collect(),
-            position: 0,
-            pending_text: None,
-            scripting: true,
+    pub fn new(mut input: String) -> Self {
+        if input.contains('\r') {
+            input = input.replace("\r\n", "\n").replace('\r', "\n");
         }
+        Self { input, at: 0, xml: false, foreign: false }
     }
 
-    /// Scripting on (the default) makes `<noscript>` content plain text, as
-    /// a browser that runs scripts parses it.
-    pub fn set_scripting(&mut self, scripting: bool) {
-        self.scripting = scripting;
+    pub fn xml(input: String) -> Self {
+        Self { xml: true, ..Self::new(input) }
     }
 
-    fn text_content(&self, tag: &str) -> Option<TextContent> {
-        match tag {
-            "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" => Some(TextContent::Raw),
-            "noscript" if self.scripting => Some(TextContent::Raw),
-            "title" | "textarea" => Some(TextContent::Escapable),
-            _ => None,
-        }
+    /// Whether the next token stands inside an SVG or MathML element.
+    pub fn set_foreign(&mut self, foreign: bool) {
+        self.foreign = foreign;
+    }
+
+    fn rest(&self) -> &str {
+        &self.input[self.at..]
+    }
+
+    fn byte(&self, ahead: usize) -> Option<u8> {
+        self.input.as_bytes().get(self.at + ahead).copied()
+    }
+
+    /// Whether the `<` that `after` follows begins markup, and not text.
+    fn begins_markup(&self, after: Option<u8>) -> bool {
+        after.is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'!' | b'/' | b'?') || self.xml && (b == b'_' || b >= 0x80))
     }
 
     pub fn next_token(&mut self) -> Option<Token> {
-        // If we have pending text from a script/style tag, return it first
-        if let Some(text) = self.pending_text.take() {
-            return Some(Token::Text(text));
-        }
-
-        // Whitespace is text too: it separates words across inline elements.
-        if self.position >= self.input.len() {
-            return None;
-        }
-
-        match self.current_char() {
-            '<' => {
-                self.position += 1;
-                match self.current_char() {
-                    '!' => self.consume_comment_or_doctype(),
-                    '/' => self.consume_end_tag(),
-                    '?' => Some(self.consume_bogus_comment()),
-                    _ => self.consume_start_tag(),
+        loop {
+            let first = self.byte(0)?;
+            if first != b'<' || !self.begins_markup(self.byte(1)) {
+                return Some(self.text());
+            }
+            match self.byte(1) {
+                Some(b'!') => return Some(self.declaration()),
+                Some(b'?') => {
+                    self.at += 1;
+                    let comment = self.up_to(">");
+                    if self.xml {
+                        continue;
+                    }
+                    return Some(Token::Comment(comment));
+                }
+                Some(b'/') => {
+                    let begins = self.byte(2);
+                    if begins == Some(b'>') {
+                        self.at += 3;
+                        continue;
+                    }
+                    if begins.is_none() {
+                        self.at += 2;
+                        return Some(Token::Text("</".into()));
+                    }
+                    self.at += 2;
+                    if !begins.is_some_and(|b| b.is_ascii_alphabetic() || self.xml) {
+                        return Some(Token::Comment(self.up_to(">")));
+                    }
+                    match self.tag() {
+                        Some(tag) => return Some(Token::End(tag.name)),
+                        None => self.at = self.input.len(),
+                    }
+                }
+                _ => {
+                    self.at += 1;
+                    match self.tag() {
+                        Some(tag) => return Some(Token::Start(tag)),
+                        None => self.at = self.input.len(),
+                    }
                 }
             }
-            _ => self.consume_text(),
         }
     }
 
-    fn consume_start_tag(&mut self) -> Option<Token> {
-        let mut name = String::new();
-        let mut attributes = Vec::new();
-
-        // Parse tag name
-        while !self.eof() && !self.current_char().is_whitespace() && self.current_char() != '>' && self.current_char() != '/' {
-            name.push(self.consume_char());
-        }
-
-        // Parse attributes
-        self.consume_whitespace();
-        while !self.eof() && self.current_char() != '>' {
-            // Handle self-closing tag marker (/>)
-            if self.current_char() == '/' {
-                self.position += 1;
-                // Only "/>" closes the tag; a stray '/' is ignored and attributes continue
-                if self.eof() || self.current_char() == '>' {
-                    break;
-                }
-                self.consume_whitespace();
-                continue;
-            }
-            
-            if let Some(attr) = self.consume_attribute() {
-                attributes.push(attr);
-            }
-            self.consume_whitespace();
-        }
-
-        // Consume '>'
-        if !self.eof() && self.current_char() == '>' {
-            self.position += 1;
-        }
-
-        // Determine namespace based on tag name and context
-        let namespace = self.determine_namespace(&name);
-
-        // Check if self-closing (ends with />)
-        let self_closing = self.peek_back(2) == Some('/') && self.peek_back(1) == Some('>');
-
-        // Elements whose content is text, not markup (in HTML; SVG and
-        // MathML elements of the same names hold markup).
-        let tag_lower = name.to_lowercase();
-        let content = if namespace.is_none() && !self_closing { self.text_content(&tag_lower) } else { None };
-        if let Some(content) = content
-            && let Some(text) = self.consume_raw_text(&tag_lower)
-        {
-            self.pending_text = Some(match content {
-                TextContent::Raw => text,
-                TextContent::Escapable => super::entities::decode_html_entities(&text),
-            });
-        }
-
-        Some(Token::StartTag {
-            name,
-            attributes,
-            self_closing,
-            namespace,
-        })
-    }
-
-    fn consume_end_tag(&mut self) -> Option<Token> {
-        self.position += 1; // Consume '/'
-        let mut name = String::new();
-
-        while !self.eof() && self.current_char() != '>' {
-            name.push(self.consume_char());
-        }
-
-        // Consume '>'
-        if !self.eof() {
-            self.position += 1;
-        }
-
-        let namespace = self.determine_namespace(&name);
-
-        Some(Token::EndTag { name, namespace })
-    }
-
-    fn consume_text(&mut self) -> Option<Token> {
-        let mut text = String::new();
-
-        while !self.eof() && self.current_char() != '<' {
-            text.push(self.consume_char());
-        }
-
-        if text.is_empty() {
-            None
-        } else {
-            // Character references belong to the text itself; raw script
-            // and style content arrives through `pending_text` untouched.
-            Some(Token::Text(super::entities::decode_html_entities(&text)))
-        }
-    }
-
-    fn consume_attribute(&mut self) -> Option<Attribute> {
-        let mut name = String::new();
-
-        // Parse attribute name (stop at '/' for self-closing tags)
-        while !self.eof()
-            && !self.current_char().is_whitespace()
-            && self.current_char() != '='
-            && self.current_char() != '>'
-            && self.current_char() != '/'
-        {
-            name.push(self.consume_char());
-        }
-
-        // Empty name means we hit '/' or '>' immediately
-        if name.is_empty() {
-            return None;
-        }
-        let name = crate::dom::attribute_name(&name).into_owned();
-
-        self.consume_whitespace();
-
-        // Check for '='
-        if self.current_char() != '=' {
-            return Some(Attribute {
-                name,
-                value: String::new(),
-            });
-        }
-
-        self.position += 1; // Consume '='
-        self.consume_whitespace();
-
-        // Parse attribute value
-        let value = if self.current_char() == '"' || self.current_char() == '\'' {
-            let quote = self.consume_char();
-            let mut value = String::new();
-            while !self.eof() && self.current_char() != quote {
-                value.push(self.consume_char());
-            }
-            if !self.eof() {
-                self.position += 1; // Consume closing quote
-            }
-            value
-        } else {
-            let mut value = String::new();
-            // Unquoted values end only at whitespace or '>'; '/' is part of the value (src=/a.js)
-            while !self.eof() && !self.current_char().is_whitespace() && self.current_char() != '>'
-            {
-                value.push(self.consume_char());
-            }
-            value
+    /// The text before `end`, or all that is left; goes past `end`.
+    fn up_to(&mut self, end: &str) -> String {
+        let rest = self.rest();
+        let (text, used) = match rest.find(end) {
+            Some(at) => (rest[..at].to_string(), at + end.len()),
+            None => (rest.to_string(), rest.len()),
         };
-
-        // Character references mean the same in attributes as in text:
-        // `href="?a=1&amp;b=2"` is the URL `?a=1&b=2`.
-        let value = super::entities::decode_attribute_value(&value);
-        Some(Attribute { name, value })
+        self.at += used;
+        text
     }
 
-    fn consume_comment_or_doctype(&mut self) -> Option<Token> {
-        self.position += 1; // Consume '!'
-        if self.current_char() == '-' && self.peek_char() == '-' {
-            self.position += 2; // Consume '--'
-            self.consume_comment()
-        } else if self.current_char() == '[' {
-            let cdata_check = self.peek_chars(6);
-            if cdata_check == Some("CDATA[".to_string()) {
-                self.position += 6; // Consume "CDATA["
-                self.consume_cdata()
+    fn text(&mut self) -> Token {
+        let start = self.at;
+        let mut from = start + 1;
+        let end = loop {
+            // The first character is text whatever it is; from there up to a `<` that begins markup.
+            let Some(at) = self.input.as_bytes()[from.min(self.input.len())..].iter().position(|b| *b == b'<') else { break self.input.len() };
+            let at = from.min(self.input.len()) + at;
+            if self.begins_markup(self.input.as_bytes().get(at + 1).copied()) {
+                break at;
+            }
+            from = at + 1;
+        };
+        self.at = end;
+        Token::Text(decode_html_entities(&self.input[start..end]))
+    }
+
+    /// `<!` and what it begins.
+    fn declaration(&mut self) -> Token {
+        self.at += 2;
+        let rest = self.rest();
+        if rest.starts_with("--") {
+            self.at += 2;
+            return Token::Comment(self.comment());
+        }
+        if (self.foreign || self.xml) && rest.starts_with("[CDATA[") {
+            self.at += 7;
+            return Token::Text(self.up_to("]]>"));
+        }
+        if rest.get(..7).is_some_and(|word| word.eq_ignore_ascii_case("doctype")) {
+            self.at += 7;
+            return Token::Doctype(self.up_to(">"));
+        }
+        Token::Comment(self.up_to(">"))
+    }
+
+    fn comment(&mut self) -> String {
+        let rest = self.rest();
+        // `<!-->` and `<!--->` are empty.
+        for short in [">", "->"] {
+            if rest.starts_with(short) {
+                self.at += short.len();
+                return String::new();
+            }
+        }
+        let mut from = 0;
+        while let Some(at) = rest[from..].find("--") {
+            let at = from + at;
+            let after = &rest[at + 2..];
+            let used = if after.starts_with('>') {
+                1
+            } else if after.starts_with("!>") {
+                2
             } else {
-                self.consume_doctype()
+                from = at + 1;
+                continue;
+            };
+            let text = rest[..at].to_string();
+            self.at += at + 2 + used;
+            return text;
+        }
+        self.up_to("-->")
+    }
+
+    /// The tag whose name begins here. `None` when the input ends inside it.
+    fn tag(&mut self) -> Option<Tag> {
+        let bytes = self.input.as_bytes();
+        let start = self.at;
+        while self.at < bytes.len() && !is_space(bytes[self.at]) && !matches!(bytes[self.at], b'>' | b'/') {
+            self.at += 1;
+        }
+        let mut name = self.input[start..self.at].to_string();
+        if !self.xml {
+            name.make_ascii_lowercase();
+        }
+        let mut attributes: Vec<Attribute> = Vec::new();
+        loop {
+            match self.byte(0)? {
+                b'>' => {
+                    self.at += 1;
+                    return Some(Tag { name, attributes, self_closing: false });
+                }
+                b'/' if self.byte(1) == Some(b'>') => {
+                    self.at += 2;
+                    return Some(Tag { name, attributes, self_closing: true });
+                }
+                b if b == b'/' || is_space(b) => self.at += 1,
+                _ => {
+                    let attribute = self.attribute()?;
+                    // The first of two with one name counts.
+                    if !attributes.iter().any(|known| known.name == attribute.name) {
+                        attributes.push(attribute);
+                    }
+                }
             }
-        } else if self.current_char() == 'D' || self.current_char() == 'd' {
-            self.consume_doctype()
-        } else {
-            Some(self.consume_bogus_comment())
         }
     }
 
-    /// `<?...>` and `<!...>` that is neither: a comment up to the next `>`.
-    fn consume_bogus_comment(&mut self) -> Token {
-        let mut content = String::new();
-        while !self.eof() && self.current_char() != '>' {
-            content.push(self.consume_char());
+    fn attribute(&mut self) -> Option<Attribute> {
+        let bytes = self.input.as_bytes();
+        let start = self.at;
+        // A `=` in front belongs to the name.
+        self.at += 1;
+        while self.at < bytes.len() && !is_space(bytes[self.at]) && !matches!(bytes[self.at], b'>' | b'/' | b'=') {
+            self.at += 1;
         }
-        self.position += 1;
-        Token::Comment(content)
-    }
-
-    fn consume_comment(&mut self) -> Option<Token> {
-        let mut content = String::new();
-
-        while !self.eof() {
-            if self.current_char() == '-' && self.peek_char() == '-' && self.peek_next_char() == '>'
-            {
-                self.position += 3; // Consume '-->'
-                break;
+        let mut name = self.input[start..self.at].to_string();
+        name.make_ascii_lowercase();
+        let space = |mut at: usize| {
+            while at < bytes.len() && is_space(bytes[at]) {
+                at += 1;
             }
-            content.push(self.consume_char());
+            at
+        };
+        let after = space(self.at);
+        if bytes.get(after) != Some(&b'=') {
+            return Some(Attribute { name, value: String::new() });
         }
-
-        Some(Token::Comment(content))
-    }
-
-    fn consume_doctype(&mut self) -> Option<Token> {
-        let mut content = String::new();
-
-        while !self.eof() && self.current_char() != '>' {
-            content.push(self.consume_char());
-        }
-
-        if !self.eof() {
-            self.position += 1; // Consume '>'
-        }
-
-        Some(Token::Doctype {
-            name: Some(content),
-            public_id: None,
-            system_id: None,
-            force_quirks: false,
-        })
-    }
-
-    fn consume_whitespace(&mut self) {
-        while !self.eof() && self.current_char().is_whitespace() {
-            self.position += 1;
-        }
-    }
-
-    fn current_char(&self) -> char {
-        self.input.get(self.position).copied().unwrap_or('\0')
-    }
-
-    fn peek_char(&self) -> char {
-        self.input.get(self.position + 1).copied().unwrap_or('\0')
-    }
-
-    fn peek_next_char(&self) -> char {
-        self.input.get(self.position + 2).copied().unwrap_or('\0')
-    }
-
-    fn consume_char(&mut self) -> char {
-        let c = self.current_char();
-        self.position += 1;
-        c
-    }
-
-    fn eof(&self) -> bool {
-        self.position >= self.input.len()
-    }
-
-    // Consume raw text content for <script> and <style> tags until their closing tag
-    fn consume_raw_text(&mut self, tag_name: &str) -> Option<String> {
-        let mut content = String::new();
-        let closing: Vec<char> = format!("</{tag_name}").chars().collect();
-
-        while !self.eof() {
-            // The end tag is `</name` followed by whitespace, `/` or `>`;
-            // it is left for the normal flow.
-            let end = self.position + closing.len();
-            if end <= self.input.len()
-                && self.input[self.position..end].iter().zip(&closing).all(|(a, b)| a.to_ascii_lowercase() == *b)
-                && matches!(self.input.get(end), None | Some('>' | '/' | ' ' | '\t' | '\n' | '\r' | '\u{c}'))
-            {
-                break;
+        self.at = space(after + 1);
+        let raw = match *bytes.get(self.at)? {
+            quote @ (b'"' | b'\'') => {
+                let from = self.at + 1;
+                let end = from + bytes[from..].iter().position(|b| *b == quote)?;
+                self.at = end + 1;
+                &self.input[from..end]
             }
-            content.push(self.consume_char());
-        }
-
-        if content.is_empty() {
-            None
-        } else {
-            Some(content)
-        }
-    }
-
-    fn peek_next(&self) -> Option<char> {
-        if self.position + 1 < self.input.len() {
-            Some(self.input[self.position + 1])
-        } else {
-            None
-        }
-    }
-
-    fn peek_back(&self, offset: usize) -> Option<char> {
-        if self.position >= offset {
-            Some(self.input[self.position - offset])
-        } else {
-            None
-        }
-    }
-
-    fn peek_chars(&self, count: usize) -> Option<String> {
-        if self.position + count <= self.input.len() {
-            Some(self.input[self.position..self.position + count].iter().collect())
-        } else {
-            None
-        }
-    }
-
-    fn consume_cdata(&mut self) -> Option<Token> {
-        let mut content = String::new();
-        while !self.eof() {
-            if self.position + 2 < self.input.len() &&
-               self.input[self.position] == ']' &&
-               self.input[self.position + 1] == ']' &&
-               self.input[self.position + 2] == '>' {
-                self.position += 3; // consume "]]>"
-                break;
+            _ => {
+                let from = self.at;
+                while self.at < bytes.len() && !is_space(bytes[self.at]) && bytes[self.at] != b'>' {
+                    self.at += 1;
+                }
+                &self.input[from..self.at]
             }
-            content.push(self.consume_char());
-        }
-
-        Some(Token::CData(content))
+        };
+        Some(Attribute { name, value: decode_attribute_value(raw) })
     }
 
-    fn determine_namespace(&self, tag_name: &str) -> Option<String> {
-        let tag_lower = tag_name.to_lowercase();
-        match tag_lower.as_str() {
-            // SVG elements
-            "svg" | "g" | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"
-            | "text" | "tspan" | "textpath" | "defs" | "use" | "symbol" | "marker" | "pattern"
-            | "lineargradient" | "radialgradient" | "stop" | "clippath" | "mask" | "filter"
-            | "feblend" | "fecolormatrix" | "fecomponenttransfer" | "fecomposite" | "feconvolvematrix"
-            | "fediffuselighting" | "fedisplacementmap" | "fedistantlight" | "fedropshadow"
-            | "feflood" | "fefunca" | "fefuncb" | "fefuncg" | "fefuncr" | "fegaussianblur"
-            | "feimage" | "femerge" | "femergenode" | "femorphology" | "feoffset" | "fepointlight"
-            | "fespecularlighting" | "fespotlight" | "fetile" | "feturbulence" => Some("svg".to_string()),
+    /// The text an element named `name` holds, going past its end tag.
+    pub fn raw_text(&mut self, name: &str, how: RawText) -> String {
+        let start = self.at;
+        let bytes = self.input.as_bytes();
+        // Whether `name` stands at `at` as a whole tag name.
+        let named = |at: usize, name: &str| {
+            bytes.get(at..at + name.len()).is_some_and(|word| word.eq_ignore_ascii_case(name.as_bytes()))
+                && bytes.get(at + name.len()).is_none_or(|b| is_space(*b) || matches!(b, b'>' | b'/'))
+        };
+        // In a script: inside `<!--`, and inside a `<script>` there.
+        let (mut commented, mut nested) = (false, false);
+        let mut at = start;
+        let end = loop {
+            match bytes.get(at) {
+                None => break None,
+                Some(b'<') if bytes.get(at + 1) == Some(&b'/') && named(at + 2, name) => {
+                    if !nested {
+                        break Some(at);
+                    }
+                    nested = false;
+                    at += 2;
+                }
+                Some(b'<') if how == RawText::Script && bytes[at..].starts_with(b"<!--") => {
+                    commented = true;
+                    at += 2;
+                }
+                Some(b'<') if commented && !nested && named(at + 1, name) => {
+                    nested = true;
+                    at += 1;
+                }
+                Some(b'-') if commented && bytes[at..].starts_with(b"-->") => {
+                    (commented, nested) = (false, false);
+                    at += 3;
+                }
+                Some(_) => at += 1,
+            }
+        };
+        let text = &self.input[start..end.unwrap_or(bytes.len())];
+        let text = if how == RawText::Escapable { decode_html_entities(text) } else { text.to_string() };
+        self.at = end.unwrap_or(bytes.len());
+        if end.is_some() {
+            self.at += 2;
+            let _ = self.tag();
+        }
+        text
+    }
 
-            // MathML elements
-            "math" | "mi" | "mn" | "mo" | "ms" | "mtext" | "mspace" | "msline" | "mrow" | "mfrac"
-            | "msqrt" | "mroot" | "mstyle" | "merror" | "mpadded" | "mphantom" | "mfenced" | "menclose"
-            | "msub" | "msup" | "msubsup" | "munder" | "mover" | "munderover" | "mmultiscripts"
-            | "mtable" | "mtr" | "mtd" | "maligngroup" | "malignmark" | "maction" | "mstack" | "mlongdiv"
-            | "msgroup" | "msrow" | "mscarries" | "mscarry" | "msline" => Some("mathml".to_string()),
+    /// Whether anything ahead can be a tag or a comment.
+    pub fn has_markup(&self) -> bool {
+        self.rest().contains('<')
+    }
 
-            _ => None,
+    /// Everything that is left, as text.
+    pub fn plain_text(&mut self) -> String {
+        let text = self.rest().to_string();
+        self.at = self.input.len();
+        text
+    }
+
+    /// Goes past one line break, which some elements do not count as content.
+    pub fn skip_line_break(&mut self) {
+        if self.byte(0) == Some(b'\n') {
+            self.at += 1;
         }
     }
 }
@@ -435,84 +338,76 @@ impl Tokenizer {
 mod tests {
     use super::*;
 
-    fn first_start_tag(html: &str) -> (Vec<(String, String)>, bool) {
-        let mut tokenizer = Tokenizer::new(html.to_string());
-        while let Some(token) = tokenizer.next_token() {
-            if let Token::StartTag { attributes, self_closing, .. } = token {
-                let attrs = attributes.into_iter().map(|a| (a.name, a.value)).collect();
-                return (attrs, self_closing);
-            }
+    fn tokens(html: &str) -> Vec<Token> {
+        let mut tokenizer = Tokenizer::new(html.into());
+        std::iter::from_fn(|| tokenizer.next_token()).collect()
+    }
+
+    fn start(html: &str) -> (String, Vec<(String, String)>, bool) {
+        match tokens(html).into_iter().next() {
+            Some(Token::Start(tag)) => (tag.name, tag.attributes.into_iter().map(|a| (a.name, a.value)).collect(), tag.self_closing),
+            other => panic!("no start tag in {html}: {other:?}"),
         }
-        panic!("no start tag in {html}");
+    }
+
+    fn pair(name: &str, value: &str) -> (String, String) {
+        (name.into(), value.into())
     }
 
     #[test]
-    fn svg_and_math_children_are_markup_not_raw_source_text() {
-        let mut tokenizer=Tokenizer::new("<svg><path d='M0 0' /><text>Label</text></svg><math><mi>x</mi></math><p>After</p>".into());
-        let mut starts=Vec::new();
-        let mut texts=Vec::new();
-        while let Some(token)=tokenizer.next_token() {
-            match token {
-                Token::StartTag{name,..} => starts.push(name),
-                Token::Text(text) => texts.push(text),
-                _=>(),
-            }
-        }
-        assert_eq!(starts,["svg","path","text","math","mi","p"]);
-        assert_eq!(texts,["Label","x","After"]);
+    fn tag_and_attribute_names_take_odd_characters() {
+        assert_eq!(start("<div<div>").0, "div<div");
+        assert_eq!(start("<div foo<bar=''>").1, [pair("foo<bar", "")]);
+        assert_eq!(start("<div \"foo=''>").1, [pair("\"foo", "")]);
+        assert_eq!(start("<div foo=`bar`>").1, [pair("foo", "`bar`")]);
+        assert_eq!(start("<DIV ID=a id=b =c>").1, [pair("id", "a"), pair("=c", "")]);
     }
 
     #[test]
-    fn attribute_values_decode_character_references() {
-        let (attrs, _) = first_start_tag("<a href=\"/s?a=1&amp;b=2&#38;c=3\">");
-        assert_eq!(attrs, [("href".to_string(), "/s?a=1&b=2&c=3".to_string())]);
+    fn attribute_values_and_slashes() {
+        assert_eq!(start("<a href=\"/s?a=1&amp;b=2&#38;c=3\">").1, [pair("href", "/s?a=1&b=2&c=3")]);
+        assert_eq!(start("<script src=/s.js></script>").1, [pair("src", "/s.js")]);
+        assert_eq!(start("<a / href=x>"), ("a".into(), vec![pair("href", "x")], false));
+        assert_eq!(start("<br class=a />"), ("br".into(), vec![pair("class", "a")], true));
+        assert_eq!(start("<a b = 'c' d>").1, [pair("b", "c"), pair("d", "")]);
     }
 
     #[test]
-    fn unquoted_value_keeps_slashes() {
-        let (attrs, _) = first_start_tag("<script src=/s.js></script>");
-        assert_eq!(attrs, [("src".to_string(), "/s.js".to_string())]);
+    fn text_keeps_what_begins_no_markup() {
+        assert_eq!(tokens("a < b <3 &lt;c"), [Token::Text("a < b <3 <c".into())]);
+        assert_eq!(tokens("x</>y</"), [Token::Text("x".into()), Token::Text("y".into()), Token::Text("</".into())]);
+        assert_eq!(tokens("a\r\nb\rc"), [Token::Text("a\nb\nc".into())]);
+        assert_eq!(tokens("한글<b title='끝"), [Token::Text("한글".into())]);
     }
 
     #[test]
-    fn stray_slash_does_not_drop_attributes() {
-        let (attrs, self_closing) = first_start_tag("<a / href=x>");
-        assert_eq!(attrs, [("href".to_string(), "x".to_string())]);
-        assert!(!self_closing);
+    fn comments_end_where_the_standard_says() {
+        let comment = |text: &str| Token::Comment(text.into());
+        assert_eq!(tokens("<!--foo--bar--><!--><!---><!--a--!><?x y><![CDATA[x]]><!x></ x>"), [
+            comment("foo--bar"),
+            comment(""),
+            comment(""),
+            comment("a"),
+            comment("?x y"),
+            comment("[CDATA[x]]"),
+            comment("x"),
+            comment(" x"),
+        ]);
+        assert_eq!(tokens("<!DocType html>"), [Token::Doctype(" html".into())]);
+        assert_eq!(tokens("<!--a"), [comment("a")]);
     }
 
     #[test]
-    fn slash_gt_is_self_closing() {
-        let (attrs, self_closing) = first_start_tag("<br class=a />");
-        assert_eq!(attrs, [("class".to_string(), "a".to_string())]);
-        assert!(self_closing);
-    }
-
-    fn texts(html: &str, scripting: bool) -> Vec<String> {
-        let mut tokenizer = Tokenizer::new(html.to_string());
-        tokenizer.set_scripting(scripting);
-        let mut out = Vec::new();
-        while let Some(token) = tokenizer.next_token() {
-            match token {
-                Token::StartTag { name, .. } => out.push(format!("<{name}>")),
-                Token::EndTag { name, .. } => out.push(format!("</{name}>")),
-                Token::Text(text) => out.push(text),
-                _ => {}
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn noscript_holds_text_when_scripts_run() {
-        let html = "<noscript><style>body{display:none}</style></noscript>";
-        assert_eq!(texts(html, true), ["<noscript>", "<style>body{display:none}</style>", "</noscript>"]);
-        assert_eq!(texts(html, false), ["<noscript>", "<style>", "body{display:none}", "</style>", "</noscript>"]);
-    }
-
-    #[test]
-    fn title_and_textarea_decode_references_but_keep_tags_as_text() {
-        assert_eq!(texts("<title>a &amp; <b>b</title>", true), ["<title>", "a & <b>b", "</title>"]);
-        assert_eq!(texts("<textarea>x</textareax></textarea >", true), ["<textarea>", "x</textareax>", "</textarea >"]);
+    fn raw_text_ends_at_its_own_end_tag() {
+        let raw = |html: &str, name: &str, how| {
+            let mut tokenizer = Tokenizer::new(html.into());
+            let text = tokenizer.raw_text(name, how);
+            (text, tokenizer.plain_text())
+        };
+        assert_eq!(raw("a &amp; <b></titlex></TITLE >c", "title", RawText::Escapable), ("a & <b></titlex>".into(), "c".into()));
+        assert_eq!(raw("a &amp;</style>c", "style", RawText::Raw), ("a &amp;".into(), "c".into()));
+        assert_eq!(raw("<!--<script>x</script>-->y</script>z", "script", RawText::Script), ("<!--<script>x</script>-->y".into(), "z".into()));
+        assert_eq!(raw("<!--x</script>z", "script", RawText::Script), ("<!--x".into(), "z".into()));
+        assert_eq!(raw("open", "style", RawText::Raw), ("open".into(), "".into()));
     }
 }

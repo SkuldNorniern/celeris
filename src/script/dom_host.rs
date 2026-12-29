@@ -1245,7 +1245,7 @@ impl DocumentHost {
                 };
                 // XML has no implied elements: what was parsed is the document's own content.
                 if let Some(Value::String(xml)) = args.get(1) {
-                    for node in dom_tree::parse_fragment(&xml.to_string()) {
+                    for node in crate::html::parser::Parser::parse_xml(xml.to_string()) {
                         document.add_child(node);
                     }
                 }
@@ -1814,7 +1814,7 @@ impl DocumentHost {
             })))),
             HTML_SET => {
                 let html = nullable_string_argument(args, 0)?;
-                let children = if html.is_empty() { Vec::new() } else { dom_tree::parse_fragment(&html) };
+                let children = self.with_forest(|forest| dom_tree::parse_inside(forest, id, &html));
                 children.iter().for_each(|node| self.note_names(node));
                 self.with_forest(|forest| {
                     if forest.get_ref(id).is_some_and(|node| matches!(node.node_type(), NodeType::Element { .. })) {
@@ -2278,7 +2278,14 @@ impl DocumentHost {
         if self.root.borrow().id() == id && outside {
             return Err(dom_exception(heap, "HierarchyRequestError", "A document cannot contain text children", 3));
         }
-        let nodes = if html { dom_tree::parse_fragment(&text) } else { vec![Node::new(NodeType::Text(text))] };
+        let nodes = if html {
+            self.with_forest(|forest| {
+                let context = if outside { forest.parent_of(id).map_or(id, |(parent, _)| parent) } else { id };
+                dom_tree::parse_inside(forest, context, &text)
+            })
+        } else {
+            vec![Node::new(NodeType::Text(text))]
+        };
         nodes.iter().for_each(|node| self.note_names(node));
         self.with_forest(|forest| {
             let (parent, index) = if outside {

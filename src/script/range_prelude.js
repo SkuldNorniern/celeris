@@ -299,7 +299,9 @@
     return out;
   };
   Range.prototype.createContextualFragment = function (html) {
-    var holder = document.createElement('div');
+    var around = this.startContainer;
+    if (around && around.nodeType !== 1) around = around.parentElement;
+    var holder = document.createElement(around && around.localName !== 'html' ? around.localName : 'body');
     holder.innerHTML = html;
     var frag = document.createDocumentFragment();
     while (holder.firstChild) frag.appendChild(holder.firstChild);
