@@ -88,7 +88,8 @@ fn svg_size(bytes: &[u8]) -> Option<(u32, u32)> {
         (Some(w), None, Some((vw, vh))) if vw > 0.0 => Some((w as u32, (w * vh / vw) as u32)),
         (None, Some(h), Some((vw, vh))) if vh > 0.0 => Some(((h * vw / vh) as u32, h as u32)),
         (None, None, Some((vw, vh))) => Some((vw as u32, vh as u32)),
-        _ => None,
+        // Without any size it is as large as a frame.
+        _ => Some((300, 150)),
     }
 }
 
@@ -101,6 +102,7 @@ mod tests {
         assert_eq!(probe(b"GIF89a\x0a\x00\x05\x00rest"), Some((10, 5)));
         assert_eq!(probe(b"<svg xmlns='x' viewBox='0 0 24 12'></svg>"), Some((24, 12)));
         assert_eq!(probe(b"<svg width=\"30\" viewBox=\"0 0 24 12\"></svg>"), Some((30, 15)));
+        assert_eq!(probe(b"<svg xmlns='x'><symbol/></svg>"), Some((300, 150)));
         let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x20, 0x00, 0x40, 0x01, 0x01, 0x11, 0x00];
         assert_eq!(probe(&jpeg), Some((64, 32)));
     }

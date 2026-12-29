@@ -337,6 +337,7 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         images,
         picks: picked_sources(root, &crate::css::style::Media { width: viewport.width, height: viewport.height, dark: false }),
         frames,
+        sprites: super::vector::Sprites::new(root),
         scrolls,
         styles: RefCell::new(HashMap::new()),
         vars: Default::default(),
@@ -464,6 +465,7 @@ struct Context<'a> {
     /// The file of each `<img>` that has a choice of them.
     picks: HashMap<usize, String>,
     frames: &'a Frames,
+    sprites: super::vector::Sprites<'a>,
     /// The scroll offset of each scroll container, by element.
     scrolls: &'a HashMap<usize, f32>,
     styles: RefCell<HashMap<usize, Rc<Style>>>,
@@ -2161,12 +2163,8 @@ impl<'a> Context<'a> {
                 }
                 let mut paint = Vec::new();
                 if tag == "svg" && w > 0.0 && h > 0.0 && style.visible {
-                    let mut markup = String::new();
-                    crate::script::dom_tree::serialize(node, &mut markup);
-                    // HTML parsing lowercases attribute names; SVG's are case-sensitive.
-                    for (lower, proper) in [("viewbox=", "viewBox="), ("preserveaspectratio=", "preserveAspectRatio="), ("fill-rule=", "fill-rule="), ("gradientunits=", "gradientUnits="), ("gradienttransform=", "gradientTransform="), ("stop-color=", "stop-color=")] {
-                        markup = markup.replace(lower, proper);
-                    }
+                    let file = |source: &str| self.images.get(source).map(|image| Arc::clone(&image.data));
+                    let markup = self.sprites.markup(node, (w, h), &file);
                     paint.push(DisplayItem::Vector { markup: markup.into(), x: 0.0, y: 0.0, width: w, height: h, color: style.color });
                 }
                 // A loaded iframe shows its document, clipped to the frame.

@@ -12,6 +12,7 @@ pub mod layout;
 pub mod painter;
 mod pins;
 mod resolved;
+pub(crate) mod vector;
 mod grid;
 pub mod shadow;
 pub(crate) mod widths;

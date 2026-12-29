@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::css::style::{Media, media_matches};
 use crate::dom::Node;
 use crate::networking;
-use crate::rendering::{LayoutService, flow};
+use crate::rendering::{LayoutService, flow, vector};
 
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Images fetched at once.
@@ -62,11 +62,11 @@ impl Images {
     pub(crate) fn scan(&mut self, layout: &LayoutService, base: &str, manager: &Arc<networking::NetworkManager>, all: bool) {
         self.scan_due = false;
         let media = layout.media();
-        let mut elements = Vec::new();
+        let (mut elements, mut sprites) = (Vec::new(), Vec::new());
         {
             let root = layout.root.borrow();
             let picks = flow::picked_sources(&root, &media);
-            collect(&root, &picks, &mut elements);
+            collect(&root, &picks, &mut elements, &mut sprites);
         }
         // Images scripts made and set, which may not be in the page (yet).
         elements.extend(layout.image_changes.borrow_mut().drain(..).map(|(node, source)| (node, source, false)));
@@ -84,6 +84,9 @@ impl Images {
         }
         wanted.extend(layout.missing_pictures());
         let base = networking::Uri::parse(base).ok();
+        // Only the page's own origin may hold what `<use>` names.
+        sprites.retain(|source| base.as_ref().is_some_and(|base| base.resolve_reference(source).ok().and_then(|url| networking::Uri::parse(&url).ok()).is_some_and(|url| url.origin() == base.origin())));
+        wanted.extend(sprites);
         for source in wanted {
             if layout.images.borrow().contains_key(&source) || !self.asked.insert(source.clone()) {
                 continue;
@@ -177,8 +180,9 @@ impl Images {
     }
 }
 
-/// Every `<img>` and image button: its node, source and whether it loads lazily.
-fn collect(node: &Node, picks: &HashMap<usize, String>, out: &mut Vec<(usize, String, bool)>) {
+/// Every `<img>` and image button: its node, source and whether it loads lazily. `sprites` gets
+/// the files that `<use>` elements name.
+fn collect(node: &Node, picks: &HashMap<usize, String>, out: &mut Vec<(usize, String, bool)>, sprites: &mut Vec<String>) {
     if node.is_element("template") {
         return;
     }
@@ -189,8 +193,14 @@ fn collect(node: &Node, picks: &HashMap<usize, String>, out: &mut Vec<(usize, St
         let lazy = node.get_attribute("loading").is_some_and(|l| l.eq_ignore_ascii_case("lazy"));
         out.push((node.id(), source, lazy));
     }
+    if node.is_element("use")
+        && let Some((file, _)) = vector::target(node).filter(|(file, _)| !file.is_empty())
+        && !sprites.iter().any(|known| known == file)
+    {
+        sprites.push(file.to_string());
+    }
     for child in node.children() {
-        collect(child, picks, out);
+        collect(child, picks, out, sprites);
     }
 }
 
