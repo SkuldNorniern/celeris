@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::FontLine;
-use super::pins::{Insets, PinKind, sticky_shift};
+use super::pins::Insets;
 use super::{animation, background, grid};
 use super::computed::{self, Align, ClipShape, ContentSize, Display, Items, Justify, Len, LineAlign, LineDots, ListStyle, Position, Style, Viewport};
 use super::{Color, ControlKind, DisplayItem, DisplayList, TextMeasure, TextStyle};
@@ -436,7 +436,7 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
             waiting.extend(inner);
         }
     }
-    profile::part(profile::PAINT, || flatten(&frag, 0.0, 0.0, &mut list));
+    profile::part(profile::PAINT, || super::stacking::paint(root, &frag, &mut list));
     if canvas.is_some() || pictures.is_some() {
         // Content can overflow a root sized to the viewport (`height: 100%`).
         let bottom = list.items().iter().fold(page_h, |max, item| match item {
@@ -521,7 +521,7 @@ struct FloatBox {
 /// The boxes inside a box. Copies share them until one changes: a flex item is kept for the case
 /// that it is laid out the same way again, which must not cost its whole content twice.
 #[derive(Default, Clone)]
-struct Boxes(Rc<Vec<Frag>>);
+pub(super) struct Boxes(Rc<Vec<Frag>>);
 
 impl Boxes {
     fn into_vec(self) -> Vec<Frag> {
@@ -550,63 +550,67 @@ impl std::ops::DerefMut for Boxes {
 
 /// A laid-out box. Coordinates are relative to the parent's border box.
 #[derive(Default, Clone)]
-struct Frag {
+pub(super) struct Frag {
     /// The element whose border box this fragment is, for geometry queries.
-    element: Option<usize>,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+    pub(super) element: Option<usize>,
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) w: f32,
+    pub(super) h: f32,
     /// Background and borders, relative to this box.
-    decoration: Vec<DisplayItem>,
+    pub(super) decoration: Vec<DisplayItem>,
     /// Text, images and links, relative to this box.
-    items: Vec<DisplayItem>,
-    children: Boxes,
+    pub(super) items: Vec<DisplayItem>,
+    pub(super) children: Boxes,
     /// Painted after in-flow children (positioned boxes).
-    overlays: Vec<Frag>,
+    pub(super) overlays: Vec<Frag>,
     /// The `z-index` of a positioned box (0 for auto): overlays paint in this order.
-    z_index: i32,
+    pub(super) z_index: i32,
     /// A positioned box with a `z-index`: it paints after the in-flow content around it.
-    stacked: bool,
+    pub(super) stacked: bool,
+    /// `position: relative`: at level 0, over what is not positioned.
+    pub(super) positioned: bool,
+    /// It keeps the layers of its descendants together for another reason, such as a filter.
+    pub(super) isolated: bool,
     /// The box's own transform (not translation only), relative to its top-left corner.
-    transform: Option<[f32; 6]>,
+    pub(super) transform: Option<[f32; 6]>,
     /// For a scroll container (`overflow: auto` or `scroll`): how far its content reaches
     /// below the top of the box, the extent a scroll moves within.
-    scroll_extent: Option<f32>,
+    pub(super) scroll_extent: Option<f32>,
     /// `overflow` other than visible: content shows only in this rectangle
     /// (the padding box), relative to this box.
-    clip: Option<[f32; 4]>,
+    pub(super) clip: Option<[f32; 4]>,
     /// The box this one is painted by is its containing block, whose `overflow` cuts it.
-    contained: bool,
+    pub(super) contained: bool,
     /// The `opacity` of the box with all its content, when below 1.
-    fade: Option<f32>,
+    pub(super) fade: Option<f32>,
     /// The `clip-path` everything of this box shows in, relative to it.
-    shape: Option<DisplayItem>,
+    pub(super) shape: Option<DisplayItem>,
     /// The widths of the borders, then of the padding, when there are any.
-    edges: Option<Box<[f32; 8]>>,
+    pub(super) edges: Option<Box<[f32; 8]>>,
     /// `position: fixed`: the box stays on screen while the document scrolls.
-    fixed: bool,
+    pub(super) fixed: bool,
     /// `position: sticky`, with the insets it keeps.
-    sticky: Option<Insets>,
+    pub(super) sticky: Option<Insets>,
     /// The root's or the body's `overflow`, which is the document's unless the box scrolls itself.
-    viewport_clip: bool,
+    pub(super) viewport_clip: bool,
     /// The corner radii of `clip`.
-    clip_radii: [f32; 4],
+    pub(super) clip_radii: [f32; 4],
     /// The `href` of an `<a>` this box is, so the whole box is a link.
-    href: Option<String>,
+    pub(super) href: Option<String>,
     /// The DOM node this box is, for clicks (none for hidden or pointer-less boxes).
-    node: Option<usize>,
+    pub(super) node: Option<usize>,
     /// Regions of text owned by inline elements, relative to this box.
-    regions: Vec<(usize, [f32; 4])>,
+    pub(super) regions: Vec<(usize, [f32; 4])>,
     /// Text runs with their character boundaries, relative to this box.
-    text_runs: Vec<crate::rendering::TextRun>,
+    pub(super) text_runs: Vec<crate::rendering::TextRun>,
     /// Not a box: where the positioned element of this id would have been in the flow.
-    spot: Option<(usize, Lean)>,
+    pub(super) spot: Option<(usize, Lean)>,
 }
 
 /// How much of an absolute box's own width and height lies before the place it is put at:
 /// 0 starts there, a half is centred on it, 1 ends there.
-type Lean = [f32; 2];
+pub(super) type Lean = [f32; 2];
 
 /// Finds where the elements in `wanted` would have been, relative to `frag`, which is at `(x, y)`.
 fn find_spots(frag: &Frag, x: f32, y: f32, wanted: &[usize], found: &mut HashMap<usize, (f32, f32, Lean)>) {
@@ -740,145 +744,7 @@ pub(super) fn shift(item: &mut DisplayItem, dx: f32, dy: f32) {
     }
 }
 
-fn flatten(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
-    crate::stack::grow(|| flatten_frag(frag, ox, oy, list));
-}
-
-fn flatten_frag(frag: &Frag, ox: f32, oy: f32, list: &mut DisplayList) {
-    let (x, mut y) = (ox + frag.x, oy + frag.y);
-    let (within, port) = (list.within, list.port);
-    let mut pin = None;
-    if frag.fixed {
-        pin = list.start_pin(PinKind::Fixed);
-    } else if let Some(insets) = frag.sticky {
-        match port {
-            // Inside an overflow container the layout knows how far that is scrolled.
-            Some(port) => y += sticky_shift(insets, y, frag.h, within, port),
-            None => pin = list.start_pin(PinKind::Sticky { insets, y, height: frag.h, within }),
-        }
-    }
-    if frag.element.is_some() {
-        list.reach(x, y, frag.w, frag.h);
-    }
-    // The box's transform, moved from its own corner to the layout's origin, opens a group that
-    // holds the box, its content and its positioned descendants.
-    let transformed = frag.transform.is_some();
-    if let Some(m) = frag.transform {
-        let matrix = crate::rendering::transform::mul(crate::rendering::transform::translation(x, y), crate::rendering::transform::mul(m, crate::rendering::transform::translation(-x, -y)));
-        list.add_item(DisplayItem::PushTransform { matrix });
-    }
-    if let Some(opacity) = frag.fade {
-        list.add_item(DisplayItem::PushOpacity { opacity });
-    }
-    if let Some(shape) = &frag.shape {
-        let mut shape = shape.clone();
-        shift(&mut shape, x, y);
-        list.add_item(shape);
-    }
-    for item in &frag.decoration {
-        let mut item = item.clone();
-        shift(&mut item, x, y);
-        list.add_item(item);
-    }
-    let saved_hit_clip = list.hit_clip;
-    if let Some([cx, cy, cw, ch]) = frag.clip {
-        list.set_hit_clip(x + cx, y + cy, cw, ch);
-        if !frag.viewport_clip {
-            list.port = Some((y + cy, y + cy + ch));
-        }
-        list.add_item(clip_box(x + cx, y + cy, cw, ch, frag.clip_radii));
-    }
-    for item in &frag.items {
-        let mut item = item.clone();
-        shift(&mut item, x, y);
-        list.add_item(item);
-    }
-    for run in &frag.text_runs {
-        let mut run = run.clone();
-        run.x += x;
-        run.y += y;
-        for boundary in run.boundaries.iter_mut() {
-            *boundary += x;
-        }
-        list.add_text_run(run);
-    }
-    if let Some(href) = &frag.href {
-        list.add_item(DisplayItem::Link { href: href.clone(), x, y, width: frag.w, height: frag.h });
-    }
-    if let Some(element) = frag.element {
-        list.add_box(element, x, y, frag.w, frag.h);
-        if let Some(edges) = &frag.edges {
-            list.edges.insert(element, **edges);
-        }
-    }
-    if let Some(node) = frag.node {
-        list.add_hit(node, x, y, frag.w, frag.h);
-    }
-    // The overflow of the root and the body is the window's.
-    if let (Some(extent), Some(element), false) = (frag.scroll_extent, frag.element, frag.viewport_clip) {
-        list.add_container(element, x, y, frag.w, frag.h, extent);
-    }
-    for (node, [rx, ry, rw, rh]) in &frag.regions {
-        list.add_hit(*node, x + rx, y + ry, *rw, *rh);
-        list.add_inline(*node, x + rx, y + ry, *rw, *rh);
-    }
-    let reach = match frag.scroll_extent {
-        Some(_) => frag.children.iter().map(|c| c.y + c.h).fold(frag.h, f32::max),
-        None => frag.h,
-    };
-    let add = |child: &Frag, list: &mut DisplayList| {
-        list.within = (y, y + reach);
-        flatten(child, x, y, list);
-    };
-    // Positioned boxes with a negative z-index paint behind the in-flow content.
-    let mut behind: Vec<&Frag> = frag.children.iter().filter(|child| child.stacked && child.z_index < 0).collect();
-    behind.extend(frag.overlays.iter().filter(|overlay| overlay.z_index < 0));
-    behind.sort_by_key(|overlay| overlay.z_index);
-    for child in behind {
-        add(child, list);
-    }
-    for child in frag.children.iter().filter(|child| !child.stacked) {
-        add(child, list);
-    }
-    if frag.clip.is_some() {
-        list.add_item(DisplayItem::Unclip);
-    }
-    let inner = (list.hit_clip, list.port);
-    list.hit_clip = saved_hit_clip;
-    list.port = port;
-    // Positioned boxes paint in z-index order, after the in-flow content; equal ones in tree order.
-    let mut late: Vec<(&Frag, bool)> = frag.children.iter().filter(|child| child.stacked && child.z_index >= 0).map(|child| (child, true)).collect();
-    late.extend(frag.overlays.iter().filter(|overlay| overlay.z_index >= 0).map(|overlay| (overlay, false)));
-    late.sort_by_key(|(child, _)| child.z_index);
-    for (child, in_flow) in late {
-        // A child in the flow stays inside this box's overflow, as one this box is the containing block of.
-        let clip = frag.clip.filter(|_| in_flow || child.contained && !frag.viewport_clip);
-        if let Some([cx, cy, cw, ch]) = clip {
-            list.add_item(clip_box(x + cx, y + cy, cw, ch, frag.clip_radii));
-            (list.hit_clip, list.port) = inner;
-        }
-        add(child, list);
-        if clip.is_some() {
-            list.add_item(DisplayItem::Unclip);
-            list.hit_clip = saved_hit_clip;
-            list.port = port;
-        }
-    }
-    if frag.shape.is_some() {
-        list.add_item(DisplayItem::Unclip);
-    }
-    if frag.fade.is_some() {
-        list.add_item(DisplayItem::PopOpacity);
-    }
-    if transformed {
-        list.add_item(DisplayItem::PopTransform);
-    }
-    if let Some(pin) = pin {
-        list.end_pin(pin);
-    }
-}
-
-fn clip_box(x: f32, y: f32, width: f32, height: f32, radii: [f32; 4]) -> DisplayItem {
+pub(super) fn clip_box(x: f32, y: f32, width: f32, height: f32, radii: [f32; 4]) -> DisplayItem {
     if radii == [0.0; 4] { DisplayItem::Clip { x, y, width, height } } else { DisplayItem::ClipRound { x, y, width, height, radii } }
 }
 
@@ -1487,6 +1353,7 @@ impl<'a> Context<'a> {
         } else {
             self.decorate(&mut frag, style);
         }
+        frag.isolated = style.holds != 0;
         frag.shape = style.clip_shape.as_ref().map(|shape| clip_item(shape, frag.w, frag.h));
         if style.overflow_hidden && !sizing.measure {
             frag.clip = Some([border[3], border[0], (frag.w - border[1] - border[3]).max(0.0), (frag.h - border[0] - border[2]).max(0.0)]);
@@ -2025,6 +1892,7 @@ impl<'a> Context<'a> {
         if style.position != Position::Relative {
             return;
         }
+        frag.positioned = true;
         if let Some(left) = definite(style.inset[3], cb) {
             frag.x += left;
         } else if let Some(right) = definite(style.inset[1], cb) {
@@ -2089,6 +1957,7 @@ impl<'a> Context<'a> {
         };
         translate(&mut frag, style);
         frag.z_index = style.z_index.unwrap_or(0);
+        frag.stacked = style.z_index.is_some();
         if style.position == Position::Fixed && t.is_none() && b.is_none() {
             frag.y = static_y + laid.margin[0];
         }
@@ -5376,6 +5245,27 @@ mod tests {
         let order = |css: &str| texts(&render("<div><b>over</b><i>shade</i></div>", &format!("div {{ {css} }} b {{ z-index: 1 }} i {{ position: absolute; inset: 0 }}"), 300.0)).into_iter().map(|(text, ..)| text).collect::<Vec<_>>();
         assert_eq!(order("position: relative; display: flex"), ["shade", "over"]);
         assert_eq!(order("position: relative"), ["over", "shade"]);
+    }
+
+    #[test]
+    fn layers_are_ordered_over_the_whole_stacking_context() {
+        let order = |html: &str, css: &str| texts(&render(html, &format!("body {{ margin: 0 }} {css}"), 300.0)).into_iter().map(|(text, ..)| text).collect::<Vec<_>>().join(" ");
+        let menu = "<nav><div><b>menu</b></div></nav><main>page</main>";
+        assert_eq!(order(menu, "div { position: relative; z-index: 9 }"), "page menu", "a level reaches out of its parent");
+        assert_eq!(order(menu, "div { position: relative } b { position: absolute }"), "page menu");
+        assert_eq!(order(menu, "nav { opacity: 0.5 } div { position: relative; z-index: 9 } main { position: relative; z-index: 1 }"), "menu page", "but not out of its context");
+        assert_eq!(order(menu, "nav { background: #fff } div { position: relative; z-index: -1 } main { position: relative; z-index: -2 }"), "page menu");
+        let hero = "<div><i>shade</i><b>title</b></div>";
+        assert_eq!(order(hero, "i { position: absolute; inset: 0 } b { position: relative; display: block }"), "shade title", "equal levels go by the document");
+        assert_eq!(order("<div><b>title</b><i>shade</i></div>", "i { position: absolute; inset: 0 } b { position: relative; display: block }"), "title shade");
+    }
+
+    #[test]
+    fn a_layer_keeps_the_overflow_of_the_boxes_around_it() {
+        let items = render("<div><p><b>in</b></p></div>", "div { overflow: hidden; height: 20px } p { margin: 0 } b { position: relative; z-index: 3; display: block }", 300.0);
+        let at = items.iter().position(|item| matches!(item, DisplayItem::Text { content, .. } if content == "in")).unwrap();
+        let depth = |items: &[DisplayItem]| items.iter().map(|item| match item { DisplayItem::Clip { .. } => 1, DisplayItem::Unclip => -1, _ => 0 }).sum::<i32>();
+        assert_eq!((depth(&items[..at]), depth(&items)), (1, 0));
     }
 
     #[test]
