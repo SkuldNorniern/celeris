@@ -2401,7 +2401,7 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
         "thead" | "tbody" | "tfoot" => Display::TableGroup,
         "img" | "input" | "button" | "select" | "textarea" | "video" | "canvas" | "svg" | "iframe"
         | "progress" | "meter" | "embed" | "object" | "audio" => Display::InlineBlock,
-        "head" | "script" | "style" | "meta" | "link" | "title" | "template" | "noscript" | "base"
+        "head" | "script" | "style" | "meta" | "link" | "title" | "template" | "noscript" | "base" | "rp"
         | "datalist" | "param" | "source" | "track" | "option" | "optgroup" | "area" | "map" => Display::None,
         "col" | "colgroup" => Display::None,
         "dialog" if node.get_attribute("open").is_none() => Display::None,

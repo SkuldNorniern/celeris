@@ -206,6 +206,13 @@ pub fn layout(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpor
     layout_tree(root, cascade, measure, viewport, images, frames, scrolls)
 }
 
+/// What of `node` is laid out: all its children, but only the summary of a closed `<details>`.
+fn shown(node: &Node) -> impl Iterator<Item = &Node> {
+    let closed = node.is_element("details") && node.get_attribute("open").is_none();
+    let summary = if closed { node.children().iter().find(|child| child.is_element("summary")).map(Node::id) } else { None };
+    node.children().iter().filter(move |child| !closed || summary == Some(child.id()) || child.is_element(GENERATED_TAG))
+}
+
 /// The tag of a generated `::before` / `::after` box.
 pub const GENERATED_TAG: &str = "::pseudo";
 
@@ -1430,7 +1437,7 @@ impl<'a> Context<'a> {
     }
 
     fn inside_into<'n>(&self, node: &'n Node, style: &Style, above: Option<&Rc<Style>>, out: &mut Vec<(&'n Node, Option<Rc<Style>>)>) {
-        for child in node.children() {
+        for child in shown(node) {
             if matches!(child.node_type(), NodeType::Element { .. }) {
                 let own = self.style(child, above.map_or(style, Rc::as_ref));
                 if own.display == Display::Contents {
@@ -1474,7 +1481,7 @@ impl<'a> Context<'a> {
         let mut out = Vec::new();
         let styles = self.styles.borrow();
         fn walk<'n>(node: &'n Node, styles: &HashMap<usize, Rc<Style>>, fixed: bool, positioned_above: bool, out: &mut Vec<(&'n Node, Rc<Style>)>) {
-            for child in node.children() {
+            for child in shown(node) {
                 let Some(s) = styles.get(&child.id()) else { continue };
                 if s.display == Display::None {
                     continue;
@@ -1651,7 +1658,7 @@ impl<'a> Context<'a> {
     /// The children of a block's flow, each with the style it inherits from. An inline element that
     /// holds a float or a block gives its children instead: they lie in the block's own flow.
     fn flow_children<'n>(&self, node: &'n Node, style: Option<&Rc<Style>>, base: &Style, out: &mut Vec<(&'n Node, Option<Rc<Style>>)>) {
-        for child in node.children() {
+        for child in shown(node) {
             if matches!(child.node_type(), NodeType::Element { .. }) {
                 let own = self.style(child, style.map_or(base, Rc::as_ref));
                 if own.display == Display::Contents || self.holds_blocks(child, &own) {
