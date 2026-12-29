@@ -153,6 +153,33 @@ impl NetworkManager {
         Ok(fetched)
     }
 
+    /// Fetches a font for a page of `origin`. Another site's font needs that site's leave, and is
+    /// asked for without cookies.
+    pub async fn fetch_font(&self, url: &str, origin: &str) -> Result<Vec<u8>, NetworkError> {
+        let used = |response: http::Response| match response.status.code {
+            200..=299 => Ok(response.body),
+            code => Err(NetworkError::ParseError(format!("status {code}"))),
+        };
+        if url.starts_with("data:") || Uri::parse(url).is_ok_and(|url| url.origin() == origin) {
+            return used(self.fetch(url).await?);
+        }
+        let allowed = |response: &http::Response| response.headers.get("access-control-allow-origin").is_some_and(|allowed| matches!(allowed.trim(), "*") || allowed.trim() == origin);
+        let kept = self.cache.lock().await.get(url);
+        if let Some(hit) = kept.filter(|hit| allowed(hit)) {
+            return used(hit);
+        }
+        let mut request = OutgoingRequest { credentials: false, ..OutgoingRequest::get(url) };
+        request.headers = vec![("Origin".to_string(), origin.to_string())];
+        let (response, _, redirected) = self.fetch_hops(&request).await?;
+        if !allowed(&response) {
+            return Err(NetworkError::ParseError("its site does not allow other sites to use it".to_string()));
+        }
+        if !redirected {
+            self.cache.lock().await.insert(url, &response);
+        }
+        used(response)
+    }
+
     async fn fetch_with(&self, url: &str, headers: Vec<(String, String)>) -> Result<Fetched, NetworkError> {
         let direct = |response| Fetched { response, url: url.to_string(), redirected: false };
         if let Some(response) = data_response(url) {

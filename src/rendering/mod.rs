@@ -37,6 +37,15 @@ pub trait TextMeasure: Send + Sync {
     fn font_line(&self, style: &TextStyle) -> FontLine {
         FontLine::estimated(style.size)
     }
+
+    /// Takes a font a page brought, a whole TrueType or OpenType file, to measure and draw the
+    /// family `name` with from now on. The style's families then hold that name, and
+    /// [`crate::fonts::pieces`] tells what to draw in it. Called on another thread than the
+    /// page's. Without an answer of `true` the page's text stays in the embedder's fonts.
+    fn add_font(&self, name: &str, data: Vec<u8>) -> bool {
+        let _ = (name, data);
+        false
+    }
 }
 
 /// How far a font reaches above and below the baseline, and how high its lines are when the page
@@ -544,6 +553,7 @@ pub struct LayoutService {
     pub image_changes: std::cell::RefCell<Vec<(usize, String)>>,
     pub frames: std::cell::RefCell<flow::Frames>,
     measure: std::cell::RefCell<Arc<dyn TextMeasure>>,
+    pub(crate) fonts: std::rc::Rc<crate::fonts::PageFonts>,
     viewport: std::cell::Cell<(u32, u32)>,
     dirty: std::cell::Cell<bool>,
     current: std::cell::RefCell<Option<DisplayList>>,
@@ -721,6 +731,7 @@ impl LayoutService {
             images: std::cell::RefCell::new(images),
             frames: std::cell::RefCell::new(frames),
             measure: std::cell::RefCell::new(measure),
+            fonts: Default::default(),
             viewport: std::cell::Cell::new(viewport),
             dirty: std::cell::Cell::new(true),
             current: std::cell::RefCell::new(None),
@@ -1272,6 +1283,16 @@ impl LayoutService {
         self.mark_dirty();
     }
 
+    pub(crate) fn measure(&self) -> Arc<dyn TextMeasure> {
+        Arc::clone(&self.measure.borrow())
+    }
+
+    /// Lays all text out again: the page's fonts are others now.
+    pub(crate) fn fonts_changed(&self) {
+        *self.kept.borrow_mut() = flow::Kept::default();
+        self.mark_dirty();
+    }
+
     /// Lays the page out now and keeps the result for geometry reads.
     /// Sets the focused text field's caret. A change lays the page out again at the next read.
     pub fn set_field_caret(&self, caret: Option<(usize, usize)>) {
@@ -1289,7 +1310,11 @@ impl LayoutService {
         motion.begin(self.motion_now(), self.styles.borrow().keyframes(&self.media()));
         let mut view = flow::FieldView { caret: self.field_caret.get(), scrolls: self.field_scrolls.borrow().clone() };
         let mut kept = std::mem::take(&mut *self.kept.borrow_mut());
-        flow::with_motion(&mut motion, || flow::with_field_view(&mut view, || flow::with_kept(&mut kept, || self.relayout_now())));
+        self.refresh_sheets();
+        if self.fonts.set_rules(self.styles.borrow().font_faces(&self.media())) {
+            kept = flow::Kept::default();
+        }
+        crate::fonts::with_fonts(&self.fonts, || flow::with_motion(&mut motion, || flow::with_field_view(&mut view, || flow::with_kept(&mut kept, || self.relayout_now()))));
         motion.end();
         *self.motion.borrow_mut() = motion;
         self.motion_due.set(false);
@@ -1305,7 +1330,6 @@ impl LayoutService {
     }
 
     fn relayout_now(&self) {
-        self.refresh_sheets();
         let zoom = self.zoom.get();
         let (width, height) = self.viewport.get();
         let css_viewport = ((width as f32 / zoom).round() as u32, (height as f32 / zoom).round() as u32);

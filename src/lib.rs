@@ -2,6 +2,7 @@ mod brotli;
 mod css;
 mod stack;
 mod dom;
+pub mod fonts;
 mod forms;
 mod frames;
 mod locale;
@@ -319,6 +320,7 @@ struct Page {
     /// The page's address.
     url: String,
     images: images::Images,
+    fonts: fonts::FontLoads,
     /// The layout and the scroll offset the page's scripts were last told of.
     told: (u64, (f32, f32)),
 }
@@ -698,6 +700,8 @@ impl Browser {
             self.scan_images(false);
         }
         ran |= self.apply_images(false);
+        self.scan_fonts();
+        ran |= self.apply_fonts();
         ran |= self.scroll_with_drag();
         let mut repainted = Vec::new();
         if let Some(page) = self.page.as_mut() {
@@ -826,6 +830,44 @@ impl Browser {
             any = true;
         }
         any
+    }
+
+    /// Fetches the fonts the page's text needs and waits for them. Returns whether any arrived;
+    /// call [`Browser::reflow`] then. A live page needs no call, as with
+    /// [`Browser::load_images`].
+    pub async fn load_fonts(&mut self) -> bool {
+        let mut any = false;
+        // Text can need a second file once the first is in place, or failed.
+        for _ in 0..3 {
+            self.reflow();
+            self.scan_fonts();
+            let Some(page) = self.page.as_mut() else { break };
+            while page.fonts.wait().await {}
+            let more = page.layout.fonts.has_wanted();
+            if !page.fonts.apply(&page.layout.fonts, true) {
+                if more { continue } else { break }
+            }
+            page.layout.fonts_changed();
+            any = true;
+        }
+        any
+    }
+
+    fn scan_fonts(&mut self) {
+        let manager = std::sync::Arc::clone(&self.networking.manager);
+        if let Some(page) = self.page.as_mut().filter(|page| page.layout.fonts.has_wanted()) {
+            page.fonts.start(&page.layout.fonts, &page.base_url, &manager, &page.layout.measure());
+        }
+    }
+
+    /// Lays text out again in the fonts that arrived. Returns whether any did.
+    fn apply_fonts(&mut self) -> bool {
+        let Some(page) = self.page.as_mut() else { return false };
+        let changed = page.fonts.apply(&page.layout.fonts, false);
+        if changed {
+            page.layout.fonts_changed();
+        }
+        changed
     }
 
     /// Starts fetching the images the page shows that were not asked for yet.

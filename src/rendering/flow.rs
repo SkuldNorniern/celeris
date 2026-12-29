@@ -1065,6 +1065,7 @@ impl<'a> Context<'a> {
         if text.is_empty() {
             return 0.0;
         }
+        crate::fonts::note(text, style);
         let tracking = if style.tracking == 0.0 { 0.0 } else { style.tracking * text.chars().count() as f32 };
         profile::part(profile::WIDTHS, || self.measure.width_styled(text, style)) + tracking
     }

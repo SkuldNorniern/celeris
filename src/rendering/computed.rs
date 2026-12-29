@@ -882,7 +882,7 @@ impl Style {
 
     pub fn text_style(&self) -> super::TextStyle {
         super::TextStyle {
-            families: self.families.clone(),
+            families: crate::fonts::resolve(&self.families, self.weight, self.italic),
             size: self.font_size,
             weight: self.weight,
             line_height: self.line_px(),

@@ -88,6 +88,10 @@ impl TextMeasure for KeptWidths {
     fn font_line(&self, style: &TextStyle) -> FontLine {
         self.inner.font_line(style)
     }
+
+    fn add_font(&self, name: &str, data: Vec<u8>) -> bool {
+        self.inner.add_font(name, data)
+    }
 }
 
 #[cfg(test)]

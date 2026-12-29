@@ -24,9 +24,8 @@ pub enum AtRule {
         name: String,
         keyframes: Vec<Keyframe>,
     },
-    FontFace {
-        declarations: Vec<Declaration>,
-    },
+    /// `None` when the rule names no usable font.
+    FontFace(Option<crate::fonts::FontFaceRule>),
     Import {
         url: String,
     },

@@ -196,6 +196,7 @@ impl Browser {
             base_url: loading.base_url.clone(),
             url: loading.url.clone(),
             images: Default::default(),
+            fonts: Default::default(),
             told: (0, (0.0, 0.0)),
             requests: Vec::new(),
             layout: Rc::clone(&loading.layout),

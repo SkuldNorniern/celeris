@@ -202,6 +202,7 @@ struct RuleIndex {
     /// Each `@media` condition met, once, and whether it held.
     media: Vec<(String, bool)>,
     keyframes: Arc<HashMap<String, Keyframes>>,
+    font_faces: Arc<Vec<crate::fonts::FontFaceRule>>,
 }
 
 /// What an element is matched against: the index, the sheet's style rules by number, and the
@@ -524,6 +525,11 @@ fn walk_rules(rules: &mut dyn Iterator<Item = &Rule>, walk: &mut Walk<'_>, layer
                     all.insert(name.clone(), crate::rendering::animation::keyframes(keyframes));
                 }
             }
+            Rule::AtRule(super::AtRule::FontFace(Some(face))) => {
+                if let Some(all) = Arc::get_mut(&mut walk.index.font_faces) {
+                    all.push(face.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -748,6 +754,10 @@ impl StyleEngine {
     /// The `@keyframes` rules that apply for `media`, by name.
     pub(crate) fn keyframes(&self, media: &Media) -> Arc<HashMap<String, Keyframes>> {
         Arc::clone(&self.index(media).keyframes)
+    }
+
+    pub(crate) fn font_faces(&self, media: &Media) -> Arc<Vec<crate::fonts::FontFaceRule>> {
+        Arc::clone(&self.index(media).font_faces)
     }
 
     fn cascade_with(&self, root: &Node, media: &Media, parallel: bool, sizes: &HashMap<usize, ContainerBox>) -> Cascade {

@@ -682,11 +682,11 @@ impl CssParser {
         if !self.expect_char('{') {
             return None;
         }
-        let declarations = self.parse_declarations();
-        if !self.expect_char('}') {
-            return None;
-        }
-        Some(Rule::AtRule(super::AtRule::FontFace { declarations }))
+        let start = self.position;
+        self.skip_to_closing_brace();
+        let block = self.input.get(start..self.position)?;
+        let rule = crate::fonts::FontFaceRule::parse(block.strip_suffix('}').unwrap_or(block));
+        Some(Rule::AtRule(super::AtRule::FontFace(rule)))
     }
 
     fn parse_import_rule(&mut self) -> Option<Rule> {
