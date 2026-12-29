@@ -811,7 +811,7 @@ impl StyleEngine {
             for declaration in declarations {
                 order += 1;
                 let rank = (declaration.important, specificity, order);
-                let property = declaration.property.to_ascii_lowercase();
+                let property = property_name(&declaration.property);
                 if winners
                     .get(&property)
                     .is_none_or(|(previous, _)| rank >= *previous)
@@ -827,7 +827,7 @@ impl StyleEngine {
                     for declaration in declarations {
                         order += 1;
                         let rank = (declaration.important, (u32::MAX, 0, 0), order);
-                        let property = declaration.property.to_ascii_lowercase();
+                        let property = property_name(&declaration.property);
                         if winners
                             .get(&property)
                             .is_none_or(|(previous, _)| rank >= *previous)
@@ -878,10 +878,15 @@ type Rank = (bool, u32, (u32, u32, u32), usize);
 /// The winning declaration of each property, by its lowercase name.
 type Winners<'a> = HashMap<std::borrow::Cow<'a, str>, (Rank, &'a Declaration)>;
 
+/// The name a property goes by: custom ones keep their case.
+pub(crate) fn property_name(name: &str) -> String {
+    if name.starts_with("--") { name.to_string() } else { name.to_ascii_lowercase() }
+}
+
 fn keep<'a>(declaration: &'a Declaration, rank: Rank, winners: &mut Winners<'a>) {
     // Most property names are already lowercase: look them up without allocating a copy.
     let property: std::borrow::Cow<'a, str> = if declaration.property.bytes().any(|b| b.is_ascii_uppercase()) {
-        declaration.property.to_ascii_lowercase().into()
+        property_name(&declaration.property).into()
     } else {
         declaration.property.as_str().into()
     };

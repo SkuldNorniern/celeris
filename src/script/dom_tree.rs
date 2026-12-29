@@ -476,7 +476,7 @@ pub(super) fn serialize_children(node: &Node, out: &mut String) {
 }
 
 /// Parses markup into nodes, as setting `innerHTML` does.
-pub(super) fn parse_fragment(html: &str) -> Vec<Node> {
+pub(crate) fn parse_fragment(html: &str) -> Vec<Node> {
     let mut holder = Node::new(NodeType::Element {
         tag_name: "div".into(),
         attributes: Vec::new(),
@@ -545,7 +545,7 @@ pub(super) fn parse_inline_style(text: &str) -> Vec<(String, String)> {
     text.split(ends)
         .filter_map(|declaration| {
             let (name, value) = declaration.split_once(':')?;
-            let name = name.trim().to_ascii_lowercase();
+            let name = crate::css::style::property_name(name.trim());
             let value = value.trim();
             (!name.is_empty() && !value.is_empty()).then(|| (name, style_value(value)))
         })

@@ -2322,7 +2322,7 @@ impl DocumentHost {
                 Ok(Value::Undefined)
             }
             STYLE_SET_PROPERTY => {
-                let name = string_argument(args, 0)?.to_ascii_lowercase();
+                let name = crate::css::style::property_name(&string_argument(args, 0)?);
                 let mut value = args.get(1).map(string_value).transpose()?.unwrap_or_default();
                 let priority = args.get(2).map(string_value).transpose()?.unwrap_or_default();
                 if priority.eq_ignore_ascii_case("important") && !value.trim().is_empty() {
@@ -2342,12 +2342,12 @@ impl DocumentHost {
                 Ok(Value::String(JsStr::from(declarations.get(index).map(|(n, _)| n.clone()).unwrap_or_default())))
             }
             STYLE_PRIORITY => {
-                let name = string_argument(args, 0)?.to_ascii_lowercase();
+                let name = crate::css::style::property_name(&string_argument(args, 0)?);
                 let important = declarations.iter().any(|(n, v)| *n == name && plain(v).len() < v.len());
                 Ok(Value::String(JsStr::from(if important { "important" } else { "" }.to_string())))
             }
             STYLE_GET_PROPERTY | STYLE_REMOVE_PROPERTY => {
-                let name = string_argument(args, 0)?.to_ascii_lowercase();
+                let name = crate::css::style::property_name(&string_argument(args, 0)?);
                 let old = declarations.iter().find(|(n, _)| *n == name).map(|(_, v)| plain(v).to_string()).unwrap_or_default();
                 if binding == STYLE_REMOVE_PROPERTY {
                     declarations.retain(|(n, _)| *n != name);

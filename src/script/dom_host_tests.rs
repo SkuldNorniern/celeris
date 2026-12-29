@@ -183,6 +183,17 @@ fn a_template_set_again_gives_its_new_contents() {
 }
 
 #[test]
+fn custom_properties_keep_their_case() {
+    let (mut engine, _root, rx) = page("<html><body><p id='p' style='--Ab: 1; COLOR: red'></p></body></html>");
+    engine.run_script(r#"
+        var s = document.getElementById('p').style;
+        s.setProperty('--aB', '2'); s.setProperty('TOP', '1px');
+        console.log(s.cssText, s.getPropertyValue('--Ab'), s.getPropertyValue('--ab') === '', s.removeProperty('--aB'), s.getPropertyValue('--Ab'));
+    "#, "case.js").unwrap();
+    assert_eq!(logs(&rx), ["--Ab: 1; color: red; --aB: 2; top: 1px; 1 true 2 1"]);
+}
+
+#[test]
 fn scripts_build_and_edit_the_tree() {
     let (mut engine, root, rx) = page("<html><head><title>T</title></head><body><h1 id='h'>Old &amp; plain</h1><ul id='list'></ul><p class='a b'>x</p></body></html>");
     engine.run_script(r#"

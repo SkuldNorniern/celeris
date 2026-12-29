@@ -815,24 +815,29 @@
     var d = this.__rule.declarations[index];
     return d ? d[0] : '';
   };
+  // Custom properties keep their case.
+  function propertyName(name) {
+    name = String(name);
+    return name.slice(0, 2) === '--' ? name : name.toLowerCase();
+  }
   CSSStyleDeclaration.prototype.getPropertyValue = function (name) {
-    var wanted = String(name).toLowerCase();
+    var wanted = propertyName(name);
     for (var i = 0; i < this.__rule.declarations.length; i++) {
-      if (this.__rule.declarations[i][0].toLowerCase() === wanted) return this.__rule.declarations[i][1];
+      if (propertyName(this.__rule.declarations[i][0]) === wanted) return this.__rule.declarations[i][1];
     }
     return '';
   };
   CSSStyleDeclaration.prototype.setProperty = function (name, value) {
-    var wanted = String(name).toLowerCase();
-    var declarations = this.__rule.declarations.filter(function (d) { return d[0].toLowerCase() !== wanted; });
+    var wanted = propertyName(name);
+    var declarations = this.__rule.declarations.filter(function (d) { return propertyName(d[0]) !== wanted; });
     if (String(value) !== '') declarations.push([wanted, String(value)]);
     this.__rule.declarations = declarations;
     this.__sheet.__commit(this.__rule);
   };
   CSSStyleDeclaration.prototype.removeProperty = function (name) {
     var old = this.getPropertyValue(name);
-    var wanted = String(name).toLowerCase();
-    this.__rule.declarations = this.__rule.declarations.filter(function (d) { return d[0].toLowerCase() !== wanted; });
+    var wanted = propertyName(name);
+    this.__rule.declarations = this.__rule.declarations.filter(function (d) { return propertyName(d[0]) !== wanted; });
     this.__sheet.__commit(this.__rule);
     return old;
   };
