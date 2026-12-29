@@ -1624,6 +1624,24 @@ fn custom_elements_leave_and_join_in_step_with_the_tree() {
 }
 
 #[test]
+fn the_interfaces_are_functions_after_their_parents() {
+    let (mut engine, _root, rx) = fixture();
+    engine.run_script(r#"
+        var up = Object.getPrototypeOf, tag = document.createElement('div');
+        console.log(typeof NodeList, typeof Node, typeof HTMLDivElement, NodeList.name, Node.ELEMENT_NODE, HTMLDivElement.prototype.constructor === HTMLDivElement);
+        console.log(up(HTMLDivElement) === HTMLElement, up(HTMLElement) === Element, up(Element) === Node, up(Node) === EventTarget, up(HTMLVideoElement) === HTMLMediaElement);
+        console.log(tag instanceof HTMLDivElement, tag instanceof Node, tag instanceof EventTarget, tag instanceof NodeList, tag.childNodes instanceof NodeList);
+        try { new NodeList(); } catch (e) { console.log(e.message); }
+    "#, "interfaces.js").unwrap();
+    assert_eq!(rx.try_iter().map(|line| line.1).collect::<Vec<_>>(), [
+        "function function function NodeList 1 true",
+        "true true true true true",
+        "true true true false true",
+        "Illegal constructor",
+    ]);
+}
+
+#[test]
 fn node_lists_are_no_arrays() {
     let (mut engine, _root, rx) = fixture();
     engine.run_script(r#"

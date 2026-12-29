@@ -1767,6 +1767,11 @@
   }
   HTMLElement.prototype = htmlElementProto;
   htmlElementProto.constructor = HTMLElement;
+  Object.setPrototypeOf(HTMLElement, window.Element);
+  Object.getOwnPropertyNames(window).forEach(function (name) {
+    var type = Object.getOwnPropertyDescriptor(window, name).value;
+    if (typeof type === 'function' && Object.getPrototypeOf(type) === window.HTMLElement) Object.setPrototypeOf(type, HTMLElement);
+  });
   window.HTMLElement = HTMLElement;
 
   function isCustomName(name) {
@@ -2629,6 +2634,7 @@
     var EventTargetCtor = function EventTarget() { return Object.create(EventTargetCtor.prototype); };
     EventTargetCtor.prototype = host.prototype;
     host.prototype.constructor = EventTargetCtor;
+    Object.setPrototypeOf(window.Node, EventTargetCtor);
     window.EventTarget = EventTargetCtor;
   })();
   // `new Text('x')`, `new Comment('x')` and `new DocumentFragment()`.

@@ -2,6 +2,26 @@
 // live here as plain JavaScript; the host fires them by calling
 // __celeris_fire / __celeris_run_timer.
 (function () {
+  // The host's interfaces are plain objects; the page finds functions, each after its parent's.
+  (function () {
+    var made = [];
+    Object.getOwnPropertyNames(window).forEach(function (name) {
+      var host = Object.getOwnPropertyDescriptor(window, name).value;
+      var proto = host && typeof host === 'object' && Object.prototype.hasOwnProperty.call(host, 'prototype') && host.prototype;
+      if (!proto || proto.constructor !== host) return;
+      var type = function () { throw new TypeError('Illegal constructor'); };
+      type.prototype = proto;
+      Object.defineProperty(type, 'name', { value: name, configurable: true });
+      Object.keys(host).forEach(function (key) { if (key !== 'prototype' && key !== 'name') type[key] = host[key]; });
+      Object.defineProperty(proto, 'constructor', { value: type, writable: true, configurable: true });
+      window[name] = type;
+      made.push(type);
+    });
+    made.forEach(function (type) {
+      var parent = Object.getPrototypeOf(type.prototype);
+      if (parent && parent !== Object.prototype && typeof parent.constructor === 'function') Object.setPrototypeOf(type, parent.constructor);
+    });
+  })();
   // target -> { type: [entry] }
   var listeners = new WeakMap();
   // Pending timers by id, and in two orders: the earliest due, and the shortest delay. A timer that
