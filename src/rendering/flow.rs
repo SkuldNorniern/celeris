@@ -11,6 +11,8 @@
 //! boxes) use max-content and min-content widths, measured by laying the
 //! subtree out in measuring mode; both are cached per element.
 
+mod reuse;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -75,6 +77,7 @@ pub struct Kept {
     around: (u32, u32, bool),
     rem: u32,
     styles: HashMap<usize, KeptStyle>,
+    boxes: reuse::KeptBoxes,
 }
 
 struct KeptStyle {
@@ -201,9 +204,15 @@ pub fn layout(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpor
     if cascade.keys().any(|key| is_pseudo_key(*key)) {
         let mut styled = cascade.clone();
         let tree = profile::part(profile::GENERATED, || with_generated_content(root, cascade, &mut styled, &mut Counters::default()));
-        return layout_tree(&tree, &styled, measure, viewport, images, frames, scrolls);
+        let lay = || layout_tree(&tree, &styled, measure, viewport, images, frames, scrolls);
+        let list = lay();
+        reuse::check(&list, lay);
+        return list;
     }
-    layout_tree(root, cascade, measure, viewport, images, frames, scrolls)
+    let lay = || layout_tree(root, cascade, measure, viewport, images, frames, scrolls);
+    let list = lay();
+    reuse::check(&list, lay);
+    list
 }
 
 /// What of `node` is laid out: all its children, but only the summary of a closed `<details>`.
@@ -365,6 +374,8 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         item_number: Cell::new(None),
         indent: Cell::new(0.0),
         lead: RefCell::new(None),
+        prints: RefCell::new(HashMap::new()),
+        pictures: Cell::new(None),
     };
     let mut initial = Style::initial();
     initial.font_line = measure.font_line(&initial.text_style());
@@ -413,6 +424,7 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
         _ => None,
     };
     context.canvas.set(pictures.as_ref().map(|(id, _)| *id));
+    profile::part(profile::PRINTS, || context.take_prints(node, &parent));
     let laid = profile::part(profile::PLACE, || context.layout_box(node, &style, viewport.width, viewport.width, Sizing::fill(), false));
     // The root's background, or else the body's, covers the whole canvas.
     let canvas = style.background.or_else(|| {
@@ -443,6 +455,7 @@ fn layout_tree(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpo
             waiting.extend(inner);
         }
     }
+    context.drop_old_boxes();
     profile::part(profile::PAINT, || super::stacking::paint(root, &frag, &mut list));
     if canvas.is_some() || pictures.is_some() {
         // Content can overflow a root sized to the viewport (`height: 100%`).
@@ -513,6 +526,10 @@ struct Context<'a> {
     /// The indent of the next first line, and the inside marker that goes before its text.
     indent: Cell<f32>,
     lead: RefCell<Option<(String, Rc<Style>)>>,
+    /// What the boxes worth keeping are made of, by element.
+    prints: RefCell<HashMap<usize, u64>>,
+    /// A hash of the loaded pictures.
+    pictures: Cell<Option<u64>>,
 }
 
 /// A placed float's margin box.
@@ -919,8 +936,15 @@ impl<'a> Context<'a> {
         if let Some(style) = self.styles.borrow().get(&node.id()) {
             return Rc::clone(style);
         }
+        self.style_hashed(node, parent, attribute_hash(node))
+    }
+
+    /// [`Context::style`] of an element whose attributes hash to `attributes`.
+    fn style_hashed(&self, node: &Node, parent: &Style, attributes: u64) -> Rc<Style> {
+        if let Some(style) = self.styles.borrow().get(&node.id()) {
+            return Rc::clone(style);
+        }
         let list = self.cascade.get(&node.id());
-        let attributes = attribute_hash(node);
         if let Some(style) = KEPT.with(|kept| kept.borrow().styles.get(&node.id()).filter(|kept| kept.fits(list, attributes, parent.stamp)).map(|kept| Rc::clone(&kept.style))) {
             let style = MOTION.with(|motion| motion.borrow_mut().show(node.id(), style, parent, self.viewport));
             self.styles.borrow_mut().insert(node.id(), Rc::clone(&style));
@@ -1107,7 +1131,7 @@ impl<'a> Context<'a> {
 
     /// Lays out an element box. `cb` is the containing block width (for
     /// percentages), `avail` the room for the margin box.
-    fn layout_box(&self, node: &Node, style: &Style, cb: f32, avail: f32, sizing: Sizing, in_line: bool) -> Laid {
+    fn layout_new_box(&self, node: &Node, style: &Style, cb: f32, avail: f32, sizing: Sizing, in_line: bool) -> Laid {
         if profile::enabled() {
             profile::record(profile::BOXES, std::time::Duration::ZERO);
         }

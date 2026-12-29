@@ -32,6 +32,8 @@ pub const PAINT: u32 = u32::MAX - 16;
 pub const AFTER: u32 = u32::MAX - 17;
 /// The rules sorted by what they can match, within the cascade.
 pub const INDEX: u32 = u32::MAX - 19;
+/// What each element's box is made of, before the boxes are placed.
+pub const PRINTS: u32 = u32::MAX - 20;
 /// Animation and transition events looked for after a layout.
 pub const MOTION: u32 = u32::MAX - 18;
 
@@ -124,6 +126,7 @@ pub fn label(key: u32) -> String {
         PAINT => "layout: display list".to_string(),
         AFTER => "layout: indexes".to_string(),
         INDEX => "cascade: rule index".to_string(),
+        PRINTS => "layout: prints".to_string(),
         MOTION => "motion events".to_string(),
         key if key >= 10_000 => format!("web host op +{}", key - 10_000),
         key => format!("dom binding {key}"),
