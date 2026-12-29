@@ -233,3 +233,52 @@ async fn text_moves_to_a_web_font_once_it_loads() {
     assert_eq!(embedder.0.lock().unwrap().len(), 1, "one file, unpacked once, and none that no text needs");
     assert!(!browser.load_fonts().await);
 }
+
+#[tokio::test]
+async fn scripts_make_load_and_wait_for_fonts() {
+    let site = serve().await;
+    let mut browser = crate::Browser::new(crate::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+    browser.set_text_measure(Arc::new(Embedder(Mutex::default())));
+    let page = "<style>@font-face { font-family: 'Sheet Font'; src: url(sheet.woff2); font-weight: 100 900 }</style><p id=p style='font: 10px Mine'><span>AB</span></p>";
+    browser.load_html(page, &format!("{site}/page")).await.unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    browser.set_console_log_sender(tx);
+    let script = "
+        var set = document.fonts, width = function () { return document.querySelector('span').getBoundingClientRect().width; };
+        var sheet = Array.from(set)[0], say = function (text) { console.log(text); };
+        say(['size', set.size, sheet.family, sheet.weight, sheet.status, set.check('10px \"Sheet Font\"'), set.check('10px Nowhere'), set.status].join());
+        set.addEventListener('loadingdone', function (event) { say('done ' + event.fontfaces.length); });
+        set.ready.then(function (same) { say('ready ' + (same === set)); });
+        set.load('italic bold 12px/2 \"Sheet Font\", Arial', 'A').then(function (faces) { say('sheet ' + faces.length + faces[0].status + (faces[0] === sheet)); });
+        var mine = new FontFace('Mine', 'url(mine.woff2)', { style: 'normal' });
+        say('mine ' + mine.status + set.has(mine) + width());
+        mine.load().then(function (face) {
+            say('loaded ' + (face === mine) + width());
+            set.add(mine);
+            say('added ' + set.has(mine) + set.size + width());
+            var pen = document.createElement('canvas').getContext('2d');
+            pen.font = '10px Mine';
+            say('canvas ' + pen.measureText('AB').width);
+            set.delete(mine);
+            say('gone ' + set.size + width());
+        });
+        new FontFace('Lost', 'url(lost.ttf)').load().catch(function (error) { say('lost ' + error.name); });
+        new FontFace('Bad', 'nothing').loaded.catch(function (error) { say('bad ' + error.name); });
+        new FontFace('Bytes', new Uint8Array([1, 2, 3])).loaded.catch(function (error) { say('bytes ' + error.name); });
+        try { set.load('nonsense').catch(function (error) { say('font ' + error.name); }); } catch (e) { say('thrown'); }
+        try { set.add(sheet); } catch (error) { say('sheet ' + error.name); }";
+    browser.evaluate_script(script, "test").unwrap();
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        browser.pump();
+    }
+    let mut said: Vec<String> = rx.try_iter().map(|(_, text)| text).collect();
+    assert_eq!(said.remove(0), "size,1,Sheet Font,100 900,unloaded,false,true,loaded");
+    for line in [
+        "mine unloadedfalse20", "ready true", "sheet 1loadedtrue", "loaded true20", "added true260", "canvas 60", "gone 120", "lost NetworkError", "bad SyntaxError",
+        "bytes NetworkError", "font SyntaxError", "sheet InvalidModificationError",
+    ] {
+        assert!(said.iter().any(|said| said == line), "no {line:?} in {said:#?}");
+    }
+    assert!(said.iter().any(|line| line.starts_with("done ")), "{said:#?}");
+}

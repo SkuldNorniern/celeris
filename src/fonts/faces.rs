@@ -19,6 +19,8 @@ const BATCH: Duration = Duration::from_millis(60);
 pub(crate) enum Source {
     Local(String),
     Url(String),
+    /// A script's own bytes.
+    Data(Arc<[u8]>),
 }
 
 /// One `@font-face` rule.
@@ -31,12 +33,14 @@ pub(crate) struct FontFaceRule {
     pub weight: (u16, u16),
     pub italic: bool,
     pub ranges: Vec<(u32, u32)>,
+    /// Everything but the files as written, for scripts.
+    written: Vec<(String, String)>,
 }
 
 impl FontFaceRule {
     /// Reads what stands between the braces of the rule.
     pub(crate) fn parse(block: &str) -> Option<FontFaceRule> {
-        let mut rule = FontFaceRule { family: String::new(), sources: Vec::new(), weight: (400, 400), italic: false, ranges: Vec::new() };
+        let mut rule = FontFaceRule { family: String::new(), sources: Vec::new(), weight: (400, 400), italic: false, ranges: Vec::new(), written: Vec::new() };
         for part in split(block, ';') {
             let Some((name, value)) = part.split_once(':') else { continue };
             rule.set(name.trim(), value.trim());
@@ -45,8 +49,14 @@ impl FontFaceRule {
     }
 
     /// Takes one descriptor. A bad one is left out.
-    pub(crate) fn set(&mut self, name: &str, value: &str) {
-        match name.to_ascii_lowercase().as_str() {
+    fn set(&mut self, name: &str, value: &str) {
+        let name = name.to_ascii_lowercase();
+        if name != "src" {
+            let value = if name == "font-family" { unquoted(value) } else { value.to_string() };
+            self.written.retain(|(known, _)| *known != name);
+            self.written.push((name.clone(), value));
+        }
+        match name.as_str() {
             "font-family" => self.family = unquoted(value).to_lowercase(),
             "src" => {
                 let sources = sources(value);
@@ -72,6 +82,11 @@ impl FontFaceRule {
             "unicode-range" => self.ranges = value.split(',').filter_map(|range| unicode_range(range.trim())).collect(),
             _ => {}
         }
+    }
+
+    /// Whether some character of the text is one the face is for.
+    fn draws_some(&self, text: &str) -> bool {
+        self.ranges.is_empty() || text.chars().any(|c| self.ranges.iter().any(|&(first, last)| (first..=last).contains(&(c as u32))))
     }
 
     fn look(&self) -> Look {
@@ -133,6 +148,11 @@ fn unquoted(text: &str) -> String {
     }
 }
 
+/// The names in a `font-family` value.
+pub(crate) fn family_list(value: &str) -> Vec<String> {
+    split(value, ',').into_iter().map(unquoted).filter(|name| !name.is_empty()).collect()
+}
+
 /// The files and system fonts a `src` names that can be used, in order.
 fn sources(value: &str) -> Vec<Source> {
     split(value, ',')
@@ -192,6 +212,10 @@ enum State {
 }
 
 struct Face {
+    id: u32,
+    /// Made by a script, which decides whether the page uses it.
+    scripted: bool,
+    used: bool,
     rule: FontFaceRule,
     /// The source in use, of those that are files.
     source: usize,
@@ -199,8 +223,17 @@ struct Face {
 }
 
 impl Face {
-    fn url(&self) -> Option<&str> {
-        self.rule.sources.iter().filter_map(|source| if let Source::Url(url) = source { Some(url.as_str()) } else { None }).nth(self.source)
+    fn file(&self) -> Option<&Source> {
+        self.rule.sources.iter().filter(|source| !matches!(source, Source::Local(_))).nth(self.source)
+    }
+
+    /// Asks for the file, or gives up when there is none. Whether it was not asked for before.
+    fn want(&mut self) -> bool {
+        let unused = matches!(self.state, State::Unused);
+        if unused {
+            self.state = if self.file().is_some() { State::Wanted } else { State::Failed };
+        }
+        unused
     }
 
     /// The system font to use, once no file is left to try.
@@ -221,6 +254,9 @@ pub(crate) struct PageFonts {
     /// Some face is not loaded, so text has to be looked at.
     open: Cell<bool>,
     wanted: Cell<bool>,
+    next_id: Cell<u32>,
+    /// Something a script may wait for has happened.
+    news: Cell<bool>,
 }
 
 impl PageFonts {
@@ -232,11 +268,12 @@ impl PageFonts {
         let mut before = std::mem::take(&mut *self.faces.borrow_mut());
         *self.faces.borrow_mut() = rules
             .iter()
-            .map(|rule| match before.iter().position(|face| face.rule == *rule) {
+            .map(|rule| match before.iter().position(|face| !face.scripted && face.rule == *rule) {
                 Some(at) => before.swap_remove(at),
-                None => Face { rule: rule.clone(), source: 0, state: State::Unused },
+                None => Face { id: self.new_id(), scripted: false, used: true, rule: rule.clone(), source: 0, state: State::Unused },
             })
             .collect();
+        self.faces.borrow_mut().extend(before.into_iter().filter(|face| face.scripted));
         *self.rules.borrow_mut() = rules;
         self.changed();
         true
@@ -247,8 +284,76 @@ impl PageFonts {
         self.open.set(self.faces.borrow().iter().any(|face| matches!(face.state, State::Unused)));
     }
 
+    fn new_id(&self) -> u32 {
+        self.next_id.set(self.next_id.get() + 1);
+        self.next_id.get()
+    }
+
     pub(crate) fn has_wanted(&self) -> bool {
         self.wanted.get()
+    }
+
+    /// Whether something changed that scripts can see, once.
+    pub(crate) fn take_news(&self) -> bool {
+        self.news.replace(false)
+    }
+
+    pub(crate) fn is_loading(&self) -> bool {
+        self.faces.borrow().iter().any(|face| matches!(face.state, State::Wanted | State::Loading))
+    }
+
+    /// Makes a face for a script, from a rule's text and maybe the font itself. Its number, or 0
+    /// when it names no font.
+    pub(crate) fn add(&self, block: &str, data: Option<Vec<u8>>) -> u32 {
+        let rule = match data {
+            Some(data) => FontFaceRule::parse(&format!("{block};src:local(x)")).map(|rule| FontFaceRule { sources: vec![Source::Data(data.into())], ..rule }),
+            None => FontFaceRule::parse(block),
+        };
+        let Some(rule) = rule else { return 0 };
+        let id = self.new_id();
+        self.faces.borrow_mut().push(Face { id, scripted: true, used: false, rule, source: 0, state: State::Unused });
+        id
+    }
+
+    /// Puts a script's face in use or out of it. Whether text may look different.
+    pub(crate) fn attach(&self, id: u32, used: bool) -> bool {
+        let changed = self.faces.borrow_mut().iter_mut().find(|face| face.id == id && face.scripted).is_some_and(|face| std::mem::replace(&mut face.used, used) != used);
+        if changed {
+            self.changed();
+        }
+        changed
+    }
+
+    /// Loads a face whether text needs it or not.
+    pub(crate) fn need(&self, id: u32) {
+        if self.faces.borrow_mut().iter_mut().find(|face| face.id == id).is_some_and(Face::want) {
+            self.wanted.set(true);
+        }
+    }
+
+    /// Every face: its number, what its rule says, its state and whether the page uses it.
+    pub(crate) fn json(&self) -> String {
+        let quoted = crate::indexed_db::json_string;
+        let row = |face: &Face| {
+            let written: Vec<String> = face.rule.written.iter().map(|(name, value)| format!("[{},{}]", quoted(name), quoted(value))).collect();
+            let state = match face.state {
+                State::Unused => "unloaded",
+                State::Wanted | State::Loading => "loading",
+                State::Ready(_) => "loaded",
+                // The system font it names is there.
+                State::Failed if face.source == 0 && face.local().is_some() => "loaded",
+                State::Failed => "error",
+            };
+            format!("[{},[{}],\"{state}\",{}]", face.id, written.join(","), face.used)
+        };
+        format!("[{}]", self.faces.borrow().iter().map(row).collect::<Vec<_>>().join(","))
+    }
+
+    /// The numbers of the faces a text in such a font needs.
+    pub(crate) fn matching(&self, families: &str, weight: u16, italic: bool, text: &str) -> String {
+        let faces = self.faces.borrow();
+        let near = family_list(families).into_iter().flat_map(|family| nearest(&faces, &family, weight, italic).unwrap_or_default());
+        near.filter(|&at| faces[at].rule.draws_some(text)).map(|at| faces[at].id.to_string()).collect::<Vec<_>>().join(",")
     }
 
     fn resolve(&self, families: &Arc<[String]>, weight: u16, italic: bool) -> Arc<[String]> {
@@ -262,15 +367,13 @@ impl PageFonts {
         }
         let mut out = Vec::new();
         for family in families.iter() {
-            let name = family.trim().to_lowercase();
-            let own = || faces.iter().enumerate().filter(|(_, face)| face.rule.family == name);
-            let Some(style) = own().map(|(_, face)| face.rule.italic).max_by_key(|own| *own == italic) else {
+            let Some(near) = nearest(&faces, family, weight, italic) else {
                 out.push(family.clone());
                 continue;
             };
-            let near = own().filter(|(_, face)| face.rule.italic == style).map(|(_, face)| face.rule.distance(weight)).min();
             // Several faces of one weight share the characters among them; later rules go first.
-            for (at, face) in own().filter(|(_, face)| face.rule.italic == style && Some(face.rule.distance(weight)) == near).collect::<Vec<_>>().into_iter().rev() {
+            for at in near.into_iter().rev() {
+                let face = &faces[at];
                 match &face.state {
                     State::Ready(font) => out.push(font.name.clone()),
                     State::Failed => out.extend(face.local().map(str::to_string)),
@@ -289,19 +392,21 @@ impl PageFonts {
             let Some(at) = family.strip_prefix(PREFIX).and_then(|rest| rest.strip_prefix('?')).and_then(|at| at.parse::<usize>().ok()) else { continue };
             let mut faces = self.faces.borrow_mut();
             let Some(face) = faces.get_mut(at).filter(|face| matches!(face.state, State::Unused)) else { continue };
-            let ranges = &face.rule.ranges;
-            let needed = |c: char| if ranges.is_empty() { !c.is_whitespace() } else { ranges.iter().any(|&(first, last)| (first..=last).contains(&(c as u32))) };
-            if !text.chars().any(needed) {
-                continue;
-            }
-            if face.url().is_some() {
-                face.state = State::Wanted;
+            if !text.trim().is_empty() && face.rule.draws_some(text) && face.want() {
                 self.wanted.set(true);
-            } else {
-                face.state = State::Failed;
             }
         }
     }
+}
+
+/// The faces of a family nearest a style, or `None` when the page has no such family.
+fn nearest(faces: &[Face], family: &str, weight: u16, italic: bool) -> Option<Vec<usize>> {
+    let name = family.trim().to_lowercase();
+    let own: Vec<(usize, &FontFaceRule)> = faces.iter().enumerate().filter(|(_, face)| face.used && face.rule.family == name).map(|(at, face)| (at, &face.rule)).collect();
+    let style = own.iter().map(|(_, rule)| rule.italic).max_by_key(|own| *own == italic)?;
+    let own = || own.iter().filter(|(_, rule)| rule.italic == style);
+    let least = own().map(|(_, rule)| rule.distance(weight)).min()?;
+    Some(own().filter(|(_, rule)| rule.distance(weight) == least).map(|(at, _)| *at).collect())
 }
 
 thread_local! {
@@ -362,22 +467,22 @@ impl FontLoads {
     pub(crate) fn start(&mut self, fonts: &PageFonts, base: &str, manager: &Arc<NetworkManager>, measure: &Arc<dyn TextMeasure>) {
         fonts.wanted.set(false);
         let base = Uri::parse(base).ok();
-        let mut files: Vec<(String, Vec<FontFaceRule>)> = Vec::new();
+        let mut files: Vec<(Source, Vec<FontFaceRule>)> = Vec::new();
+        fonts.news.set(true);
         for face in fonts.faces.borrow_mut().iter_mut().filter(|face| matches!(face.state, State::Wanted)) {
             face.state = State::Loading;
-            let url = match face.url() {
-                Some(url) if url.starts_with("data:") => Some(url.to_string()),
-                Some(url) => base.as_ref().and_then(|base| base.resolve_reference(url).ok()),
-                None => None,
+            let file = match face.file() {
+                Some(Source::Url(url)) if !url.starts_with("data:") => base.as_ref().and_then(|base| base.resolve_reference(url).ok()).map(Source::Url),
+                file => file.cloned(),
             };
-            match (files.iter_mut().find(|(known, _)| url.as_ref() == Some(known)), url) {
+            match (files.iter_mut().find(|(known, _)| file.as_ref() == Some(known)), file) {
                 (Some((_, rules)), _) => rules.push(face.rule.clone()),
-                (None, Some(url)) => files.push((url, vec![face.rule.clone()])),
+                (None, Some(file)) => files.push((file, vec![face.rule.clone()])),
                 (None, None) => self.arrived.push((face.rule.clone(), None)),
             }
         }
         let origin = base.map(|base| base.origin()).unwrap_or_default();
-        for (url, rules) in files {
+        for (file, rules) in files {
             self.outstanding += 1;
             let Ok(runtime) = tokio::runtime::Handle::try_current() else {
                 let _ = self.tx.send(rules.into_iter().map(|rule| (rule, None)).collect());
@@ -386,12 +491,16 @@ impl FontLoads {
             let (tx, gate, manager, measure, origin) = (self.tx.clone(), Arc::clone(&self.gate), Arc::clone(manager), Arc::clone(measure), origin.clone());
             runtime.spawn(async move {
                 let _turn = gate.acquire().await;
-                let data = match manager.fetch_font(&url, &origin).await {
-                    Ok(data) => Some(data),
-                    Err(e) => {
-                        log::warn!(target: "browser", "Font {} not used: {e}", shown(&url));
-                        None
-                    }
+                let url = if let Source::Url(url) = &file { url.clone() } else { "of a script".to_string() };
+                let data: Option<Arc<[u8]>> = match file {
+                    Source::Data(data) => Some(data),
+                    _ => match manager.fetch_font(&url, &origin).await {
+                        Ok(data) => Some(data.into()),
+                        Err(e) => {
+                            log::warn!(target: "browser", "Font {} not used: {e}", shown(&url));
+                            None
+                        }
+                    },
                 };
                 let unpacked = tokio::task::spawn_blocking(move || {
                     let unpack = |rule: FontFaceRule| {
@@ -434,13 +543,14 @@ impl FontLoads {
         }
         self.applied = Instant::now();
         let mut changed = false;
+        fonts.news.set(true);
         for (rule, font) in self.arrived.drain(..) {
             for face in fonts.faces.borrow_mut().iter_mut().filter(|face| matches!(face.state, State::Loading) && face.rule == rule) {
                 face.state = match &font {
                     Some(font) => State::Ready(Arc::clone(font)),
                     None => {
                         face.source += 1;
-                        if face.url().is_some() {
+                        if face.file().is_some() {
                             fonts.wanted.set(true);
                             State::Wanted
                         } else {
@@ -448,10 +558,12 @@ impl FontLoads {
                         }
                     }
                 };
-                changed |= matches!(face.state, State::Ready(_)) || (matches!(face.state, State::Failed) && face.local().is_some());
+                changed |= face.used && (matches!(face.state, State::Ready(_)) || (matches!(face.state, State::Failed) && face.local().is_some()));
             }
         }
-        fonts.changed();
+        if changed {
+            fonts.changed();
+        }
         changed
     }
 }

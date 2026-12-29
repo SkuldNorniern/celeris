@@ -145,6 +145,8 @@ const SET_FORM_VALUE: u32 = 7064;
 /// `element.__celerisSetStates(text)`: a custom element's states, one on each line.
 const SET_STATES: u32 = 7065;
 const INNER_TEXT_GET: u32 = 7066;
+/// `document.__celerisFonts(what, ...)`, for fonts_prelude.js.
+const FONTS: u32 = 7067;
 /// `document.__celerisSetAdoptedCss(text, root)`: adds the rules of CSS text to the page or to a shadow root.
 const SET_ADOPTED_CSS: u32 = 7003;
 /// `document.__celerisParseCss(text)`: the rules of CSS text as JSON, for the CSSOM.
@@ -638,6 +640,7 @@ impl DocumentHost {
             (CUSTOMS, "__celerisCustoms", 1),
             (SET_STATE, "__celerisSetState", 4),
             (ATTR_VERSION, "__celerisAttrVersion", 0),
+            (FONTS, "__celerisFonts", 6),
             (EDIT_SHEET, "__celerisEditSheet", 4),
             (TREE_VERSION, "__celerisTreeVersion", 0),
             (PARSE_DOCUMENT, "__celerisParseDocument", 2),
@@ -1194,6 +1197,46 @@ impl DocumentHost {
                     _ => SheetEdit::Replace(number(2), &text),
                 };
                 Ok(Value::Bool(self.layout.as_ref().is_some_and(|layout| layout.edit_sheet(owner, edit))))
+            }
+            FONTS => {
+                let Some(layout) = &self.layout else { return Ok(Value::Undefined) };
+                let number = |index: usize| match args.get(index) {
+                    Some(Value::Int(n)) => *n as f32,
+                    Some(Value::Number(n)) => *n as f32,
+                    _ => 0.0,
+                };
+                let flag = |index: usize| matches!(args.get(index), Some(Value::Bool(true)));
+                let text = |out: String| Ok(Value::String(JsStr::from(out)));
+                let fonts = &layout.fonts;
+                match string_argument(args, 0)?.as_str() {
+                    "list" => {
+                        layout.sync_fonts();
+                        text(fonts.json())
+                    }
+                    "busy" => {
+                        layout.ensure_layout();
+                        Ok(Value::Bool(fonts.is_loading()))
+                    }
+                    "add" => {
+                        let data = super::web_host::bytes_of(args.get(2), heap);
+                        Ok(Value::Int(fonts.add(&string_argument(args, 1)?, data) as i32))
+                    }
+                    "need" => {
+                        fonts.need(number(1) as u32);
+                        Ok(Value::Undefined)
+                    }
+                    "attach" => {
+                        if fonts.attach(number(1) as u32, flag(2)) {
+                            layout.fonts_changed();
+                        }
+                        Ok(Value::Undefined)
+                    }
+                    "match" => text(fonts.matching(&string_argument(args, 1)?, number(2) as u16, flag(3), &string_argument(args, 4)?)),
+                    _ => {
+                        let (width, line) = layout.measure_text(&string_argument(args, 1)?, number(2), number(3) as u16, flag(4), &string_argument(args, 5)?);
+                        text(format!("{width},{},{}", line.ascent, line.descent))
+                    }
+                }
             }
             ATTR_VERSION => Ok(Value::Number(self.attr_version.get() as f64)),
             SET_STATE => {

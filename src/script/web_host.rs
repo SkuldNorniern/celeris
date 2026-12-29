@@ -200,7 +200,7 @@ fn type_error(message: &str) -> Value {
 }
 
 /// The bytes behind a typed array, `DataView` or `ArrayBuffer`.
-fn bytes_of(value: Option<&Value>, heap: &Heap) -> Option<Vec<u8>> {
+pub(super) fn bytes_of(value: Option<&Value>, heap: &Heap) -> Option<Vec<u8>> {
     let Some(Value::Object(id)) = value else { return None };
     if let Some(view) = heap.typed_view(*id) {
         let start = view.offset;

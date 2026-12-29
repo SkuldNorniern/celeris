@@ -8,7 +8,7 @@ mod faces;
 mod sfnt;
 mod woff;
 
-pub(crate) use faces::{FontFaceRule, FontLoads, PageFonts, note, resolve, with_fonts};
+pub(crate) use faces::{FontFaceRule, FontLoads, PageFonts, family_list, note, resolve, with_fonts};
 
 use std::borrow::Cow;
 use std::collections::HashMap;

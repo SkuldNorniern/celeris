@@ -402,6 +402,7 @@ mod liora_engine {
     /// Element geometry, the scroll and resize events, and the observers that follow the layout.
     const MOTION_PRELUDE: &str = include_str!("script/motion_prelude.js");
     const PLATFORM_PRELUDE: &str = include_str!("script/platform_prelude.js");
+    const FONTS_PRELUDE: &str = include_str!("script/fonts_prelude.js");
     const MEDIA_PRELUDE: &str = include_str!("script/media_prelude.js");
     const LAYOUT_PRELUDE: &str = include_str!("script/layout_prelude.js");
     const CONSOLE_PRELUDE: &str = include_str!("script/console_prelude.js");
@@ -1074,7 +1075,7 @@ impl ScriptEngine for LioraEngine {
             for (name, value) in environment {
                 self.realm.set_global(name, value);
             }
-            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (PERFORMANCE_PRELUDE, "performance prelude"), (RANGE_PRELUDE, "range prelude"), (WRITE_PRELUDE, "write prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude"), (FRAMES_PRELUDE, "frames prelude"), (POINTER_PRELUDE, "pointer prelude"), (SCROLL_PRELUDE, "scroll prelude"), (LAYOUT_PRELUDE, "layout prelude"), (MEDIA_PRELUDE, "media prelude"), (ELEMENTS_PRELUDE, "elements prelude"), (MOTION_PRELUDE, "motion prelude"), (PLATFORM_PRELUDE, "platform prelude"), (CONSOLE_PRELUDE, "console prelude")] {
+            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (PERFORMANCE_PRELUDE, "performance prelude"), (RANGE_PRELUDE, "range prelude"), (WRITE_PRELUDE, "write prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude"), (FRAMES_PRELUDE, "frames prelude"), (POINTER_PRELUDE, "pointer prelude"), (SCROLL_PRELUDE, "scroll prelude"), (LAYOUT_PRELUDE, "layout prelude"), (MEDIA_PRELUDE, "media prelude"), (ELEMENTS_PRELUDE, "elements prelude"), (MOTION_PRELUDE, "motion prelude"), (PLATFORM_PRELUDE, "platform prelude"), (FONTS_PRELUDE, "fonts prelude"), (CONSOLE_PRELUDE, "console prelude")] {
                 if let Err(e) = self.run_native_script(source, origin) {
                     log::error!(target: "javascript", "{} failed: {}", origin, e);
                     if let Some(console) = &self.console {

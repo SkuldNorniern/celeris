@@ -2869,7 +2869,6 @@
   document.compatMode = 'CSS1Compat';
   document.contentType = 'text/html';
   document.defaultView = window;
-  document.fonts = { ready: Promise.resolve(), check: function () { return true; }, load: function () { return Promise.resolve([]); }, addEventListener: function () {}, add: function () {}, forEach: function () {} };
   if (!document.currentScript) document.currentScript = null;
 
   // Tree traversal: NodeFilter, TreeWalker, NodeIterator.

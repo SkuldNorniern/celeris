@@ -1287,6 +1287,28 @@ impl LayoutService {
         Arc::clone(&self.measure.borrow())
     }
 
+    /// Takes the font rules of the sheets as they are now. Whether they are others.
+    pub(crate) fn sync_fonts(&self) -> bool {
+        self.refresh_sheets();
+        let changed = self.fonts.set_rules(self.styles.borrow().font_faces(&self.media()));
+        if changed {
+            self.fonts_changed();
+        }
+        changed
+    }
+
+    /// The width and line of a text in a font a script names.
+    pub(crate) fn measure_text(&self, text: &str, size: f32, weight: u16, italic: bool, families: &str) -> (f32, FontLine) {
+        self.sync_fonts();
+        crate::fonts::with_fonts(&self.fonts, || {
+            let families = crate::fonts::family_list(families).into();
+            let style = TextStyle { families: crate::fonts::resolve(&families, weight, italic), size, weight, line_height: size, italic, tracking: 0.0 };
+            crate::fonts::note(text, &style);
+            let measure = self.measure();
+            (measure.width_styled(text, &style), measure.font_line(&style))
+        })
+    }
+
     /// Lays all text out again: the page's fonts are others now.
     pub(crate) fn fonts_changed(&self) {
         *self.kept.borrow_mut() = flow::Kept::default();
@@ -1312,7 +1334,7 @@ impl LayoutService {
         let mut kept = std::mem::take(&mut *self.kept.borrow_mut());
         self.refresh_sheets();
         if self.fonts.set_rules(self.styles.borrow().font_faces(&self.media())) {
-            kept = flow::Kept::default();
+            kept = Default::default();
         }
         crate::fonts::with_fonts(&self.fonts, || flow::with_motion(&mut motion, || flow::with_field_view(&mut view, || flow::with_kept(&mut kept, || self.relayout_now()))));
         motion.end();

@@ -700,8 +700,7 @@ impl Browser {
             self.scan_images(false);
         }
         ran |= self.apply_images(false);
-        self.scan_fonts();
-        ran |= self.apply_fonts();
+        ran |= self.load_text_fonts();
         ran |= self.scroll_with_drag();
         let mut repainted = Vec::new();
         if let Some(page) = self.page.as_mut() {
@@ -843,14 +842,31 @@ impl Browser {
             self.scan_fonts();
             let Some(page) = self.page.as_mut() else { break };
             while page.fonts.wait().await {}
-            let more = page.layout.fonts.has_wanted();
-            if !page.fonts.apply(&page.layout.fonts, true) {
-                if more { continue } else { break }
+            let changed = page.fonts.apply(&page.layout.fonts, true);
+            if changed {
+                page.layout.fonts_changed();
+                any = true;
             }
-            page.layout.fonts_changed();
-            any = true;
+            if !changed && !page.layout.fonts.has_wanted() {
+                break;
+            }
         }
+        self.tell_fonts();
         any
+    }
+
+    /// Asks for the fonts the page needs and shows the ones that came. Returns whether text changed.
+    fn load_text_fonts(&mut self) -> bool {
+        self.scan_fonts();
+        let changed = self.apply_fonts();
+        self.tell_fonts();
+        changed
+    }
+
+    fn tell_fonts(&mut self) {
+        if self.config.enable_javascript && self.page.as_ref().is_some_and(|page| page.layout.fonts.take_news()) {
+            self.script.run_host_call("__celeris_fonts_told();");
+        }
     }
 
     fn scan_fonts(&mut self) {
