@@ -481,8 +481,29 @@
   };
   window.clearTimeout = clearTimer;
   window.clearInterval = clearTimer;
-  window.requestAnimationFrame = function (callback) { return addTimer(callback, 16, [0], false); };
-  window.cancelAnimationFrame = clearTimer;
+  // The callbacks of the next frame run together, all told the same time.
+  var frame = new Map(), framed = -Infinity, current = null;
+  function runFrame() {
+    var due = current = frame;
+    frame = new Map();
+    framed = performance.now();
+    due.forEach(function (callback) {
+      try { callback(framed); } catch (error) { report(error); }
+    });
+    current = null;
+  }
+  window.requestAnimationFrame = function (callback) {
+    if (typeof callback !== 'function') throw new TypeError("Failed to execute 'requestAnimationFrame' on 'Window': parameter 1 is not of type 'Function'.");
+    // A frame that took long is followed by the next at once.
+    if (frame.size === 0) addTimer(runFrame, Math.min(16, Math.max(1, 16 - (performance.now() - framed))), [], false);
+    var id = nextTimer++;
+    frame.set(id, callback);
+    return id;
+  };
+  window.cancelAnimationFrame = function (id) {
+    frame.delete(Number(id));
+    if (current) current.delete(Number(id));
+  };
   window.queueMicrotask = function (callback) {
     if (typeof callback !== 'function') throw new TypeError("Failed to execute 'queueMicrotask' on 'Window': parameter 1 is not of type 'Function'.");
     // A throwing microtask is reported here, with its stack, rather than by the engine.

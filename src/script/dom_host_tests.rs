@@ -1783,3 +1783,29 @@ fn page_objects_outlive_a_collection_in_the_middle_of_a_script() {
         .unwrap();
     assert_eq!(rx.try_recv().unwrap().1, "1 2 B 19999900000");
 }
+
+#[test]
+fn the_callbacks_of_a_frame_are_told_one_time_that_goes_on() {
+    let (mut engine, _root, rx) = page("<html><body></body></html>");
+    engine
+        .run_script(
+            r#"var times = [], cancelled = true, late;
+requestAnimationFrame(function (t) { times.push(t); cancelAnimationFrame(late); requestAnimationFrame(function (t) { times.push(t); }); });
+requestAnimationFrame(function () { throw new Error('one that fails'); });
+requestAnimationFrame(function (t) { times.push(t); });
+late = requestAnimationFrame(function () { cancelled = false; });
+cancelAnimationFrame(requestAnimationFrame(function () { cancelled = false; }));"#,
+            "frames.js",
+        )
+        .unwrap();
+    engine.dom_content_loaded().unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut seen = Vec::new();
+    while std::time::Instant::now() < end && !seen.iter().any(|m: &String| m.starts_with("true")) {
+        engine.pump_due();
+        engine.run_script("if (times.length === 3) { console.log(cancelled, times[0] > 0 && times[0] === times[1], times[2] > times[1]); times = []; }", "look.js").unwrap();
+        seen.extend(rx.try_iter().map(|(_, m)| m));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(seen.last().map(String::as_str), Some("true true true"), "{seen:?}");
+}
