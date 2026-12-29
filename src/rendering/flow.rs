@@ -132,18 +132,6 @@ pub(super) fn next_stamp() -> u64 {
     })
 }
 
-/// A hash of an element's attributes.
-fn attribute_hash(node: &Node) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    if let NodeType::Element { attributes, .. } = node.node_type() {
-        for attribute in attributes {
-            (&attribute.name, &attribute.value).hash(&mut hasher);
-        }
-    }
-    hasher.finish()
-}
-
 /// Laid-out child documents of `<iframe>` elements, by the iframe's node ID.
 pub type Frames = HashMap<usize, Arc<DisplayList>>;
 
@@ -936,7 +924,7 @@ impl<'a> Context<'a> {
         if let Some(style) = self.styles.borrow().get(&node.id()) {
             return Rc::clone(style);
         }
-        self.style_hashed(node, parent, attribute_hash(node))
+        self.style_hashed(node, parent, node.content_hash())
     }
 
     /// [`Context::style`] of an element whose attributes hash to `attributes`.

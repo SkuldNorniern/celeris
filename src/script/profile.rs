@@ -50,6 +50,13 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("CELERIS_PROFILE").is_some())
 }
 
+/// Whether what is kept between layouts is compared with doing it anew: in tests, and when
+/// `CELERIS_CHECK_LAYOUT` is set.
+pub fn checked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(test) || std::env::var_os("CELERIS_CHECK_LAYOUT").is_some())
+}
+
 /// Adds one call of `key` that took `took`.
 pub fn record(key: u32, took: Duration) {
     STATS.with(|stats| {

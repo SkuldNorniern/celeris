@@ -1,3 +1,5 @@
+mod known;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -16,6 +18,8 @@ pub struct StyleEngine {
     index: std::cell::RefCell<Option<(Media, std::rc::Rc<RuleIndex>)>>,
     /// The style lists made with that index, so an element whose rules stay the same keeps its list.
     lists: std::cell::RefCell<Shared>,
+    /// What each element matched last, by that index.
+    known: std::cell::RefCell<known::KnownRules>,
 }
 
 /// What `@media` conditions are checked against, in CSS pixels.
@@ -112,6 +116,8 @@ struct Candidate {
     containers: Option<Arc<Vec<ContainerCondition>>>,
     /// The bits of the names its ancestors must carry (see `Names`).
     needs: Vec<u16>,
+    /// Whether it asks about more than the element, its ancestors and the siblings before them.
+    elsewhere: bool,
 }
 
 /// Which ids, classes and tags an element's ancestors carry, as a bit for each name's hash: a rule
@@ -203,6 +209,8 @@ struct RuleIndex {
     media: Vec<(String, bool)>,
     keyframes: Arc<HashMap<String, Keyframes>>,
     font_faces: Arc<Vec<crate::fonts::FontFaceRule>>,
+    /// Some selector reads the `style` attribute.
+    style_read: bool,
 }
 
 /// What an element is matched against: the index, the sheet's style rules by number, and the
@@ -258,7 +266,8 @@ impl RuleIndex {
             .rposition(|c| matches!(c, SelectorComponent::Descendant | SelectorComponent::Child | SelectorComponent::Adjacent | SelectorComponent::Sibling))
             .map_or(0, |i| i + 1);
         let right = &components[start..];
-        let candidate = Candidate { rule: place.0, selector: place.1, order, layer, pseudo: pseudo_target(selector), containers: self.containers.clone(), needs: Names::needed(components) };
+        let candidate = Candidate { rule: place.0, selector: place.1, order, layer, pseudo: pseudo_target(selector), containers: self.containers.clone(), needs: Names::needed(components), elsewhere: self.containers.is_some() || known::looks_elsewhere(components) };
+        self.style_read |= known::reads_style(components);
         if let Some(id) = right.iter().find_map(|c| match c { SelectorComponent::Id(id) => Some(id), _ => None }) {
             self.by_id.entry(id.clone()).or_default().push(candidate);
         } else if let Some(class) = right.iter().find_map(|c| match c { SelectorComponent::Class(c) => Some(c), _ => None }) {
@@ -684,7 +693,7 @@ fn keywords_of(property: &str) -> Option<&'static [&'static str]> {
 
 impl StyleEngine {
     pub fn new(stylesheet: StyleSheet) -> Self {
-        Self { stylesheet, user_action: std::cell::OnceCell::new(), index: Default::default(), lists: Default::default() }
+        Self { stylesheet, user_action: std::cell::OnceCell::new(), index: Default::default(), lists: Default::default(), known: Default::default() }
     }
 
     /// Each element's own winning declarations (inheritance is the layout's
@@ -747,6 +756,7 @@ impl StyleEngine {
         }
         let index = std::rc::Rc::new(index);
         self.lists.borrow_mut().clear();
+        self.known.borrow_mut().clear();
         *self.index.borrow_mut() = Some((*media, std::rc::Rc::clone(&index)));
         index
     }
@@ -769,16 +779,46 @@ impl StyleEngine {
         if lists.len() > MAX_KEPT_LISTS {
             lists.clear();
         }
-        let mut made = Shared::default();
+        let mut made = Made::default();
         let mut out = HashMap::new();
         let matching = Matching { index: &index, rules: &rules, sizes, lists: &lists };
-        if parallel {
-            cascade_parallel(root, &matching, &mut made, &mut out);
+        let mut known = self.known.borrow_mut();
+        let interaction = INTERACTION.with(|state| state.borrow().clone());
+        let mut marking = known::Marking { known: &known, actions: self.user_actions(), interaction: &interaction, style_read: index.style_read, marks: Vec::with_capacity(known.len()), misses: 0 };
+        let own = marking.own(root, true);
+        marking.mark(root, 0, own);
+        let (marks, misses) = (marking.marks, marking.misses);
+        if misses * 2 < marks.len() && misses < PARALLEL_MIN_ELEMENTS {
+            known::cascade_again(root, &mut Vec::new(), &mut marks.iter(), &mut known, &matching, &mut made, &mut out);
+            // Those of elements that are gone.
+            if known.len() > marks.len() {
+                known.retain(|id, _| out.contains_key(id));
+            }
+            if crate::script::profile::checked() {
+                let mut anew = HashMap::new();
+                cascade_node(root, &mut Vec::new(), &Names::of(&[]), &matching, &mut Made::default(), &mut anew);
+                assert!(out == anew, "the rules kept are not the ones that match");
+            }
         } else {
-            cascade_node(root, &mut Vec::new(), &Names::of(&[]), &matching, &mut made, &mut out);
+            if parallel {
+                cascade_parallel(root, &matching, &mut made, &mut out);
+            } else {
+                cascade_node(root, &mut Vec::new(), &Names::of(&[]), &matching, &mut made, &mut out);
+            }
+            known.clear();
+            known::keep_all(root, &mut marks.iter(), &made.loose.iter().copied().collect(), &mut known, &out);
         }
-        lists.extend(made);
+        lists.extend(made.lists);
         out
+    }
+
+    /// The compounds that follow the user.
+    fn user_actions(&self) -> &[UserAction] {
+        self.user_action.get_or_init(|| {
+            let mut out = Vec::new();
+            user_actions(&mut self.stylesheet.rules().iter(), &mut Default::default(), &mut out);
+            out
+        })
     }
 
     pub fn apply_styles(&self, node: &Node) -> StyledNode {
@@ -927,6 +967,14 @@ const MAX_KEPT_LISTS: usize = 20_000;
 /// match the same rules share one list.
 type Shared = HashMap<(Vec<usize>, Option<String>), Arc<Vec<Declaration>>>;
 
+/// What a cascade makes besides the lists it finds.
+#[derive(Default)]
+struct Made {
+    lists: Shared,
+    /// The elements a rule was tried on that asks about more than their mark tells.
+    loose: Vec<usize>,
+}
+
 /// Documents smaller than this are styled on the calling thread; spawning
 /// workers costs more than it saves.
 const PARALLEL_MIN_ELEMENTS: usize = 2000;
@@ -952,7 +1000,7 @@ fn element_count(node: &Node, limit: usize) -> usize {
 /// parallel. The largest subtree is split (its root styled here, its children
 /// queued) until every unit is a small share of the document; workers then
 /// take whole units.
-fn cascade_parallel(root: &Node, index: &Matching<'_>, shared: &mut Shared, out: &mut Cascade) {
+fn cascade_parallel(root: &Node, index: &Matching<'_>, shared: &mut Made, out: &mut Cascade) {
     let mut sizes = HashMap::new();
     let total = subtree_sizes(root, &mut sizes);
     let target = (total / (crate::parallel::threads() * 8)).max(64);
@@ -983,14 +1031,17 @@ fn cascade_parallel(root: &Node, index: &Matching<'_>, shared: &mut Shared, out:
                 .map(|child| (child, path.clone())),
         );
     }
+    let interaction = INTERACTION.with(|state| state.borrow().clone());
     let styled = crate::parallel::map(&units, |(node, ancestors)| {
-        let (mut part, mut made) = (HashMap::new(), Shared::default());
+        set_interaction(interaction.clone());
+        let (mut part, mut made) = (HashMap::new(), Made::default());
         cascade_node(node, &mut ancestors.clone(), &Names::of(ancestors), index, &mut made, &mut part);
         (part, made)
     });
     for (part, made) in styled {
         out.extend(part);
-        shared.extend(made);
+        shared.lists.extend(made.lists);
+        shared.loose.extend(made.loose);
     }
 }
 
@@ -1004,7 +1055,7 @@ fn subtree_sizes(node: &Node, sizes: &mut HashMap<usize, usize>) -> usize {
     size
 }
 
-fn cascade_node<'a>(node: &'a Node, ancestors: &mut Vec<&'a Node>, names: &Names, index: &Matching<'_>, shared: &mut Shared, out: &mut Cascade) {
+fn cascade_node<'a>(node: &'a Node, ancestors: &mut Vec<&'a Node>, names: &Names, index: &Matching<'_>, shared: &mut Made, out: &mut Cascade) {
     if !matches!(node.node_type(), NodeType::Element { .. }) {
         return;
     }
@@ -1060,7 +1111,7 @@ fn siblings<'a>(node: &Node, parent: &'a Node) -> Vec<&'a Node> {
 
 /// One element's winning declarations, and its `::before`/`::after` ones. `shown_in` is what holds
 /// the element where it is shown, which differs from its ancestors when a slot took it.
-fn cascade_element(node: &Node, ancestors: &[&Node], shown_in: &[&Node], names: &Names, matching: &Matching<'_>, shared: &mut Shared, out: &mut Cascade) {
+fn cascade_element(node: &Node, ancestors: &[&Node], shown_in: &[&Node], names: &Names, matching: &Matching<'_>, shared: &mut Made, out: &mut Cascade) {
     let NodeType::Element { tag_name, .. } = node.node_type() else {
         return;
     };
@@ -1068,10 +1119,12 @@ fn cascade_element(node: &Node, ancestors: &[&Node], shown_in: &[&Node], names: 
     // The rules that match, for the element itself and for its generated boxes.
     let mut own: Vec<&Candidate> = Vec::new();
     let mut boxes: [Vec<&Candidate>; 3] = Default::default();
+    let mut elsewhere = false;
     for candidate in matching.index.candidates(node, &tag_name.to_ascii_lowercase()) {
         if !names.have(&candidate.needs) {
             continue;
         }
+        elsewhere |= candidate.elsewhere;
         if let Some(conditions) = &candidate.containers {
             if !conditions.iter().all(|condition| container_holds(condition, shown_in, matching.sizes)) {
                 continue;
@@ -1096,6 +1149,9 @@ fn cascade_element(node: &Node, ancestors: &[&Node], shown_in: &[&Node], names: 
             }
         }
     }
+    if elsewhere {
+        shared.loose.push(node.id());
+    }
     let won = |matched: &[&Candidate]| {
         let mut winners = Winners::new();
         for candidate in matched {
@@ -1112,7 +1168,7 @@ fn cascade_element(node: &Node, ancestors: &[&Node], shown_in: &[&Node], names: 
     for (pseudo, matched) in [Pseudo::Before, Pseudo::After, Pseudo::Marker].into_iter().zip(&boxes) {
         if matched.iter().any(|candidate| !matching.rule(candidate).1.is_empty()) {
             let key = (key(matched), None);
-            let list = matching.lists.get(&key).cloned().unwrap_or_else(|| Arc::clone(shared.entry(key).or_insert_with(|| in_order(won(matched)))));
+            let list = matching.lists.get(&key).cloned().unwrap_or_else(|| Arc::clone(shared.lists.entry(key).or_insert_with(|| in_order(won(matched)))));
             out.insert(pseudo_key(node.id(), pseudo), list);
         }
     }
@@ -1122,7 +1178,7 @@ fn cascade_element(node: &Node, ancestors: &[&Node], shown_in: &[&Node], names: 
         out.insert(node.id(), Arc::clone(list));
         return;
     }
-    let list = shared.entry(key).or_insert_with(|| {
+    let list = shared.lists.entry(key).or_insert_with(|| {
         let mut winners = won(&own);
         let Some(inline) = inline else { return in_order(winners) };
         let parsed = super::parser::CssParser::new(format!("* {{{inline}}}")).parse();
@@ -1266,11 +1322,7 @@ impl StyleEngine {
         if hover.is_empty() && active.is_empty() && focus.is_empty() {
             return false;
         }
-        let actions = self.user_action.get_or_init(|| {
-            let mut out = Vec::new();
-            user_actions(&mut self.stylesheet.rules().iter(), &mut Default::default(), &mut out);
-            out
-        });
+        let actions = self.user_actions();
         if actions.is_empty() {
             return false;
         }

@@ -1,13 +1,47 @@
 use log::{debug, info, warn};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 static NODE_ID_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
-    node_type: NodeType,
+    /// Shared by the copies layout makes of the tree.
+    body: Arc<Body>,
     children: Vec<Node>,
     id: usize, // Unique ID for each node
+}
+
+/// What a node is, with its hashes once they were asked for (0 before that).
+struct Body {
+    kind: NodeType,
+    hash: AtomicU64,
+    unstyled: AtomicU64,
+}
+
+impl Body {
+    fn new(kind: NodeType) -> Arc<Self> {
+        Arc::new(Self { kind, hash: AtomicU64::new(0), unstyled: AtomicU64::new(0) })
+    }
+}
+
+impl Clone for Body {
+    /// Copied to be changed, so without the hashes.
+    fn clone(&self) -> Self {
+        Self { kind: self.kind.clone(), hash: AtomicU64::new(0), unstyled: AtomicU64::new(0) }
+    }
+}
+
+impl std::fmt::Debug for Body {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.kind.fmt(f)
+    }
+}
+
+impl PartialEq for Body {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,7 +76,7 @@ impl Node {
         let id = NODE_ID_COUNTER.fetch_add(1, Ordering::SeqCst);
         log::trace!(target: "dom", "Creating new node (id: {}): {:?}", id, node_type);
         Self {
-            node_type,
+            body: Body::new(node_type),
             children: Vec::new(),
             id,
         }
@@ -50,22 +84,22 @@ impl Node {
 
     /// A node a layout makes, under an id of its own choosing.
     pub(crate) fn with_id(node_type: NodeType, id: usize) -> Self {
-        Self { node_type, children: Vec::new(), id }
+        Self { body: Body::new(node_type), children: Vec::new(), id }
     }
 
     pub fn add_child(&mut self, child: Node) {
-        match &self.node_type {
+        match &self.body.kind {
             NodeType::Element { tag_name, .. } => {
-                log::trace!(target: "dom", "Adding child to <{}>: {:?}", tag_name, child.node_type);
+                log::trace!(target: "dom", "Adding child to <{}>: {:?}", tag_name, child.body.kind);
                 log::trace!(target: "dom", "Current children count: {}", self.children.len());
             }
             NodeType::Text(text) => {
                 let preview = &text[..text.len().min(20)];
-                log::trace!(target: "dom", "Adding child to text node '{}': {:?}", preview, child.node_type);
+                log::trace!(target: "dom", "Adding child to text node '{}': {:?}", preview, child.body.kind);
             }
             NodeType::Comment(comment) => {
                 let preview = &comment[..comment.len().min(20)];
-                log::trace!(target: "dom", "Adding child to comment '{}': {:?}", preview, child.node_type);
+                log::trace!(target: "dom", "Adding child to comment '{}': {:?}", preview, child.body.kind);
             }
         }
         self.children.push(child);
@@ -73,16 +107,51 @@ impl Node {
     }
 
     pub fn node_type(&self) -> &NodeType {
-        &self.node_type
+        &self.body.kind
     }
 
     pub(crate) fn node_type_mut(&mut self) -> &mut NodeType {
-        &mut self.node_type
+        let body = Arc::make_mut(&mut self.body);
+        *body.hash.get_mut() = 0;
+        *body.unstyled.get_mut() = 0;
+        &mut body.kind
+    }
+
+    /// A hash of the tag and attributes, or of the text.
+    pub(crate) fn content_hash(&self) -> u64 {
+        self.remembered(&self.body.hash, true)
+    }
+
+    /// [`Node::content_hash`] without the `style` attribute.
+    pub(crate) fn unstyled_hash(&self) -> u64 {
+        self.remembered(&self.body.unstyled, false)
+    }
+
+    fn remembered(&self, place: &AtomicU64, styled: bool) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let known = place.load(Ordering::Relaxed);
+        if known != 0 {
+            return known;
+        }
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::mem::discriminant(&self.body.kind).hash(&mut hasher);
+        match &self.body.kind {
+            NodeType::Element { tag_name, attributes, .. } => {
+                tag_name.hash(&mut hasher);
+                for attribute in attributes.iter().filter(|a| styled || a.name != "style") {
+                    (&attribute.name, &attribute.value).hash(&mut hasher);
+                }
+            }
+            NodeType::Text(text) | NodeType::Comment(text) => text.hash(&mut hasher),
+        }
+        let hash = hasher.finish().max(1);
+        place.store(hash, Ordering::Relaxed);
+        hash
     }
 
     /// Appends the text of this node and its descendants.
     pub fn collect_text(&self, out: &mut String) {
-        match &self.node_type {
+        match &self.body.kind {
             NodeType::Text(text) => out.push_str(text),
             NodeType::Element { .. } => {
                 for child in &self.children {
@@ -103,7 +172,7 @@ impl Node {
     
     /// This node, same id, without its children.
     pub fn without_children(&self) -> Self {
-        Self { node_type: self.node_type.clone(), children: Vec::new(), id: self.id }
+        Self { body: Arc::clone(&self.body), children: Vec::new(), id: self.id }
     }
 
     pub fn children_mut(&mut self) -> &mut Vec<Node> {
@@ -145,7 +214,7 @@ impl Node {
     }
 
     pub fn get_attribute(&self, name: &str) -> Option<&str> {
-        match &self.node_type {
+        match &self.body.kind {
             NodeType::Element { attributes, .. } => {
                 let attr = attributes
                     .iter()
@@ -160,7 +229,7 @@ impl Node {
 
     /// The element's tag name, as parsed.
     pub fn tag_name(&self) -> Option<&str> {
-        match &self.node_type {
+        match &self.body.kind {
             NodeType::Element { tag_name, .. } => Some(tag_name),
             _ => None,
         }
@@ -168,7 +237,7 @@ impl Node {
 
     /// Sets an element's attribute, adding it when missing.
     pub fn set_attribute(&mut self, name: &str, value: &str) {
-        if let NodeType::Element { attributes, .. } = &mut self.node_type {
+        if let NodeType::Element { attributes, .. } = self.node_type_mut() {
             match attributes.iter_mut().find(|attr| attr.name == name) {
                 Some(attr) => attr.value = value.to_string(),
                 None => attributes.push(Attribute { name: name.to_string(), value: value.to_string() }),
@@ -177,13 +246,13 @@ impl Node {
     }
 
     pub fn remove_attribute(&mut self, name: &str) {
-        if let NodeType::Element { attributes, .. } = &mut self.node_type {
+        if let NodeType::Element { attributes, .. } = self.node_type_mut() {
             attributes.retain(|attr| attr.name != name);
         }
     }
 
     pub fn is_element(&self, tag_name: &str) -> bool {
-        match &self.node_type {
+        match &self.body.kind {
             NodeType::Element { tag_name: t, .. } => {
                 let is_match = t == tag_name;
                 log::trace!(target: "dom", "Checking if node is <{}>: {}", tag_name, is_match);
@@ -196,7 +265,7 @@ impl Node {
 
     pub fn debug_print(&self, depth: usize) {
         let indent = "  ".repeat(depth);
-        match &self.node_type {
+        match &self.body.kind {
             NodeType::Element {
                 tag_name,
                 attributes,
@@ -228,13 +297,13 @@ impl Node {
             child.debug_print(depth + 1);
         }
 
-        if let NodeType::Element { tag_name, .. } = &self.node_type {
+        if let NodeType::Element { tag_name, .. } = &self.body.kind {
             log::trace!(target: "dom", "{}</{}> (end)", indent, tag_name);
         }
     }
 
     pub fn add_event_listener(&mut self, event_type: &str, handler: &str) {
-        if let NodeType::Element { events, .. } = &mut self.node_type {
+        if let NodeType::Element { events, .. } = self.node_type_mut() {
             events.push(EventHandler {
                 event_type: event_type.to_string(),
                 handler: handler.to_string(),
@@ -244,7 +313,7 @@ impl Node {
     }
 
     pub fn trigger_event(&self, event_type: &str) -> Option<&str> {
-        if let NodeType::Element { events, .. } = &self.node_type {
+        if let NodeType::Element { events, .. } = &self.body.kind {
             events
                 .iter()
                 .find(|e| e.event_type == event_type)
@@ -262,7 +331,7 @@ impl DomTree {
     }
 
     pub fn set_root(&mut self, node: Node) {
-        info!(target: "dom", "Setting root node: {:?}", node.node_type);
+        info!(target: "dom", "Setting root node: {:?}", node.body.kind);
         log::trace!(target: "dom", "Root node children count: {}", node.children.len());
         self.root = Some(node);
     }

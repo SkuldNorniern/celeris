@@ -54,16 +54,10 @@ fn finish(hasher: DefaultHasher) -> u64 {
 /// Hashes `node` with everything in it. False when it shows something from elsewhere.
 fn raw(node: &Node, out: &mut DefaultHasher) -> bool {
     node.id().hash(out);
-    match node.node_type() {
-        NodeType::Text(text) => text.hash(out),
-        NodeType::Element { .. } => {
-            if node.is_element("use") || node.is_element("image") {
-                return false;
-            }
-            attribute_hash(node).hash(out);
-        }
-        _ => {}
+    if node.is_element("use") || node.is_element("image") {
+        return false;
     }
+    node.content_hash().hash(out);
     node.children().len().hash(out);
     node.children().iter().all(|child| crate::stack::grow(|| raw(child, out)))
 }
@@ -73,14 +67,11 @@ impl Context<'_> {
     pub(super) fn take_prints(&self, node: &Node, parent: &Style) -> Print {
         let NodeType::Element { tag_name, .. } = node.node_type() else {
             let mut hasher = DefaultHasher::new();
-            node.id().hash(&mut hasher);
-            if let NodeType::Text(text) = node.node_type() {
-                text.hash(&mut hasher);
-            }
+            (node.id(), node.content_hash()).hash(&mut hasher);
             return Print { hash: finish(hasher), nodes: 1 };
         };
         let id = node.id();
-        let attributes = attribute_hash(node);
+        let attributes = node.content_hash();
         let style = self.style_hashed(node, parent, attributes);
         let mut hasher = DefaultHasher::new();
         (id, style.stamp, attributes).hash(&mut hasher);
@@ -238,10 +229,9 @@ thread_local! {
     static CHECKING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// With `CELERIS_CHECK_LAYOUT` set, lays the page out once more without kept boxes and compares.
+/// When asked to check, lays the page out once more without kept boxes and compares.
 pub(super) fn check(list: &DisplayList, anew: impl FnOnce() -> DisplayList) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("CELERIS_CHECK_LAYOUT").is_some()) || CHECKING.replace(true) {
+    if !profile::checked() || CHECKING.replace(true) {
         return;
     }
     let boxes = KEPT.with(|kept| std::mem::take(&mut kept.borrow_mut().boxes));
