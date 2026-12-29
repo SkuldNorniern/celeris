@@ -98,6 +98,25 @@ impl CookieJar {
         }
     }
 
+    /// The cookies a request to `url` sends, one by one.
+    pub(super) fn facts(&self, url: &str) -> Vec<crate::inspect::CookieFacts> {
+        self.matched(url, true)
+            .into_iter()
+            .map(|c| crate::inspect::CookieFacts {
+                name: c.name.clone(),
+                value: c.value.clone(),
+                domain: c.domain.clone(),
+                path: c.path.clone(),
+                secure: c.secure,
+                http_only: c.http_only,
+            })
+            .collect()
+    }
+
+    pub(super) fn remove(&mut self, name: &str, domain: &str, path: &str) {
+        self.cookies.retain(|c| c.name != name || c.domain != domain || c.path != path);
+    }
+
     /// The `Cookie` header for a request to `url`.
     pub(super) fn get_cookie_header(&self, url: &str) -> Option<String> {
         let cookies = self.matching(url, true);
@@ -106,6 +125,10 @@ impl CookieJar {
 
     /// `name=value` pairs for `url`, longest path first, then oldest.
     fn matching(&self, url: &str, include_http_only: bool) -> Vec<String> {
+        self.matched(url, include_http_only).iter().map(|c| format!("{}={}", c.name, c.value)).collect()
+    }
+
+    fn matched(&self, url: &str, include_http_only: bool) -> Vec<&Cookie> {
         let Ok(uri) = Uri::parse(url) else { return Vec::new() };
         let host = uri.host().to_ascii_lowercase();
         let path = request_path(uri.path());
@@ -128,7 +151,7 @@ impl CookieJar {
             .collect();
         // Longer paths first, then older cookies first.
         matching.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then(a.created.cmp(&b.created)));
-        matching.iter().map(|c| format!("{}={}", c.name, c.value)).collect()
+        matching
     }
 }
 

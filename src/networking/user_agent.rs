@@ -13,12 +13,28 @@
 
 use std::sync::OnceLock;
 
+static PRODUCT: OnceLock<(String, String)> = OnceLock::new();
+
+/// Names the browser built on the engine, before its first page. Later calls change nothing.
+pub fn set_product(name: &str, version: &str) {
+    let _ = PRODUCT.set((name.to_string(), version.to_string()));
+}
+
+/// The browser's name and version: the engine's own when nobody named one.
+pub fn product() -> (&'static str, &'static str) {
+    PRODUCT.get().map_or(("Celeris", env!("CARGO_PKG_VERSION")), |(name, version)| (name, version))
+}
+
 pub fn user_agent() -> &'static str {
     static AGENT: OnceLock<String> = OnceLock::new();
-    // Only Celeris's own product token; "(like Gecko)" is the usual
-    // compatibility note that steers sites away from legacy pages without
-    // claiming another engine's product name.
-    AGENT.get_or_init(|| format!("Mozilla/5.0 ({}) Celeris/0.1 (like Gecko)", platform()))
+    // Every browser starts with `Mozilla/5.0`, and sites refuse one that does not. The rest is ours.
+    AGENT.get_or_init(|| agent(&platform(), product()))
+}
+
+fn agent(platform: &str, (name, version): (&str, &str)) -> String {
+    let short = |version: &str| version.split('.').take(2).collect::<Vec<_>>().join(".");
+    let engine = format!("Mozilla/5.0 ({platform}) Celeris/{}", short(env!("CARGO_PKG_VERSION")));
+    if name == "Celeris" { engine } else { format!("{engine} {name}/{}", short(version)) }
 }
 
 /// The machine name Linux-family systems report (`uname -m` style).
@@ -251,6 +267,12 @@ mod tests {
         let first = super::user_agent();
         assert!(first.starts_with("Mozilla/5.0 ("));
         assert!(std::ptr::eq(first, super::user_agent()));
+    }
+
+    #[test]
+    fn the_agent_names_the_engine_and_the_browser() {
+        assert_eq!(super::agent("X", ("Celeris", "0.1.0")), "Mozilla/5.0 (X) Celeris/0.1");
+        assert_eq!(super::agent("X", ("Rune", "0.3.7")), "Mozilla/5.0 (X) Celeris/0.1 Rune/0.3");
     }
 
     #[test]

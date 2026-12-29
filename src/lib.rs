@@ -9,6 +9,7 @@ mod images;
 mod import_map;
 pub mod image;
 pub mod indexed_db;
+pub mod inspect;
 pub mod logger;
 pub mod media;
 mod networking;
@@ -18,6 +19,7 @@ mod loading;
 pub mod rendering;
 pub mod storage;
 pub mod url;
+pub use networking::set_product;
 
 pub use loading::Loading;
 pub use forms::submission::FormPost;
@@ -353,6 +355,12 @@ impl Browser {
 
     /// A browser sharing `network` with others.
     pub fn with_network(config: BrowserConfig, network: Network) -> Result<Self, Box<dyn Error>> {
+        let manager = std::sync::Arc::new(network.manager.for_page());
+        Self::over(config, Network { manager, ..network })
+    }
+
+    /// A browser using exactly `network`: a frame's requests are its page's.
+    fn over(config: BrowserConfig, network: Network) -> Result<Self, Box<dyn Error>> {
         let config_clone = config.clone();
         let (import_tx, import_rx) = std::sync::mpsc::channel();
         let mut browser = Self {
@@ -1940,7 +1948,7 @@ impl Browser {
             if !(url.starts_with("http://") || url.starts_with("https://")) {
                 continue;
             }
-            let Ok(mut child) = Browser::with_network(self.config.clone(), self.networking.clone()) else { continue };
+            let Ok(mut child) = Browser::over(self.config.clone(), self.networking.clone()) else { continue };
             child.frame_depth = self.frame_depth + 1;
             child.script.set_in_frame(true);
             if let Some(measure) = &self.measure {

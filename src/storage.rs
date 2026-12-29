@@ -62,6 +62,10 @@ impl StorageArea {
         self.with(origin, |items| items.get(index).map(|(k, _)| k.clone()))
     }
 
+    pub fn items(&self, origin: &str) -> Vec<(String, String)> {
+        self.with(origin, |items| items.clone())
+    }
+
     pub fn len(&self, origin: &str) -> usize {
         self.with(origin, |items| items.len())
     }

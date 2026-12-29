@@ -74,6 +74,8 @@ const MODULE_REQUESTS: u32 = FIRST + 47;
 /// Bytes as hex text, and hex text as bytes, natively (no per-byte page loops).
 const OPEN_TAB: u32 = FIRST + 48;
 const FAVICON: u32 = FIRST + 49;
+/// `__celeris_console(level, text)`: a message of the page's console, see `console_prelude.js`.
+pub(super) const CONSOLE: u32 = FIRST + 54;
 /// The players of the page's media elements; see `media_prelude.js`.
 const MEDIA: u32 = FIRST + 50;
 const MEDIA_SUPPORTS: u32 = FIRST + 51;
@@ -264,6 +266,13 @@ fn poll_sockets_json(host: &WebHost) -> String {
     format!("[{}]", parts.join(","))
 }
 
+impl WebHost {
+    /// This tab's `sessionStorage` for `origin`.
+    pub(super) fn session_items(&self, origin: &str) -> Vec<(String, String)> {
+        self.session_storage.items(origin)
+    }
+}
+
 /// Defines the host functions as globals.
 pub(super) fn install(realm: &mut Realm) {
     for (binding, name, length) in [
@@ -273,6 +282,7 @@ pub(super) fn install(realm: &mut Realm) {
         (URL_CHANGED, "__celeris_url_changed", 2),
         (TRAVERSE, "__celeris_traverse", 1),
         (OPEN_TAB, "__celeris_open_tab", 2),
+        (CONSOLE, "__celeris_console", 2),
         (FAVICON, "__celeris_favicon", 1),
         (MEDIA, "__celeris_media", 5),
         (MEDIA_SUPPORTS, "__celeris_media_supports", 1),

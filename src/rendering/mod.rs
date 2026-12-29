@@ -764,6 +764,21 @@ impl LayoutService {
         self.sheets.borrow().clone()
     }
 
+    /// Every rule of the page as the cascade sees it, by sheet.
+    pub(crate) fn rule_sources(&self) -> Vec<crate::inspect::RuleSource> {
+        self.refresh_sheets();
+        let (shadowed, scopes) = (self.shadowed.get(), self.scopes.borrow());
+        let named = |scope: Option<usize>| scope.map(|scope| scopes.get(&scope).copied().unwrap_or(scope));
+        let mut out: Vec<_> = self.sheets.borrow().iter().map(|entry| crate::inspect::RuleSource { owner: Some(entry.owner), rules: shadow::stylesheet_rules(&entry.rules, named(entry.scope), shadowed) }).collect();
+        out.extend(self.adopted.borrow().iter().map(|entry| crate::inspect::RuleSource { owner: None, rules: shadow::stylesheet_rules(&entry.rules, named(entry.scope), shadowed) }));
+        out
+    }
+
+    /// The tree the cascade runs on: shadow trees in place of their hosts' children.
+    pub(crate) fn composed<'a>(&self, root: &'a crate::dom::Node) -> std::borrow::Cow<'a, crate::dom::Node> {
+        shadow::compose(root, &self.scopes.borrow())
+    }
+
     /// Replaces what the page, or the shadow root `scope`, adopted (the CSS text of every adopted
     /// sheet, in order). Returns how many rules the adopted CSS has.
     pub fn set_adopted_css(&self, scope: Option<usize>, text: &str) -> usize {

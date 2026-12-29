@@ -158,6 +158,16 @@ pub trait ScriptEngine {
         (false, None)
     }
 
+    /// This tab's `sessionStorage` for `origin`.
+    fn session_items(&self, _origin: &str) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// What the page's scripts hold, in bytes.
+    fn held_bytes(&self) -> u64 {
+        0
+    }
+
     /// Marks this engine as an iframe's: its page sees a parent window.
     fn set_in_frame(&mut self, _in_frame: bool) {}
 
@@ -392,6 +402,7 @@ mod liora_engine {
     /// Element geometry, the scroll and resize events, and the observers that follow the layout.
     const MEDIA_PRELUDE: &str = include_str!("script/media_prelude.js");
     const LAYOUT_PRELUDE: &str = include_str!("script/layout_prelude.js");
+    const CONSOLE_PRELUDE: &str = include_str!("script/console_prelude.js");
 
     /// The document finished parsing and its scripts ran: the load events
     /// fire as separate tasks, so microtasks queued by one run before the next.
@@ -460,9 +471,26 @@ mod liora_engine {
     }
 
     impl ConsoleHost {
+    fn say(&self, level: &str, message: String) {
+        if super::profile::enabled() {
+            super::profile::record(super::profile::CONSOLE, std::time::Duration::ZERO);
+        }
+        log::info!(target: "console", "{}", message);
+        if let Some(console) = &self.console {
+            let _ = console.send((level.to_string(), message));
+        }
+    }
+
     fn call_binding(&self, binding: u32, this: &Value, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
         let started = super::profile::enabled().then(std::time::Instant::now);
-        let result = if binding >= super::web_host::FIRST {
+        let result = if binding == super::web_host::CONSOLE {
+            let part = |at: usize| match args.get(at) {
+                Some(Value::String(text)) => text.to_string(),
+                _ => String::new(),
+            };
+            self.say(&part(0), part(1));
+            Ok(Value::Undefined)
+        } else if binding >= super::web_host::FIRST {
             super::web_host::call(&self.web, binding, args, heap)
         } else {
             self.document.as_ref().ok_or_else(|| Value::String("TypeError: document is unavailable".into()))?
@@ -500,14 +528,7 @@ mod liora_engine {
 
 
         fn print(&self, args: &[&str]) {
-            let message = args.join(" ");
-            if super::profile::enabled() {
-                super::profile::record(super::profile::CONSOLE, std::time::Duration::ZERO);
-            }
-            log::info!(target: "console", "{}", message);
-            if let Some(console) = &self.console {
-                let _ = console.send(("log".to_string(), message));
-            }
+            self.say("log", args.join(" "));
         }
     }
 
@@ -940,6 +961,14 @@ impl ScriptEngine for LioraEngine {
             self.run_script(&call, "frame message").is_ok()
         }
 
+        fn session_items(&self, origin: &str) -> Vec<(String, String)> {
+            self.web.session_items(origin)
+        }
+
+        fn held_bytes(&self) -> u64 {
+            self.realm.allocated_bytes() as u64
+        }
+
         fn set_network(&mut self, network: std::sync::Arc<crate::networking::NetworkManager>) {
             self.web.set_network(network);
         }
@@ -1022,6 +1051,9 @@ impl ScriptEngine for LioraEngine {
                 ("__celeris_page_url", Value::String(self.url.as_str().into())),
                 ("__celeris_user_active", Value::Bool(self.user_active)),
                 ("__celeris_in_frame", Value::Bool(self.in_frame)),
+                ("__celeris_product", Value::String(crate::networking::product().0.into())),
+                ("__celeris_product_version", Value::String(crate::networking::product().1.into())),
+                ("__celeris_engine_version", Value::String(env!("CARGO_PKG_VERSION").into())),
                 ("__celeris_user_agent", Value::String(crate::networking::user_agent().into())),
                 ("__celeris_platform", Value::String(crate::networking::navigator_platform().into())),
                 ("__celeris_viewport_width", Value::Int(self.viewport.0 as i32)),
@@ -1040,7 +1072,7 @@ impl ScriptEngine for LioraEngine {
             for (name, value) in environment {
                 self.realm.set_global(name, value);
             }
-            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (PERFORMANCE_PRELUDE, "performance prelude"), (RANGE_PRELUDE, "range prelude"), (WRITE_PRELUDE, "write prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude"), (FRAMES_PRELUDE, "frames prelude"), (POINTER_PRELUDE, "pointer prelude"), (SCROLL_PRELUDE, "scroll prelude"), (LAYOUT_PRELUDE, "layout prelude"), (MEDIA_PRELUDE, "media prelude"), (ELEMENTS_PRELUDE, "elements prelude")] {
+            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (PERFORMANCE_PRELUDE, "performance prelude"), (RANGE_PRELUDE, "range prelude"), (WRITE_PRELUDE, "write prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude"), (FRAMES_PRELUDE, "frames prelude"), (POINTER_PRELUDE, "pointer prelude"), (SCROLL_PRELUDE, "scroll prelude"), (LAYOUT_PRELUDE, "layout prelude"), (MEDIA_PRELUDE, "media prelude"), (ELEMENTS_PRELUDE, "elements prelude"), (CONSOLE_PRELUDE, "console prelude")] {
                 if let Err(e) = self.run_native_script(source, origin) {
                     log::error!(target: "javascript", "{} failed: {}", origin, e);
                     if let Some(console) = &self.console {

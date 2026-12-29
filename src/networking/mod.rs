@@ -1,6 +1,7 @@
 mod cookies;
 mod error;
 pub(crate) mod http;
+pub mod log;
 mod pool;
 mod tcp;
 mod uri;
@@ -8,7 +9,7 @@ mod user_agent;
 pub mod websocket;
 pub mod websocket_client;
 
-pub use user_agent::{client_hints, languages, navigator_platform, user_agent};
+pub use user_agent::{client_hints, languages, navigator_platform, product, set_product, user_agent};
 
 /// The text of a downloaded document, script or sheet, without its byte-order mark.
 pub fn body_text(body: &[u8]) -> std::borrow::Cow<'_, str> {
@@ -64,22 +65,44 @@ use cookies::CookieJar;
 use pool::ConnectionPool;
 use tokio::sync::Mutex;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub struct NetworkManager {
-    cache: Mutex<ResponseCache>,
+    cache: Arc<Mutex<ResponseCache>>,
     /// Held only for a lookup or an update, never across an await, so page
     /// scripts can read and write it synchronously.
-    cookies: std::sync::Mutex<CookieJar>,
-    pool: ConnectionPool,
+    cookies: Arc<std::sync::Mutex<CookieJar>>,
+    pool: Arc<ConnectionPool>,
+    /// What the page using this one asked for.
+    log: Arc<log::RequestLog>,
 }
 
 impl NetworkManager {
     pub fn new() -> Self {
         Self {
-            cache: Mutex::new(ResponseCache::new()),
-            cookies: std::sync::Mutex::new(CookieJar::new()),
-            pool: ConnectionPool::new(),
+            cache: Arc::new(Mutex::new(ResponseCache::new())),
+            cookies: Arc::new(std::sync::Mutex::new(CookieJar::new())),
+            pool: Arc::new(ConnectionPool::new()),
+            log: Default::default(),
         }
+    }
+
+    /// The same cache, cookies and connections for another page, with a request log of its own.
+    pub fn for_page(&self) -> Self {
+        Self { cache: Arc::clone(&self.cache), cookies: Arc::clone(&self.cookies), pool: Arc::clone(&self.pool), log: Default::default() }
+    }
+
+    pub fn log(&self) -> &log::RequestLog {
+        &self.log
+    }
+
+    /// The cookies a request to `url` sends, for the developer tools.
+    pub fn cookie_facts(&self, url: &str) -> Vec<crate::inspect::CookieFacts> {
+        self.jar().facts(url)
+    }
+
+    pub fn remove_cookie(&self, name: &str, domain: &str, path: &str) {
+        self.jar().remove(name, domain, path);
     }
 
     fn jar(&self) -> std::sync::MutexGuard<'_, CookieJar> {
@@ -136,6 +159,8 @@ impl NetworkManager {
             return Ok(direct(response));
         }
         if let Some(hit) = self.cache.lock().await.get(url) {
+            let id = self.log.begin(url, "GET", &headers);
+            self.log.end(id, Ok(&hit), true);
             return Ok(direct(hit));
         }
         let mut request = OutgoingRequest::get(url);
@@ -158,7 +183,7 @@ impl NetworkManager {
                     if attempt < MAX_RETRIES - 1 {
                         // Exponential backoff: wait 100ms, 200ms, 400ms
                         let delay_ms = 100 * (1 << attempt);
-                        log::warn!(target: "network", "Request failed (attempt {}/{}), retrying in {}ms: {}", 
+                        ::log::warn!(target: "network", "Request failed (attempt {}/{}), retrying in {}ms: {}", 
                             attempt + 1, MAX_RETRIES, delay_ms, last_error.as_ref().unwrap());
                         tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
                     }
@@ -175,6 +200,13 @@ impl NetworkManager {
     /// its response sets. Returns the response, the URL it came from and
     /// whether any redirect was followed.
     async fn fetch_hops(&self, spec: &OutgoingRequest) -> Result<(http::Response, String, bool), NetworkError> {
+        let id = self.log.begin(&spec.url, &spec.method, &spec.headers);
+        let result = self.fetch_hops_now(spec).await;
+        self.log.end(id, result.as_ref().map(|(response, ..)| response), false);
+        result
+    }
+
+    async fn fetch_hops_now(&self, spec: &OutgoingRequest) -> Result<(http::Response, String, bool), NetworkError> {
         const MAX_REDIRECTS: usize = 10;
         let mut method = spec.method.clone();
         let mut body = spec.body.clone();
@@ -214,7 +246,7 @@ impl NetworkManager {
                 // An idle pooled connection the server already closed:
                 // try once more on a new one.
                 Err(error) if reused && !matches!(error, NetworkError::Timeout(_)) => {
-                    log::debug!(target: "network", "Pooled connection failed ({error}), reconnecting");
+                    ::log::debug!(target: "network", "Pooled connection failed ({error}), reconnecting");
                     connection = self.pool.connect(&uri).await?;
                     send(&mut connection, &request).await?
                 }

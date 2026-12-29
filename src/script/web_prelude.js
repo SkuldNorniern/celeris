@@ -456,7 +456,10 @@
   // media devices) are absent rather than pretending to work.
   var userAgent = __celeris_user_agent;
   var languages = String(__celeris_languages).split(',');
-  var brands = [{ brand: 'Not.A/Brand', version: '99' }, { brand: 'Celeris', version: '0' }];
+  var product = __celeris_product;
+  var fullBrands = [{ brand: 'Not.A/Brand', version: '99.0.0.0' }, { brand: 'Celeris', version: __celeris_engine_version }];
+  if (product !== 'Celeris') fullBrands.push({ brand: product, version: __celeris_product_version });
+  var brands = fullBrands.map(function (one) { return { brand: one.brand, version: one.version.split('.')[0] }; });
   var userAgentData = {
     brands: brands,
     mobile: __celeris_hint_mobile,
@@ -467,8 +470,8 @@
         bitness: __celeris_hint_bitness,
         model: '',
         platformVersion: __celeris_hint_platform_version,
-        uaFullVersion: '0.1.0',
-        fullVersionList: [{ brand: 'Not.A/Brand', version: '99.0.0.0' }, { brand: 'Celeris', version: '0.1.0' }],
+        uaFullVersion: __celeris_product_version,
+        fullVersionList: fullBrands,
         wow64: false,
         formFactors: [__celeris_hint_mobile ? 'Mobile' : 'Desktop']
       };
@@ -482,12 +485,13 @@
   };
   var navigator = {
     userAgent: userAgent,
+    // These two, `product` and `productSub` are fixed by the HTML standard for every browser.
     appName: 'Netscape',
     appCodeName: 'Mozilla',
     appVersion: userAgent.replace(/^Mozilla\//, ''),
     product: 'Gecko',
     productSub: '20030107',
-    vendor: '',
+    vendor: product,
     vendorSub: '',
     platform: __celeris_platform,
     language: languages[0],
