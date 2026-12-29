@@ -1,3 +1,4 @@
+mod brotli;
 mod css;
 mod stack;
 mod dom;

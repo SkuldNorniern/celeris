@@ -225,7 +225,7 @@ impl NetworkManager {
                 .header("Connection", "keep-alive")
                 .header("User-Agent", user_agent::user_agent())
                 .header("Accept", "*/*")
-                .header("Accept-Encoding", "gzip, deflate, identity")
+                .header("Accept-Encoding", "gzip, deflate, br")
                 .header("Accept-Language", user_agent::accept_language());
             for (name, value) in &headers {
                 builder = builder.header(name.as_str(), value.as_str());

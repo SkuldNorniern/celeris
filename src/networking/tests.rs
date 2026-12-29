@@ -229,3 +229,10 @@ fn a_body_loses_its_byte_order_mark() {
     assert!(shown("data:text/html,GIF89a").contains("<img "), "a picture is told by its first bytes");
     assert!(shown("data:text/plain,<p>").contains("&lt;p></pre>"));
 }
+
+#[tokio::test]
+async fn a_reply_without_a_reason_or_with_an_odd_header_line_is_read() {
+    let base = serve(|_| "HTTP/1.1 200\r\nnot a header\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()).await;
+    let response = NetworkManager::new().fetch(&base).await.expect("fetch");
+    assert_eq!(response.body, b"ok");
+}

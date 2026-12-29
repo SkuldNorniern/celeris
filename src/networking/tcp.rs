@@ -1,5 +1,5 @@
 use crate::networking::{error::NetworkError, http, uri::Uri};
-use flate2::read::{GzDecoder, DeflateDecoder};
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use rustls::pki_types::ServerName;
 use std::io::Read;
 use std::sync::Arc;
@@ -36,6 +36,8 @@ fn tls_config() -> Arc<ClientConfig> {
 
 impl TcpConnection {
     const MAX_DECODED_BODY_BYTES: usize = 32 * 1024 * 1024; // 32 MiB safety cap
+    /// A small packed body must not fill the memory.
+    const MAX_UNPACKED_BODY_BYTES: usize = 128 * 1024 * 1024;
 
     pub async fn connect(uri: &Uri) -> Result<Self, NetworkError> {
         let is_https = uri.scheme() == "https";
@@ -303,18 +305,15 @@ impl TcpConnection {
             .map_err(|_| NetworkError::ParseError("Invalid status code".to_string()))?;
 
         let status_text = status_parts.collect::<Vec<_>>().join(" ");
-        if status_text.is_empty() {
-            return Err(NetworkError::ParseError("Missing status text".to_string()));
-        }
 
         let mut headers = http::Headers::new();
         for line in lines {
             if line.is_empty() {
                 break;
             }
-            let (name, value) = line.split_once(':').ok_or_else(|| {
-                NetworkError::HeaderParseError(format!("Invalid header line: {line}"))
-            })?;
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
             headers.append(name.trim().to_string(), value.trim().to_string());
         }
 
@@ -332,8 +331,8 @@ impl TcpConnection {
             }
         }
 
-        // Decompress Content-Encoding: gzip or deflate
-        body = decompress_body(&headers, body)?;
+        // Unpack Content-Encoding
+        body = decompress_body(&headers, body, Self::MAX_UNPACKED_BODY_BYTES)?;
 
         Ok(http::Response {
             version,
@@ -347,65 +346,46 @@ impl TcpConnection {
     }
 }
 
-fn decompress_body(headers: &http::Headers, body: Vec<u8>) -> Result<Vec<u8>, NetworkError> {
+/// Unpacks a `Content-Encoding`. No body may unpack to more than `limit` bytes.
+fn decompress_body(headers: &http::Headers, body: Vec<u8>, limit: usize) -> Result<Vec<u8>, NetworkError> {
     let Some(encoding) = headers.get("content-encoding") else {
         return Ok(body);
     };
-
-    // If body is empty, nothing to decompress
     if body.is_empty() {
-        log::debug!(target: "network", "Body is empty, skipping decompression");
         return Ok(body);
     }
 
     let encoding = encoding.trim().to_lowercase();
-    match encoding.as_str() {
+    let unpacked = match encoding.as_str() {
         "gzip" | "x-gzip" => {
-            // Check if body looks like gzip (starts with gzip magic bytes: 1f 8b)
-            if body.len() < 2 || body[0] != 0x1f || body[1] != 0x8b {
+            if !body.starts_with(&[0x1f, 0x8b]) {
                 log::warn!(target: "network", "Content-Encoding says gzip but body doesn't have gzip magic bytes, returning as-is");
                 return Ok(body);
             }
-            
-            let mut decoder = GzDecoder::new(&body[..]);
-            let mut decompressed = Vec::new();
-            match decoder.read_to_end(&mut decompressed) {
-                Ok(_) => {
-                    log::debug!(target: "network", "Successfully decompressed gzip body: {} -> {} bytes", body.len(), decompressed.len());
-                    Ok(decompressed)
-                }
-                Err(e) => {
-                    log::warn!(target: "network", "Gzip decompression failed: {}, body len: {}, will retry", e, body.len());
-                    // Return error to trigger retry instead of falling back
-                    // This ensures we get the correct data on retry
-                    Err(NetworkError::ParseError(
-                        format!("Gzip decompression failed: {}, body len: {}", e, body.len())
-                    ))
-                }
-            }
+            read_limited(GzDecoder::new(&body[..]), limit)
         }
-        "deflate" => {
-            let mut decoder = DeflateDecoder::new(&body[..]);
-            let mut decompressed = Vec::new();
-            match decoder.read_to_end(&mut decompressed) {
-                Ok(_) => {
-                    log::debug!(target: "network", "Successfully decompressed deflate body: {} -> {} bytes", body.len(), decompressed.len());
-                    Ok(decompressed)
-                }
-                Err(e) => {
-                    log::warn!(target: "network", "Deflate decompression failed: {}, body len: {}, returning body as-is", e, body.len());
-                    // Fallback: return body as-is
-                    Ok(body)
-                }
-            }
-        }
-        "identity" | "" => Ok(body),
+        // The standard says zlib data. Some servers send it bare.
+        "deflate" => read_limited(ZlibDecoder::new(&body[..]), limit).or_else(|_| read_limited(DeflateDecoder::new(&body[..]), limit)),
+        "br" => crate::brotli::decode(&body, limit).map_err(str::to_string),
+        "identity" | "" => return Ok(body),
         other => {
-            // Unknown encoding, return body as-is and log warning
             log::warn!(target: "network", "Unknown Content-Encoding: {}, returning raw body", other);
-            Ok(body)
+            return Ok(body);
         }
+    };
+    unpacked.map_err(|e| {
+        log::warn!(target: "network", "Unpacking {} failed: {}, body len: {}", encoding, e, body.len());
+        NetworkError::ParseError(format!("Unpacking {encoding} failed: {e}, body len: {}", body.len()))
+    })
+}
+
+fn read_limited(reader: impl Read, limit: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    reader.take(limit as u64 + 1).read_to_end(&mut out).map_err(|e| e.to_string())?;
+    if out.len() > limit {
+        return Err("the unpacked body is larger than allowed".to_string());
     }
+    Ok(out)
 }
 
 fn find_header_end(data: &[u8]) -> Option<usize> {
@@ -585,4 +565,34 @@ fn find_crlf(buf: &[u8], start: usize) -> Option<usize> {
         idx += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn packed(encoding: &str, body: Vec<u8>, limit: usize) -> Result<Vec<u8>, NetworkError> {
+        let mut headers = http::Headers::new();
+        headers.append("content-encoding".to_string(), encoding.to_string());
+        decompress_body(&headers, body, limit)
+    }
+
+    #[test]
+    fn bodies_are_unpacked_up_to_a_limit() {
+        let text = vec![b'a'; 100_000];
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(&text).unwrap();
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        zlib.write_all(&text).unwrap();
+        let mut bare = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        bare.write_all(&text).unwrap();
+        for (encoding, body) in [("gzip", gzip.finish().unwrap()), ("deflate", zlib.finish().unwrap()), ("deflate", bare.finish().unwrap())] {
+            assert_eq!(packed(encoding, body.clone(), 100_000).unwrap(), text);
+            assert!(packed(encoding, body, 99_999).is_err());
+        }
+        // "a", as the reference encoder writes it.
+        assert_eq!(packed("br", vec![0x0b, 0x00, 0x80, 0x61, 0x03], 1).unwrap(), b"a");
+        assert!(packed("br", vec![0x0b, 0x00, 0x80, 0x61], 1).is_err());
+    }
 }
