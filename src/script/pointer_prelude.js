@@ -472,7 +472,12 @@
       var dragged = dragItem.started;
       if (dragged) endDrag(x, y);
       dragItem = null;
-      if (dragged) { publish(); return; }
+      if (dragged) {
+        publish();
+        // :hover stood still while the drag went on.
+        __celeris_pointer_move(node, x, y);
+        return;
+      }
     }
     publish();
     settleCapture(x, y);
