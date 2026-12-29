@@ -2101,13 +2101,14 @@
   }
   // A link that is not a stylesheet (modulepreload, preload, prefetch, icon, ...) is fetched and
   // fires load or error once, on the element; without an href it fires error at once.
-  function insertedOtherLink(element) {
+  function insertedOtherLink(element, tell) {
     var href = element.getAttribute('href');
     var fired = false;
     function fire(ok) {
       if (fired) return;
       fired = true;
-      insertedFire(element, ok);
+      if (tell) tell(element, ok);
+      else insertedFire(element, ok);
     }
     if (!href) {
       setTimeout(function () { fire(false); }, 0);
@@ -2121,6 +2122,22 @@
       fire(false);
     });
   }
+  // The links of the page's markup. Its stylesheets are there before any script runs, but their
+  // events wait for the scripts that listen: `onload` in the markup needs none.
+  function markupFire(element, ok) {
+    function fire() { insertedFire(element, ok); }
+    if (document.readyState !== 'loading' || element.hasAttribute(ok ? 'onload' : 'onerror')) setTimeout(fire, 0);
+    else document.addEventListener('DOMContentLoaded', fire, { once: true });
+  }
+  window.__celeris_markup_links = function (failed) {
+    var links = document.querySelectorAll('link[rel][href]');
+    for (var i = 0; i < links.length; i++) {
+      var link = links[i], rel = link.getAttribute('rel').toLowerCase().split(/\s+/);
+      if (rel.indexOf('stylesheet') >= 0) markupFire(link, failed.indexOf(link.__celeris_node()) < 0);
+      // Of the hints, only what a page waits for is worth a request.
+      else if (rel.indexOf('preload') >= 0 && ((link.getAttribute('as') || '').toLowerCase() === 'style' || link.hasAttribute('onload'))) insertedOtherLink(link, markupFire);
+    }
+  };
   // A script runs once, wherever it is moved later.
   var startedScripts = new WeakSet();
   function insertedNode(child) {

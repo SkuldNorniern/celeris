@@ -1707,6 +1707,8 @@ impl Browser {
             if quirks {
                 self.script.run_host_call("document.compatMode = 'BackCompat';");
             }
+            let failed: Vec<String> = layout.sheets().iter().filter(|sheet| sheet.failed).map(|sheet| sheet.owner.to_string()).collect();
+            self.script.run_host_call(&format!("__celeris_markup_links([{}]);", failed.join(",")));
         }
         Ok(loading::Loading::new(shared_dom_root, layout, url.to_string(), base_url, base_uri, prefetch, self.config.enable_javascript))
     }
@@ -2409,7 +2411,7 @@ impl Browser {
             }
             match source {
                 CssSource::Inline(css, scope, owner) => {
-                    entries.push(rendering::SheetEntry { owner, key: css.clone(), rules: Vec::new(), scope, edited: false });
+                    entries.push(rendering::SheetEntry { owner, key: css.clone(), rules: Vec::new(), scope, edited: false, failed: false });
                     log::debug!(target: "browser", "Parsing inline CSS ({} chars)", css.len());
                     let mut parser = css::parser::CssParser::new(css.clone());
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parser.parse())) {
@@ -2424,7 +2426,7 @@ impl Browser {
                     }
                 }
                 CssSource::External(href, scope, owner) => {
-                    entries.push(rendering::SheetEntry { owner, key: href.clone(), rules: Vec::new(), scope, edited: false });
+                    entries.push(rendering::SheetEntry { owner, key: href.clone(), rules: Vec::new(), scope, edited: false, failed: true });
                     let Some(base) = base_uri else { continue };
                     let resolved = match base.resolve_reference(&href) {
                         Ok(r) => r,
@@ -2453,6 +2455,7 @@ impl Browser {
                         log::warn!(target: "browser", "Not using stylesheet {}: {}", resolved, reason);
                         continue;
                     }
+                    if let Some(entry) = entries.last_mut() { entry.failed = false; }
                     let css = css::rebase_urls(&networking::body_text(&response.body), &resolved.to_string());
                     log::debug!(target: "browser", "Parsing external CSS from {} ({} chars)", resolved, css.len());
                     let mut parser = css::parser::CssParser::new(css.clone());
@@ -4177,6 +4180,30 @@ window.addEventListener('mousemove', function (e) { console.log('mouse ' + e.cli
             "n none|50%|static|auto",
             "var 4px true",
         ]);
+    }
+
+    #[tokio::test]
+    async fn links_of_the_markup_tell_when_they_loaded_and_media_limits_sheets() {
+        let sheet = |id: &str| format!("data:text/css,%23{id}%20%7B%20color%3A%20red%20%7D");
+        let html = format!(
+            "<html><head><style media=print>#p {{ color: blue }}</style><link rel=stylesheet media=print href='{}' onload=\"this.media='all'\"><link rel=preload as=style href='{}' onload=\"this.rel='stylesheet'\"><link id=k rel=preload as=style href='{}'><link id=n rel=stylesheet media=print href='{}'><script>var k = document.getElementById('k'); k.addEventListener('load', function () {{ k.rel = 'stylesheet'; }}, {{ once: true }});</script></head><body><p id=a>a</p><p id=b>b</p><p id=c>c</p><p id=d>d</p><p id=p>p</p></body></html>",
+            sheet("a"), sheet("b"), sheet("c"), sheet("d"),
+        );
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        browser.load_html(&html, "https://example.test/").await.unwrap();
+        let mut last = String::new();
+        for _ in 0..200 {
+            browser.pump();
+            browser.evaluate_script("console.log('abcdp'.split('').map(function (i) { return getComputedStyle(document.getElementById(i)).color === 'rgb(255, 0, 0)' ? i : '-'; }).join(''), getComputedStyle(document.getElementById('p')).color);", "t.js").unwrap();
+            last = rx.try_iter().last().map(|line| line.1).unwrap_or_default();
+            if last.starts_with("abc") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(last, "abc-- rgb(0, 0, 0)");
     }
 
     #[tokio::test]

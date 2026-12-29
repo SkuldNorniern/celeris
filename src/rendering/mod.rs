@@ -567,6 +567,8 @@ pub struct LayoutService {
     sheets_edited: std::cell::Cell<bool>,
     /// The text of the stylesheet links inserted after load, by element.
     link_texts: std::cell::RefCell<std::collections::HashMap<usize, String>>,
+    /// The `media` of the sheets the rules were last built from, by element.
+    sheet_media: std::cell::RefCell<HashMap<usize, String>>,
     /// The document's scroll offset, in page pixels, kept within the page.
     scroll: std::cell::Cell<(f32, f32)>,
     /// The overflow containers scrolled since the page was last told.
@@ -619,6 +621,24 @@ pub struct SheetEntry {
     pub scope: Option<usize>,
     /// A script changed the rules, which the text no longer tells.
     pub edited: bool,
+    /// Its file did not come.
+    pub failed: bool,
+}
+
+/// A `<style>` or stylesheet link of the page: its text or address, and the `media` it is for.
+struct SheetNode {
+    owner: usize,
+    key: String,
+    is_style: bool,
+    scope: Option<usize>,
+    media: Option<String>,
+}
+
+fn sheet_media(node: &crate::dom::Node) -> Option<String> {
+    if node.is_element("link") && node.get_attribute("disabled").is_some() {
+        return Some("not all".into());
+    }
+    node.get_attribute("media").map(str::trim).filter(|media| !media.is_empty() && !media.eq_ignore_ascii_case("all")).map(str::to_string)
 }
 
 /// What a document (`None`) or a shadow root adopted.
@@ -645,9 +665,8 @@ pub(crate) fn parse_css(text: &str) -> Vec<crate::css::rules::Rule> {
 }
 
 /// The `<style>` elements (keyed by their text) and `<link rel=stylesheet>`
-/// elements (keyed by their href) under `node`, in document order, as
-/// `(element, key, is_style, shadow root)`.
-fn collect_sheet_nodes(node: &crate::dom::Node, scope: Option<usize>, out: &mut Vec<(usize, String, bool, Option<usize>)>) {
+/// elements (keyed by their href) under `node`, in document order.
+fn collect_sheet_nodes(node: &crate::dom::Node, scope: Option<usize>, out: &mut Vec<SheetNode>) {
     if node.is_element("template") {
         return;
     }
@@ -662,14 +681,14 @@ fn collect_sheet_nodes(node: &crate::dom::Node, scope: Option<usize>, out: &mut 
                     _ => None,
                 })
                 .collect();
-            out.push((node.id(), text, true, scope));
+            out.push(SheetNode { owner: node.id(), key: text, is_style: true, scope, media: sheet_media(node) });
         } else if tag_name.eq_ignore_ascii_case("link") {
             let stylesheet = attributes.iter().any(|a| {
                 a.name.eq_ignore_ascii_case("rel")
                     && a.value.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet"))
             });
             if let Some(href) = attributes.iter().find(|a| a.name.eq_ignore_ascii_case("href")).filter(|_| stylesheet) {
-                out.push((node.id(), href.value.clone(), false, scope));
+                out.push(SheetNode { owner: node.id(), key: href.value.clone(), is_style: false, scope, media: sheet_media(node) });
             }
         }
     }
@@ -706,6 +725,7 @@ impl LayoutService {
             sheets: std::cell::RefCell::new(Vec::new()),
             sheets_edited: Default::default(),
             link_texts: std::cell::RefCell::new(std::collections::HashMap::new()),
+            sheet_media: Default::default(),
             image_changes: std::cell::RefCell::new(Vec::new()),
             scroll: std::cell::Cell::new((0.0, 0.0)),
             scrolled: std::cell::RefCell::new(Vec::new()),
@@ -806,9 +826,23 @@ impl LayoutService {
         }
         let mut trees: Vec<Tree> = vec![Tree { scope: None, text: String::new(), rules: Vec::new() }];
         let mut at: HashMap<Option<usize>, usize> = HashMap::from([(None, 0)]);
+        let mut nodes = Vec::new();
+        collect_sheet_nodes(&self.root.borrow(), None, &mut nodes);
+        let media: HashMap<usize, String> = nodes.into_iter().filter_map(|node| Some((node.owner, node.media?))).collect();
+        // A sheet for some media only is one `@media` group.
+        let grouped: HashMap<usize, [crate::css::rules::Rule; 1]> = sheets
+            .iter()
+            .filter_map(|entry| {
+                let condition = media.get(&entry.owner)?.clone();
+                let rules = entry.rules.iter().cloned().map(Box::new).collect();
+                Some((entry.owner, [crate::css::rules::Rule::AtRule(crate::css::rules::AtRule::Media { condition, rules })]))
+            })
+            .collect();
         let own = sheets.iter().map(|entry| {
             let mark = if entry.edited { format!("{}:", entry.owner) } else { String::new() };
-            (entry.scope, format!("{mark}{}:{}", entry.rules.len(), entry.key), entry.rules.as_slice())
+            let only = media.get(&entry.owner).map_or("", String::as_str);
+            let rules = grouped.get(&entry.owner).map_or(entry.rules.as_slice(), |group| group.as_slice());
+            (entry.scope, format!("{mark}{}:{only}:{}", entry.rules.len(), entry.key), rules)
         });
         for (scope, text, rules) in own.chain(adopted.iter().map(|entry| (entry.scope, entry.text.clone(), entry.rules.as_slice()))) {
             let index = *at.entry(scope).or_insert_with(|| {
@@ -840,6 +874,7 @@ impl LayoutService {
             *self.styles.borrow_mut() = crate::css::style::StyleEngine::new(sheet);
             *self.built_from.borrow_mut() = texts;
         }
+        *self.sheet_media.borrow_mut() = media.clone();
         self.shadowed.set(shadowed);
         *self.scopes.borrow_mut() = scopes;
         self.mark_dirty();
@@ -857,7 +892,8 @@ impl LayoutService {
         let mut previous: Vec<Option<SheetEntry>> = previous.into_iter().map(Some).collect();
         let mut changed = found.len() != before.len();
         let mut next = Vec::new();
-        for (at, (owner, key, is_style, scope)) in found.into_iter().enumerate() {
+        for (at, SheetNode { owner, key, is_style, scope, media }) in found.into_iter().enumerate() {
+            changed |= self.sheet_media.borrow().get(&owner) != media.as_ref();
             let same = |entry: &Option<SheetEntry>| entry.as_ref().is_some_and(|entry| entry.owner == owner && entry.key == key);
             let known = previous.iter().position(same);
             changed |= known != Some(at);
@@ -869,12 +905,12 @@ impl LayoutService {
                 None if is_style => {
                     // Components repeat their styles in every instance.
                     let twin = next.iter().find(|entry: &&SheetEntry| entry.key == key && !entry.edited).map(|entry| entry.rules.clone());
-                    next.push(SheetEntry { owner, rules: twin.unwrap_or_else(|| parse_css(&key)), key, scope, edited: false });
+                    next.push(SheetEntry { owner, rules: twin.unwrap_or_else(|| parse_css(&key)), key, scope, edited: false, failed: false });
                 }
                 // A stylesheet link whose text arrived (inserted after load): its rules.
                 None => {
                     let rules = self.link_texts.borrow().get(&owner).map(|text| parse_css(text)).unwrap_or_default();
-                    next.push(SheetEntry { owner, rules, key, scope, edited: false });
+                    next.push(SheetEntry { owner, rules, key, scope, edited: false, failed: false });
                 }
             }
         }
