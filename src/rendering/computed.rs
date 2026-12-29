@@ -3250,7 +3250,9 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
                 },
                 Value::Length(n, Unit::Percent) => LineHeight::Px(n / 100.0 * style.font_size),
                 Value::Length(n, Unit::Em) => LineHeight::Px(n * style.font_size),
-                other => match len(other).and_then(|l| l.resolve(0.0)) {
+                // `calc(16 / 13)` is a plain number, as `1.23` is.
+                Value::Function(..) if let Some(n) = number(value) => LineHeight::Factor(n),
+                other => match len(other).and_then(|l| l.resolve(style.font_size)) {
                     Some(px) => LineHeight::Px(px),
                     None => style.line_height,
                 },
@@ -3802,6 +3804,26 @@ mod tests {
 
     fn viewport() -> Viewport {
         Viewport { width: 1000.0, height: 800.0 }
+    }
+
+    #[test]
+    fn a_line_height_of_a_calculated_number_scales_the_font() {
+        let of = |css: &str| {
+            let mut style = Style::initial();
+            let parent = style.clone();
+            let sheet = crate::css::parser::CssParser::new(format!("a{{font-size:10px;line-height:{css}}}")).parse();
+            for rule in sheet.style_rules() {
+                if let crate::css::rules::Rule::StyleRule { declarations, .. } = rule {
+                    for d in declarations {
+                        apply(&d.property, &d.value, &mut style, &parent, viewport());
+                    }
+                }
+            }
+            style.line_height
+        };
+        assert_eq!(of("calc(16 / 8)"), LineHeight::Factor(2.0));
+        assert_eq!(of("calc(100% + 4px)"), LineHeight::Px(14.0));
+        assert_eq!(of("150%"), LineHeight::Px(15.0));
     }
 
     #[test]
