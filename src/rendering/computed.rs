@@ -2412,6 +2412,26 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
     if tag == "input" && node.get_attribute("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")) {
         style.display = Display::None;
     }
+    if node.get_attribute("popover").is_some() {
+        if node.get_attribute("data-celeris-popover").is_none() {
+            if !(tag == "dialog" && node.get_attribute("open").is_some()) {
+                style.display = Display::None;
+            }
+        } else {
+            style.display = Display::Block;
+            style.position = Position::Fixed;
+            style.inset = [Len::ZERO; 4];
+            style.margin = [Len::Auto; 4];
+            style.padding = [em(0.25); 4];
+            style.border = [2.0; 4];
+            style.border_color = [Color::new(0, 0, 0, 255); 4];
+            style.background = Some(Color::new(255, 255, 255, 255));
+            style.color = Color::new(0, 0, 0, 255);
+            style.content_widths[0] = Some(ContentSize::Fit);
+            style.content_height = true;
+            style.z_index = Some(i32::MAX);
+        }
+    }
     if tag == "video" {
         style.fit = Fit::Contain;
     }

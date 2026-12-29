@@ -22,6 +22,10 @@ fn input_type(node: &Node) -> String {
 struct Kept {
     default: Option<Option<String>>,
     message: String,
+    /// What a custom element submits: names (none for the element's own) and values.
+    entries: Vec<(Option<String>, String)>,
+    /// The states a custom element gave itself, for `:state()`.
+    states: Vec<String>,
 }
 
 thread_local! {
@@ -44,6 +48,22 @@ pub fn set_message(id: usize, message: &str) -> bool {
         *own = message.to_string();
         changed
     })
+}
+
+pub fn set_entries(id: usize, entries: Vec<(Option<String>, String)>) {
+    KEPT.with_borrow_mut(|kept| kept.entry(id).or_default().entries = entries);
+}
+
+pub fn entries_of(id: usize) -> Vec<(Option<String>, String)> {
+    KEPT.with_borrow(|kept| kept.get(&id).map(|own| own.entries.clone()).unwrap_or_default())
+}
+
+pub fn set_states(id: usize, states: Vec<String>) {
+    KEPT.with_borrow_mut(|kept| kept.entry(id).or_default().states = states);
+}
+
+pub fn has_state(id: usize, state: &str) -> bool {
+    KEPT.with_borrow(|kept| kept.get(&id).is_some_and(|own| own.states.iter().any(|one| one == state)))
 }
 
 /// Drops what is kept for controls of a page that is gone.

@@ -137,6 +137,14 @@ const SET_MESSAGE: u32 = 7060;
 /// `input.__celerisTyped`: the field's text as typed, which need not be a value of its type.
 const TYPED_GET: u32 = 7061;
 const TYPED_SET: u32 = 7062;
+/// `element.__celerisAnimate(key, css, delay, duration, iterations, start, direction, fill, current, rate)`:
+/// starts or changes an animation (see `motion_prelude.js`); with the key alone, ends it.
+const ANIMATE: u32 = 7063;
+/// `element.__celerisSetFormValue(name, value, ...)`: what a custom element submits.
+const SET_FORM_VALUE: u32 = 7064;
+/// `element.__celerisSetStates(text)`: a custom element's states, one on each line.
+const SET_STATES: u32 = 7065;
+const INNER_TEXT_GET: u32 = 7066;
 /// `document.__celerisSetAdoptedCss(text, root)`: adds the rules of CSS text to the page or to a shadow root.
 const SET_ADOPTED_CSS: u32 = 7003;
 /// `document.__celerisParseCss(text)`: the rules of CSS text as JSON, for the CSSOM.
@@ -555,10 +563,13 @@ impl DocumentHost {
             (DECLARED, "__celerisDeclared", 1),
             (FAULTS, "__celerisFaults", 0),
             (SET_MESSAGE, "__celerisSetMessage", 1),
+            (ANIMATE, "__celerisAnimate", 10),
+            (SET_FORM_VALUE, "__celerisSetFormValue", 2),
+            (SET_STATES, "__celerisSetStates", 1),
             (VALIDATION_MESSAGE, "__celerisValidationMessage", 0),
         ]);
         accessors(heap, element_proto, &[
-            ("innerText", TEXT_GET, Some(TEXT_SET)),
+            ("innerText", INNER_TEXT_GET, Some(TEXT_SET)),
             ("__celerisTyped", TYPED_GET, Some(TYPED_SET)),
             ("offsetParent", OFFSET_PARENT, None),
             ("offsetLeft", OFFSET_LEFT, None),
@@ -1622,6 +1633,55 @@ impl DocumentHost {
                 if let Some(layout) = &self.layout
                     && layout.set_message(id, &string_argument(args, 0)?)
                 {
+                    layout.mark_dirty();
+                }
+                Ok(Value::Undefined)
+            }
+            ANIMATE => {
+                use crate::rendering::animation::{Direction, Timing};
+                let number = |i: usize| match args.get(i) {
+                    Some(Value::Int(n)) => f64::from(*n),
+                    Some(Value::Number(n)) if !n.is_nan() => *n,
+                    _ => 0.0,
+                };
+                let Some(layout) = &self.layout else { return Ok(Value::Undefined) };
+                let key = number(0) as u32;
+                if args.len() < 2 {
+                    layout.stop_animating(id, key);
+                    return Ok(Value::Undefined);
+                }
+                let timing = Timing {
+                    delay: number(2),
+                    duration: number(3),
+                    count: number(4),
+                    start: number(5),
+                    direction: [Direction::Normal, Direction::Reverse, Direction::Alternate, Direction::AlternateReverse][number(6) as usize % 4],
+                    fill: [(false, false), (false, true), (true, false), (true, true)][number(7) as usize % 4],
+                    current: number(8),
+                    rate: number(9),
+                };
+                layout.animate(id, key, &string_argument(args, 1)?, timing);
+                Ok(Value::Undefined)
+            }
+            INNER_TEXT_GET => {
+                let shown = self.layout.as_ref().and_then(|layout| layout.inner_text(id));
+                Ok(Value::String(JsStr::from(shown.unwrap_or_else(|| self.text_of(id)))))
+            }
+            SET_FORM_VALUE => {
+                let mut entries = Vec::new();
+                for pair in args.chunks_exact(2) {
+                    let name = if matches!(pair[0], Value::Null) { None } else { Some(string_value(&pair[0])?) };
+                    entries.push((name, string_value(&pair[1])?));
+                }
+                if let Some(layout) = &self.layout {
+                    layout.set_internals(id, |id| crate::forms::set_entries(id, entries));
+                }
+                Ok(Value::Undefined)
+            }
+            SET_STATES => {
+                let states = string_argument(args, 0)?.lines().map(str::to_string).collect();
+                if let Some(layout) = &self.layout {
+                    layout.set_internals(id, |id| crate::forms::set_states(id, states));
                     layout.mark_dirty();
                 }
                 Ok(Value::Undefined)

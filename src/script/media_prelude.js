@@ -580,7 +580,7 @@
   if (!navigator.userActivation) {
     Object.defineProperty(navigator, 'userActivation', { configurable: true, enumerable: true, value: {
       get hasBeenActive() { return window.__celeris_user_active === true; },
-      get isActive() { return window.__celeris_user_active === true; }
+      get isActive() { return performance.now() - window.__celeris_active_at < 5000; }
     } });
   }
 

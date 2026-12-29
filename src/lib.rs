@@ -1713,6 +1713,10 @@ impl Browser {
             self.script.set_page(url, self.css_viewport());
             self.script.run_host_call(&format!("window.__celeris_prefers_dark = {};", self.dark));
             self.script.bind_document(Rc::clone(&shared_dom_root));
+            if let Some(doctype) = parser.doctype() {
+                let quoted = |text: Option<&str>| format!("'{}'", text.unwrap_or("").replace('\\', "\\\\").replace('\'', "\\'").replace(['\n', '\r', '\u{2028}', '\u{2029}'], " "));
+                self.script.run_host_call(&format!("__celeris_set_doctype({}, {}, {});", quoted(Some(&doctype.name)), quoted(doctype.public.as_deref()), quoted(doctype.system.as_deref())));
+            }
             if quirks {
                 self.script.run_host_call("document.compatMode = 'BackCompat';");
             }
@@ -5022,6 +5026,74 @@ window.__log = log;
         // A page's own reading of half-typed text is empty, and what was typed stays.
         assert_eq!(ask("n.required = true; n.__celerisTyped = '-'; console.log(n.value === '', n.__celerisTyped, n.validity.badInput)"), "true - true");
         assert_eq!(ask("var made = document.createElement('input'); made.type = 'url'; made.value = 'foo'; console.log(made.validity.typeMismatch); made.value = ' http://a.b '; console.log(made.validity.valid, made.value)"), "true|true http://a.b");
+    }
+
+    /// Runs `script` in a page of `html` and returns what it logged, tasks and all.
+    async fn told(html: &str, script: &str) -> Vec<String> {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/page").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let mut out = page_log(&mut browser, &rx, script);
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            browser.pump();
+        }
+        out.extend(rx.try_iter().map(|(_, text)| text));
+        out
+    }
+
+    #[tokio::test]
+    async fn popovers_open_and_close() {
+        let html = "<!DOCTYPE html><body style='margin:0'><button id=b popovertarget=p>o</button><div id=p popover><button id=c popovertarget=q>i</button><div id=q popover>한글</div></div><div id=m popover=manual>m</div></body>";
+        let got = told(html, "var log = []; p.addEventListener('beforetoggle', function (e) { log.push(e.oldState + '>' + e.newState); }); p.addEventListener('toggle', function (e) { console.log('toggle ' + e.newState); });
+            var r = [p.offsetHeight]; b.click(); r.push(p.offsetHeight > 0, p.matches(':popover-open')); c.click(); r.push(q.offsetHeight > 0, p.matches(':popover-open'));
+            m.showPopover(); r.push(q.matches(':popover-open')); p.hidePopover(); r.push(q.matches(':popover-open'), p.offsetHeight, m.matches(':popover-open'), log.join());
+            try { document.body.showPopover(); } catch (e) { r.push(e.name); } console.log(r.join(' '), document.doctype.name, document.doctype instanceof DocumentType);").await;
+        assert_eq!(got, ["0 true true true true true false 0 true closed>open,open>closed NotSupportedError html true", "toggle closed"]);
+    }
+
+    #[tokio::test]
+    async fn locks_and_tasks_take_their_turns() {
+        let got = told("<body></body>", "var log = [], held = new Promise(function (r) { window.go = r; });
+            navigator.locks.request('a', function (lock) { log.push(lock.mode); return held; }).then(function () { log.push('one'); });
+            navigator.locks.request('a', { mode: 'shared' }, function () { log.push('two'); return 2; }).then(function (v) { log.push(v); });
+            navigator.locks.request('a', { ifAvailable: true }, function (lock) { log.push(String(lock)); });
+            scheduler.postTask(function () { log.push('low'); }, { priority: 'background' }); scheduler.postTask(function () { log.push('high'); go(); }, { priority: 'user-blocking' });
+            setTimeout(function () { console.log(log.join()); }, 40);").await;
+        assert_eq!(got, ["exclusive,null,high,one,two,2,low"]);
+    }
+
+    #[tokio::test]
+    async fn custom_elements_take_part_in_forms() {
+        let html = "<body><style>x-a:state(on){width:50px;display:block}</style><form id=f><input name=i value=1><x-a id=a name=n></x-a><input name=j value=2></form></body>";
+        let got = told(html, "customElements.define('x-a', class extends HTMLElement { static formAssociated = true; constructor() { super(); this.own = this.attachInternals(); } });
+            a.own.setFormValue('값'); a.own.states.add('on'); a.own.setValidity({ customError: true }, 'no');
+            console.log(new URLSearchParams(new FormData(f)).toString(), a.offsetWidth, a.own.form === f, a.own.validity.customError, a.own.checkValidity(), a.matches(':state(on)'));").await;
+        assert_eq!(got, ["i=1&n=%EA%B0%92&j=2 50 true true false true"]);
+    }
+
+    #[tokio::test]
+    async fn inner_text_reads_as_shown() {
+        let html = "<body><div id=a>  one <b>two</b>  three<br>four<script>x</script><style>y</style><p>para</p><span style='display:none'>gone</span>end<table><tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></table><pre> a\n b</pre></div><div id=h hidden>kept  as is</div></body>";
+        let got = told(html, "console.log(JSON.stringify([a.innerText, h.innerText]));").await;
+        assert_eq!(got, [r#"["one two three\nfour\n\npara\n\nend\n1\t2\n3\n a\n b","kept  as is"]"#]);
+    }
+
+    #[tokio::test]
+    async fn the_clipboard_takes_text_only_after_the_user_acted() {
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html("<body style='margin:0'><button id=b style='width:100px;height:50px'>copy</button><textarea id=t>abc</textarea></body>", "https://example.test/copy").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let early = page_log(&mut browser, &rx, "navigator.clipboard.writeText('early').catch(function (e) { console.log(e.name, document.execCommand('copy')); }); b.onclick = function () { navigator.clipboard.writeText('복사'); };");
+        assert_eq!(early, ["NotAllowedError false"]);
+        assert_eq!(browser.take_clipboard_request(), None);
+        browser.pointer_down(10.0, 10.0);
+        browser.pointer_up(10.0, 10.0);
+        assert_eq!(browser.take_clipboard_request(), Some(super::ClipboardRequest::Copy("복사".to_string())));
+        page_log(&mut browser, &rx, "t.focus(); t.select(); console.log(document.execCommand('copy'));");
+        assert_eq!(browser.take_clipboard_request(), Some(super::ClipboardRequest::Copy("abc".to_string())));
     }
 
     #[tokio::test]

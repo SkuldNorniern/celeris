@@ -209,7 +209,16 @@
     if (form === undefined) return;
     if (!form || form.tagName !== 'FORM') throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
     var data = this;
-    Array.prototype.forEach.call(form.elements, function (control) {
+    var listed = Array.prototype.slice.call(form.elements), customs = !window.__celeris_custom_parts ? [] : Array.prototype.filter.call(form.querySelectorAll('*'), function (node) { return node.__celerisFormParts !== undefined; });
+    // Custom elements that take part in forms have their place among the controls.
+    if (customs.length) listed = listed.concat(customs).sort(function (a, b) { return a.compareDocumentPosition(b) & 4 ? -1 : 1; });
+    listed.forEach(function (control) {
+      if (control.__celerisFormParts !== undefined) {
+        var own = control.__celerisFormParts, called = control.getAttribute('name');
+        if (own instanceof FormData) own.forEach(function (value, name) { data.append(name, value); });
+        else if (own !== null && called && !control.hasAttribute('disabled')) data.append(called, own);
+        return;
+      }
       if (control.disabled || control.closest('datalist')) return;
       var group = control.closest('fieldset[disabled]');
       if (group && !(group.firstElementChild && group.firstElementChild.tagName === 'LEGEND' && group.firstElementChild.contains(control))) return;

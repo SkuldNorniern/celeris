@@ -239,6 +239,8 @@
       }
     } else if (control && control.type === 'reset' && (kind || control.tagName === 'BUTTON')) {
       if (control.form) control.form.reset();
+    } else if (control && (control.tagName === 'BUTTON' || kind === 'button')) {
+      window.__celeris_invoke(control);
     } else if (control && control.tagName === 'SUMMARY') {
       var details = control.parentNode;
       if (details && details.tagName === 'DETAILS') details.open = !details.open;
@@ -413,6 +415,7 @@
   window.__celeris_pointer_holds = false;
 
   window.__celeris_pointer_down = function (node, x, y, button, clicks) {
+    window.__celeris_active_at = performance.now();
     __celeris_pointer_prevented = false;
     __celeris_pointer_holds = false;
     window.__celeris_user_active = true;
@@ -518,6 +521,7 @@
   };
 
   // Clipboard requests the host reads back after a key: { kind: 'copy' | 'cut' | 'paste', text }.
+  window.__celeris_active_at = -Infinity;
   window.__celeris_clipboard_kind = '';
   window.__celeris_clipboard_text = '';
   function clipboardEvent(type, target, text) {
@@ -593,6 +597,22 @@
     }
     return null;
   }
+  window.Document.prototype.execCommand = function (command, ui, value) {
+    var target = focused || document.body;
+    switch (String(command).toLowerCase()) {
+      case 'copy': case 'cut':
+        if (!navigator.userActivation.isActive) return false;
+        return editingKey(target, String(command)[0].toLowerCase() === 'c' && String(command).length === 4 ? 'c' : 'x', 2, 'keydown');
+      case 'selectall': return editingKey(target, 'a', 2, 'keydown');
+      case 'undo': return editingKey(target, 'z', 2, 'keydown');
+      case 'redo': return editingKey(target, 'y', 2, 'keydown');
+      case 'inserttext':
+        if (!isTextField(target)) return false;
+        window.__celeris_text(String(value === undefined ? '' : value));
+        return true;
+      default: return false;
+    }
+  };
   // Handles the editing keys for the focused element; true when it acted.
   function editingKey(target, key, mods, type) {
     var shift = (mods & 8) !== 0;
@@ -615,7 +635,10 @@
       var kind = (key === 'c' || key === 'C') ? 'copy' : 'cut';
       var selected = isFieldElement(target) ? valueOf(target).slice(caretOf(target).start, caretOf(target).end) : (window.__celeris_selection_range && window.__celeris_selection_range() ? selectedBlockText(window.__celeris_selection_range()) : '');
       var result = clipboardEvent(kind, target, selected);
-      if (!result.prevented) {
+      if (result.prevented) {
+        // The page did the copying itself, and says what goes on the clipboard.
+        if (result.text !== undefined) { window.__celeris_clipboard_kind = kind; window.__celeris_clipboard_text = result.text; }
+      } else {
         var text = result.text !== undefined ? result.text : selected;
         window.__celeris_clipboard_kind = kind;
         window.__celeris_clipboard_text = text;
@@ -1344,7 +1367,7 @@
     return true;
   };
   window.__celeris_key = function (type, key, code, mods) {
-    if (key !== 'Escape') window.__celeris_user_active = true;
+    if (key !== 'Escape') { window.__celeris_user_active = true; window.__celeris_active_at = performance.now(); }
     resetKeyResults();
     keyboardFocus = true;
     var target = focused || document.body;

@@ -207,7 +207,7 @@ pub fn layout(root: &Node, cascade: &Cascade, measure: &dyn TextMeasure, viewpor
 }
 
 /// What of `node` is laid out: all its children, but only the summary of a closed `<details>`.
-fn shown(node: &Node) -> impl Iterator<Item = &Node> {
+pub(super) fn shown(node: &Node) -> impl Iterator<Item = &Node> {
     let closed = node.is_element("details") && node.get_attribute("open").is_none();
     let summary = if closed { node.children().iter().find(|child| child.is_element("summary")).map(Node::id) } else { None };
     node.children().iter().filter(move |child| !closed || summary == Some(child.id()) || child.is_element(GENERATED_TAG))

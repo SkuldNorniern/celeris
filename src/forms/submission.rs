@@ -81,6 +81,15 @@ pub(crate) fn entries(root: &Node, form: &Node, submitter: usize) -> Vec<Entry> 
 fn control(node: &Node, submitter: usize, out: &mut Vec<Entry>) {
     let name = node.get_attribute("name").unwrap_or("");
     let mut push = |name: &str, value: String| out.push(Entry { name: name.to_string(), value, file: false });
+    if node.tag_name().is_some_and(|tag| tag.contains('-')) {
+        for (own, value) in super::entries_of(node.id()) {
+            let name = own.as_deref().unwrap_or(name);
+            if !name.is_empty() {
+                push(name, value);
+            }
+        }
+        return;
+    }
     if node.is_element("input") {
         let kind = super::input_type(node);
         if kind == "image" {

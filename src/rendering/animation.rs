@@ -137,6 +137,30 @@ struct Run {
     done: bool,
 }
 
+/// How an animation a script made runs, as its `Animation` object last told.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// In milliseconds.
+    pub delay: f64,
+    pub duration: f64,
+    pub count: f64,
+    /// The iteration it starts in, with fractions.
+    pub start: f64,
+    pub direction: Direction,
+    pub fill: (bool, bool),
+    /// Where it was at the moment it was told, and how fast it goes from there. 0 holds it.
+    pub current: f64,
+    pub rate: f64,
+}
+
+struct Scripted {
+    key: u32,
+    frames: Keyframes,
+    easing: Easing,
+    timing: Timing,
+    told: f64,
+}
+
 struct Change {
     property: &'static str,
     from: Rc<Style>,
@@ -162,6 +186,8 @@ pub struct Motion {
     pub keyframes: Arc<HashMap<String, Keyframes>>,
     runs: HashMap<usize, Vec<Run>>,
     changes: HashMap<usize, Vec<Change>>,
+    /// What `element.animate()` started, in the order it was.
+    scripted: HashMap<usize, Vec<Scripted>>,
     last: HashMap<usize, Shown>,
     seen: HashSet<usize>,
     /// The elements that look different at the next moment.
@@ -204,10 +230,88 @@ impl Motion {
         self.events.push(MotionEvent { node: host_of(node), kind, name: name.to_string(), elapsed: elapsed / 1000.0, pseudo });
     }
 
+    /// Starts an animation of a script, or tells how one goes on.
+    pub fn script(&mut self, node: usize, key: u32, now: f64, css: &str, timing: Timing) {
+        let sheet = crate::css::parser::CssParser::new(css.to_string()).parse();
+        let mut frames = Keyframes::new();
+        let mut easing = Easing::Linear;
+        for rule in sheet.rules() {
+            match rule {
+                crate::css::Rule::AtRule(crate::css::rules::AtRule::Keyframes { keyframes: rules, .. }) => frames = keyframes(rules),
+                crate::css::Rule::StyleRule { declarations, .. } => easing = declarations.first().and_then(|d| computed::easing(&d.value)).unwrap_or(easing),
+                _ => {}
+            }
+        }
+        let made = Scripted { key, frames, easing, timing, told: now };
+        let own = self.scripted.entry(node).or_default();
+        match own.iter_mut().find(|one| one.key == key) {
+            Some(known) => *known = made,
+            None => own.push(made),
+        }
+    }
+
+    /// Ends an animation of a script.
+    pub fn unscript(&mut self, node: usize, key: u32) -> bool {
+        let Some(own) = self.scripted.get_mut(&node) else { return false };
+        let before = own.len();
+        own.retain(|one| one.key != key);
+        let ended = own.len() != before;
+        if own.is_empty() {
+            self.scripted.remove(&node);
+        }
+        ended
+    }
+
+    fn with_scripted(&mut self, node: usize, base: Rc<Style>, parent: &Style, viewport: Viewport) -> Rc<Style> {
+        let Some(own) = self.scripted.get(&node) else { return base };
+        let mut out: Option<Style> = None;
+        let (mut stamped, mut moves, mut wake) = (false, false, None::<f64>);
+        for Scripted { frames, easing, timing, told, .. } in own {
+            let local = timing.current + (self.now - told) * timing.rate - timing.delay;
+            let whole = if timing.duration > 0.0 && timing.count > 0.0 { timing.duration * timing.count } else { 0.0 };
+            let passed = if local < 0.0 {
+                if timing.rate > 0.0 {
+                    wake = Some(wake.map_or(f64::MAX, |at| at).min(self.now - local / timing.rate));
+                }
+                if !timing.fill.0 { continue }
+                0.0
+            } else if local >= whole {
+                moves |= timing.rate < 0.0;
+                if !timing.fill.1 { continue }
+                timing.count
+            } else {
+                moves |= timing.rate != 0.0;
+                local / timing.duration
+            } + timing.start;
+            let ended = passed > 0.0 && passed.fract() == 0.0 && local >= whole;
+            let (iteration, at) = if ended { (passed - 1.0, 1.0) } else { (passed.floor(), passed.fract() as f32) };
+            let odd = iteration as u64 % 2 == 1;
+            let backwards = match timing.direction {
+                Direction::Normal => false,
+                Direction::Reverse => true,
+                Direction::Alternate => odd,
+                Direction::AlternateReverse => !odd,
+            };
+            let at = easing.at(if backwards { 1.0 - at } else { at });
+            stamped |= sample(frames, at, Easing::Linear, out.get_or_insert_with(|| (*base).clone()), parent, viewport);
+        }
+        if moves {
+            self.moving.insert(node);
+        }
+        if let Some(at) = wake {
+            self.wake_at(at);
+        }
+        let Some(mut style) = out else { return base };
+        if stamped {
+            style.stamp = super::flow::next_stamp();
+        }
+        Rc::new(style)
+    }
+
     /// What `node` shows now, when its computed style is `base`.
     pub fn show(&mut self, node: usize, base: Rc<Style>, parent: &Style, viewport: Viewport) -> Rc<Style> {
         if base.animations.is_none() && base.transitions.is_none() && !self.last.contains_key(&node) {
-            return base;
+            return self.with_scripted(node, base, parent, viewport);
         }
         if base.display == Display::None {
             return base;
@@ -220,7 +324,7 @@ impl Motion {
             self.runs.remove(&node);
         }
         self.last.insert(node, Shown { layout: self.layout, base, shown: Rc::clone(&shown) });
-        shown
+        self.with_scripted(node, shown, parent, viewport)
     }
 
     fn transitioned(&mut self, node: usize, base: &Rc<Style>) -> Rc<Style> {
@@ -795,6 +899,28 @@ mod tests {
         assert_eq!(colours(&mut browser)[0].1, 200.0);
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(!browser.pump(), "it is over");
+    }
+
+    #[tokio::test]
+    async fn a_script_animates_an_element() {
+        let html = "<html><head><style>body{margin:0} #a{height:10px;width:100px;background:#010203}</style></head><body><div id=a></div></body></html>";
+        let mut browser = page(html, true).await;
+        let mut ask = |browser: &mut crate::Browser, script: &str| { browser.evaluate_script(script, "probe").unwrap(); colours(browser)[0].1 };
+        assert_eq!(ask(&mut browser, "var one = a.animate([{ width: '100px' }, { width: '300px' }], 1000); one.pause(); one.currentTime = 500; one.onfinish = function () { a.title = 'over'; }; one.finished.then(function () { a.lang = 'ko'; });"), 200.0);
+        assert_eq!(ask(&mut browser, "one.effect.updateTiming({ direction: 'reverse', easing: 'steps(2, end)' }); one.currentTime = 100"), 200.0);
+        // `1 - 0.1` is in the second of the two steps; a list of values means the same frames.
+        assert_eq!(ask(&mut browser, "one.effect.updateTiming({ direction: 'normal', easing: 'linear' }); one.effect.setKeyframes({ width: ['0px', '50px', '100px'], offset: [0, 0.2] }); one.currentTime = 200"), 50.0);
+        assert_eq!(ask(&mut browser, "one.finish()"), 100.0);
+        browser.pump();
+        assert_eq!(ask(&mut browser, "a.style.width = a.title === 'over' && a.lang === 'ko' && a.getAnimations().length === 0 ? '110px' : '90px'"), 110.0);
+        let started = ask(&mut browser, "var two = a.animate({ width: '40px' }, { duration: 60, fill: 'forwards' }); a.dataset.n = two.playState + a.getAnimations().length");
+        assert!((40.0..=110.0).contains(&started), "{started}");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        browser.pump();
+        assert_eq!(colours(&mut browser)[0].1, 40.0);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        browser.pump();
+        assert_eq!(ask(&mut browser, "two.cancel(); if (a.dataset.n !== 'running1' || two.playState !== 'idle') a.style.width = '1px'"), 110.0);
     }
 
     #[tokio::test]

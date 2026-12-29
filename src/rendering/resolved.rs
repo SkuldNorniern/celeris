@@ -25,6 +25,102 @@ pub(super) struct Resolved {
     replaced: bool,
 }
 
+/// Text being put together for `innerText`.
+#[derive(Default)]
+struct Reading {
+    text: String,
+    /// Line breaks and a space to put before the next text.
+    breaks: usize,
+    space: bool,
+}
+
+impl Reading {
+    fn line(&mut self, count: usize) {
+        self.space = false;
+        if !self.text.is_empty() {
+            self.breaks = self.breaks.max(count);
+        }
+    }
+
+    fn put(&mut self, text: &str) {
+        if self.breaks > 0 {
+            self.text.extend(std::iter::repeat_n('\n', std::mem::take(&mut self.breaks)));
+        } else if std::mem::take(&mut self.space) {
+            self.text.push(' ');
+        }
+        self.space = false;
+        self.text.push_str(text);
+    }
+}
+
+fn read(node: &Node, parent: &Rc<Style>, cascade: &crate::css::style::Cascade, viewport: computed::Viewport, out: &mut Reading) {
+    let tag = match node.node_type() {
+        crate::dom::NodeType::Text(text) => {
+            if !parent.visible {
+                return;
+            }
+            let shown = match parent.uppercase {
+                Some(true) => text.to_uppercase(),
+                Some(false) => text.to_lowercase(),
+                None => text.clone(),
+            };
+            if parent.pre {
+                if !shown.is_empty() {
+                    out.put(&shown);
+                }
+                return;
+            }
+            let blank = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c');
+            if shown.starts_with(blank) {
+                out.space = !out.text.is_empty() && out.breaks == 0 && !out.text.ends_with(['\n', '\t']);
+            }
+            let words = shown.split(blank).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
+            if !words.is_empty() {
+                out.put(&words);
+                out.space = shown.ends_with(blank);
+            }
+            return;
+        }
+        crate::dom::NodeType::Element { tag_name, .. } => tag_name.to_ascii_lowercase(),
+        _ => return,
+    };
+    if tag == super::shadow::SHADOW_ROOT_TAG || matches!(tag.as_str(), "input" | "textarea" | "select" | "video" | "audio" | "canvas" | "iframe" | "svg" | "object") {
+        return;
+    }
+    if tag == "br" {
+        out.space = false;
+        let before = std::mem::take(&mut out.breaks);
+        out.text.extend(std::iter::repeat_n('\n', before + 1));
+        return;
+    }
+    let own = cascade.get(&node.id()).map_or(&[][..], |own| own.as_slice());
+    let style = Rc::new(computed::compute(node, own, parent, viewport));
+    if style.display == Display::None {
+        return;
+    }
+    let block = !style.display.is_inline_level() && !matches!(style.display, Display::Contents | Display::TableCell | Display::TableRow);
+    let lines = if tag == "p" { 2 } else { 1 };
+    if block {
+        out.line(lines);
+    }
+    for child in super::flow::shown(node) {
+        read(child, &style, cascade, viewport, out);
+    }
+    match style.display {
+        Display::TableCell => {
+            out.space = false;
+            out.text.push('\t');
+        }
+        Display::TableRow => {
+            let end = out.text.trim_end_matches('\t').len();
+            out.text.truncate(end);
+            out.line(1);
+        }
+        _ if block => out.line(lines),
+        _ => {}
+    }
+}
+
 impl LayoutService {
     /// A property of an element as `getComputedStyle` reports it. `None` when the element is not in the
     /// page or the property has its initial value.
@@ -122,6 +218,29 @@ impl LayoutService {
     }
 
     /// The style of an element as the page's rules are now; it needs no layout.
+    /// An element's text as it reads on the page: nothing hidden, spaces as shown, a line for each
+    /// block. None when the element is not shown itself.
+    pub fn inner_text(&self, node: usize) -> Option<String> {
+        let own = self.resolved(node)?;
+        if own.style.display == Display::None {
+            return None;
+        }
+        let root = self.root.borrow();
+        let mut path = Vec::new();
+        path_to(&root, node, &mut path);
+        let media = self.media();
+        let viewport = computed::Viewport { width: media.width, height: media.height };
+        let cascade = self.cascade.borrow();
+        let mut out = Reading::default();
+        computed::with_quirks(self.quirks.get(), || {
+            for child in path.first()?.children() {
+                read(child, &own.style, &cascade, viewport, &mut out);
+            }
+            Some(())
+        });
+        Some(out.text)
+    }
+
     fn resolved(&self, node: usize) -> Option<Resolved> {
         self.freshen_cascade();
         if let Some(found) = self.resolved.borrow().get(&node) {

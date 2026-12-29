@@ -1467,6 +1467,9 @@ fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
         "valid" if one_of(&["form", "fieldset"]) => !forms::holds_invalid(node, ancestors),
         "invalid" => forms::is_invalid(node, ancestors),
         "valid" => forms::is_candidate(node, ancestors) && !forms::is_invalid(node, ancestors),
+        "popover-open" => node.get_attribute("data-celeris-popover").is_some(),
+        "modal" => node.get_attribute("data-celeris-modal").is_some(),
+        "state" => argument.is_some_and(|state| forms::has_state(node.id(), state)),
         "defined" | "scope" => true,
         "not" | "is" | "where" | "matches" | "-webkit-any" => {
             let Some(argument) = argument else { return false };

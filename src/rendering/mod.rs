@@ -984,6 +984,18 @@ impl LayoutService {
         due
     }
 
+    /// Starts an animation of a script on an element, or changes how it runs.
+    pub(crate) fn animate(&self, node: usize, key: u32, css: &str, timing: animation::Timing) {
+        self.motion.borrow_mut().script(node, key, self.motion_now(), css, timing);
+        self.mark_dirty();
+    }
+
+    pub(crate) fn stop_animating(&self, node: usize, key: u32) {
+        if self.motion.borrow_mut().unscript(node, key) {
+            self.mark_dirty();
+        }
+    }
+
     /// Whether the page is waiting for an animation or transition.
     pub fn has_motion(&self) -> bool {
         let motion = self.motion.borrow();
@@ -1023,6 +1035,12 @@ impl LayoutService {
     pub fn set_message(&self, node: usize, message: &str) -> bool {
         self.messaged.borrow_mut().insert(node);
         crate::forms::set_message(node, message)
+    }
+
+    /// Keeps what a custom element submits or the states it is in, until the page is gone.
+    pub fn set_internals(&self, node: usize, set: impl FnOnce(usize)) {
+        self.messaged.borrow_mut().insert(node);
+        set(node);
     }
 
     /// Records that the page changed, so the next geometry read lays it out again.
