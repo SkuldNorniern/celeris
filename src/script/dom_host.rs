@@ -127,10 +127,16 @@ const CLASS_LIST_SET: u32 = 7047;
 const STYLE_TEXT_SET: u32 = 7048;
 /// `element.__celerisDeclared(property)`: its computed value, unless that is the initial one.
 const DECLARED: u32 = 7002;
-/// `element.__celerisIsInvalid()`: whether the element fails a form constraint.
-const INVALID: u32 = 7007;
-/// `element.__celerisValidationMessage()`: the message for the element's failed constraint, in the page's language.
+/// `control.__celerisFaults()`: the constraints it fails as `forms::fault` bits, and 65536 when it is
+/// checked at all.
+const FAULTS: u32 = 7007;
+/// `control.__celerisValidationMessage()`: the message for the failed constraint, in the page's language.
 const VALIDATION_MESSAGE: u32 = 7023;
+/// `control.__celerisSetMessage(text)`: the message a page gives a control, empty for none.
+const SET_MESSAGE: u32 = 7060;
+/// `input.__celerisTyped`: the field's text as typed, which need not be a value of its type.
+const TYPED_GET: u32 = 7061;
+const TYPED_SET: u32 = 7062;
 /// `document.__celerisSetAdoptedCss(text, root)`: adds the rules of CSS text to the page or to a shadow root.
 const SET_ADOPTED_CSS: u32 = 7003;
 /// `document.__celerisParseCss(text)`: the rules of CSS text as JSON, for the CSSOM.
@@ -350,6 +356,7 @@ const HTML_INTERFACES: &[(&str, &[&str])] = &[
     ("HTMLButtonElement", &["button"]),
     ("HTMLCanvasElement", &["canvas"]),
     ("HTMLDListElement", &["dl"]),
+    ("HTMLDataElement", &["data"]),
     ("HTMLDataListElement", &["datalist"]),
     ("HTMLDetailsElement", &["details"]),
     ("HTMLDialogElement", &["dialog"]),
@@ -378,6 +385,7 @@ const HTML_INTERFACES: &[(&str, &[&str])] = &[
     ("HTMLOptionElement", &["option"]),
     ("HTMLOutputElement", &["output"]),
     ("HTMLParagraphElement", &["p"]),
+    ("HTMLParamElement", &["param"]),
     ("HTMLPictureElement", &["picture"]),
     ("HTMLPreElement", &["pre", "listing", "xmp"]),
     ("HTMLProgressElement", &["progress"]),
@@ -545,11 +553,13 @@ impl DocumentHost {
             (SCROLL_BOX, "__celerisScrollBox", 1),
             (IMAGE_SIZE, "__celerisImageSize", 0),
             (DECLARED, "__celerisDeclared", 1),
-            (INVALID, "__celerisIsInvalid", 0),
+            (FAULTS, "__celerisFaults", 0),
+            (SET_MESSAGE, "__celerisSetMessage", 1),
             (VALIDATION_MESSAGE, "__celerisValidationMessage", 0),
         ]);
         accessors(heap, element_proto, &[
             ("innerText", TEXT_GET, Some(TEXT_SET)),
+            ("__celerisTyped", TYPED_GET, Some(TYPED_SET)),
             ("offsetParent", OFFSET_PARENT, None),
             ("offsetLeft", OFFSET_LEFT, None),
             ("offsetTop", OFFSET_TOP, None),
@@ -1599,8 +1609,30 @@ impl DocumentHost {
                     None => Value::Undefined,
                 })
             }
-            INVALID => Ok(Value::Bool(self.layout.as_ref().is_some_and(|layout| layout.is_invalid(id)))),
-            VALIDATION_MESSAGE => Ok(Value::String(JsStr::from(self.layout.as_ref().map(|layout| layout.validation_message(id)).unwrap_or_default()))),
+            FAULTS | VALIDATION_MESSAGE => {
+                let verdict = self.with_forest(|forest| forest.get_ref(id).map(|node| crate::forms::verdict(node, &forest.ancestors(id))));
+                let Some(verdict) = verdict else { return Ok(Value::Undefined) };
+                Ok(if binding == FAULTS {
+                    Value::Int(verdict.faults as i32 | if verdict.candidate { 65536 } else { 0 })
+                } else {
+                    Value::String(JsStr::from(verdict.message))
+                })
+            }
+            SET_MESSAGE => {
+                if let Some(layout) = &self.layout
+                    && layout.set_message(id, &string_argument(args, 0)?)
+                {
+                    layout.mark_dirty();
+                }
+                Ok(Value::Undefined)
+            }
+            TYPED_GET => Ok(Value::String(JsStr::from(self.attribute(id, "value").unwrap_or_default()))),
+            TYPED_SET => {
+                let value = string_argument(args, 0)?.replace(['\n', '\r'], "");
+                self.keep_default(id);
+                self.set_attribute(id, "value", Some(value));
+                Ok(Value::Undefined)
+            }
             IMAGE_SIZE => {
                 let Some(layout) = self.layout.as_ref() else { return Ok(Value::Null) };
                 let size = self.with_forest(|forest| forest.get_ref(id).and_then(crate::rendering::flow::image_source)).and_then(|source| layout.image_size(&source));
@@ -1960,6 +1992,11 @@ impl DocumentHost {
                 if attribute == "value" && self.is_textarea(id) {
                     return Ok(Value::String(JsStr::from(self.text_of(id))));
                 }
+                if attribute == "value"
+                    && let Some(value) = self.with_forest(|forest| forest.get_ref(id).filter(|node| node.is_element("input")).map(crate::forms::input_value))
+                {
+                    return Ok(Value::String(JsStr::from(value)));
+                }
                 let value = self.attribute(id, attribute);
                 // URL-valued attributes reflect as absolute URLs.
                 if matches!(attribute, "src" | "href" | "action")
@@ -1975,9 +2012,12 @@ impl DocumentHost {
                 if attribute == "value" && self.is_textarea(id) {
                     return self.set_textarea_value(id, args, heap);
                 }
-                let value = string_argument(args, 0)?;
+                let mut value = string_argument(args, 0)?;
                 if attribute == "value" {
                     self.keep_default(id);
+                    if let Some(cleaned) = self.with_forest(|forest| forest.get_ref(id).filter(|node| node.is_element("input")).map(|node| crate::forms::values::cleaned(node, &value))) {
+                        value = cleaned;
+                    }
                 }
                 self.set_attribute(id, attribute, Some(value));
                 Ok(Value::Undefined)
@@ -2133,7 +2173,7 @@ impl DocumentHost {
             crate::forms::keeps_typed_value(node).then(|| node.get_attribute("value").map(str::to_string))
         });
         if let Some(default) = default {
-            layout.field_defaults.borrow_mut().entry(id).or_insert(default);
+            layout.note_default(id, default);
         }
     }
 
@@ -2226,10 +2266,12 @@ impl DocumentHost {
                 HAS_ATTRIBUTE => Value::Bool(default.is_some()),
                 SET_ATTRIBUTE => {
                     *default = Some(string_argument(args, 1)?);
+                    crate::forms::note_default(id, default.clone());
                     Value::Undefined
                 }
                 _ => {
                     *default = None;
+                    crate::forms::note_default(id, None);
                     Value::Undefined
                 }
             });

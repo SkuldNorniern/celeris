@@ -1317,7 +1317,15 @@ fn inner_selectors(text: &str) -> std::rc::Rc<Vec<Selector>> {
                         _ => None,
                     })
                     .map(std::rc::Rc::new)
-                    .unwrap_or_default()
+                    // `:is()` and `:where()` keep the parts of their list that are valid.
+                    .unwrap_or_else(|| {
+                        let parts = super::parser::split_top_commas(text);
+                        let valid: Vec<String> = parts.into_iter().map(|part| part.to_string()).filter(|part| super::parser::valid_selectors(part)).collect();
+                        std::rc::Rc::new(super::parser::CssParser::new(format!("{} {{}}", valid.join(","))).parse().style_rules().into_iter().find_map(|rule| match rule {
+                            Rule::StyleRule { selectors, .. } => Some(selectors.clone()),
+                            _ => None,
+                        }).unwrap_or_default())
+                    })
             })
             .clone()
     })
@@ -1395,6 +1403,7 @@ fn any_matches<'a>(node: &'a Node, path: &mut Vec<&'a Node>, selectors: &[Select
 }
 
 fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
+    use crate::forms;
     // Only the name is case-insensitive; class names in an argument are not.
     let (head, argument) = match name.split_once('(') {
         Some((head, rest)) => (head, Some(rest.strip_suffix(')').unwrap_or(rest).trim())),
@@ -1426,7 +1435,7 @@ fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
     match head {
         "root" => node.is_element("html") && ancestors.iter().all(|a| a.is_element("#document")),
         "hover" | "active" | "focus" | "focus-visible" | "focus-within" => interaction_holds(head, node.id()),
-        "link" | "any-link" => one_of(&["a"]) && node.get_attribute("href").is_some(),
+        "link" | "any-link" => one_of(&["a", "area"]) && node.get_attribute("href").is_some(),
         "first-child" => position(false, false).is_some_and(|(i, _)| i == 1),
         "last-child" => position(false, true).is_some_and(|(i, _)| i == 1),
         "only-child" => position(false, false).is_some_and(|(_, n)| n == 1),
@@ -1443,14 +1452,21 @@ fn pseudo_class(node: &Node, ancestors: &[&Node], name: &str) -> bool {
             NodeType::Element { .. } => c.is_element(SHADOW_ROOT_TAG),
         }),
         "checked" => node.get_attribute("checked").is_some() || node.get_attribute("selected").is_some(),
-        "disabled" => node.get_attribute("disabled").is_some(),
-        "enabled" => one_of(&["input", "button", "select", "textarea"]) && node.get_attribute("disabled").is_none(),
-        "required" => node.get_attribute("required").is_some(),
+        "disabled" => forms::is_disabled(node, ancestors),
+        "enabled" => one_of(&["input", "button", "select", "textarea", "fieldset", "option", "optgroup"]) && !forms::is_disabled(node, ancestors),
+        "indeterminate" => forms::is_indeterminate(node, ancestors),
+        "open" => one_of(&["details", "dialog"]) && node.get_attribute("open").is_some(),
+        "in-range" => forms::in_range(node, ancestors) == Some(true),
+        "out-of-range" => forms::in_range(node, ancestors) == Some(false),
+        "required" => one_of(&["input", "select", "textarea"]) && node.get_attribute("required").is_some(),
         "optional" => one_of(&["input", "select", "textarea"]) && node.get_attribute("required").is_none(),
-        "read-only" => node.get_attribute("readonly").is_some(),
-        "placeholder-shown" => node.get_attribute("placeholder").is_some() && node.get_attribute("value").is_none_or(str::is_empty),
-        "invalid" => crate::forms::is_candidate(node) && crate::forms::is_invalid(node, ancestors),
-        "valid" => crate::forms::is_candidate(node) && !crate::forms::is_invalid(node, ancestors),
+        "read-only" => !forms::is_editable(node, ancestors),
+        "read-write" => forms::is_editable(node, ancestors),
+        "placeholder-shown" => one_of(&["input", "textarea"]) && node.get_attribute("placeholder").is_some() && forms::value_of(node).is_empty(),
+        "invalid" if one_of(&["form", "fieldset"]) => forms::holds_invalid(node, ancestors),
+        "valid" if one_of(&["form", "fieldset"]) => !forms::holds_invalid(node, ancestors),
+        "invalid" => forms::is_invalid(node, ancestors),
+        "valid" => forms::is_candidate(node, ancestors) && !forms::is_invalid(node, ancestors),
         "defined" | "scope" => true,
         "not" | "is" | "where" | "matches" | "-webkit-any" => {
             let Some(argument) = argument else { return false };
@@ -1603,6 +1619,30 @@ mod tests {
 
     use super::*;
     use crate::css::Value;
+
+    #[test]
+    fn selectors_weigh_what_their_arguments_do() {
+        let weight = |text: &str| crate::css::parser::selector_of(text).unwrap().specificity;
+        use crate::css::selector::Specificity;
+        assert_eq!(weight(":where(#a .b)"), Specificity(0, 0, 0));
+        assert_eq!(weight("p:not(.b, #a)"), Specificity(1, 0, 1));
+        assert_eq!(weight("a:is(b, .c):hover"), Specificity(0, 2, 1));
+        assert_eq!(weight("li:nth-child(2 of .c)::before"), Specificity(0, 2, 2));
+        assert_eq!(weight("a:has(> #x)"), Specificity(1, 0, 1));
+    }
+
+    #[test]
+    fn an_unknown_selector_drops_its_rule() {
+        use crate::css::parser::valid_selectors;
+        for good in ["a:hover, b::-webkit-scrollbar", ":is(:nonsense, p)", "::slotted(b)", "li:nth-child(2n + 1)", "A:HOVER", "a:not(.b, :focus)", "::view-transition-old(root)"] {
+            assert!(valid_selectors(good), "{good}");
+        }
+        for bad in [":nonsense", "a, ::-moz-focus-inner", "a:not(:nonsense)", "a,", "a b)", "::before(x)", ""] {
+            assert!(!valid_selectors(bad), "{bad}");
+        }
+        let sheet = crate::css::parser::CssParser::new("a, b:nope { color: red } p { color: blue } q { i:nope { color: red } b { color: red } }".into()).parse();
+        assert_eq!(sheet.style_rules().len(), 3);
+    }
 
     #[test]
     fn the_kept_rule_index_follows_the_media() {

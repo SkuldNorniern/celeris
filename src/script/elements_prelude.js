@@ -322,6 +322,29 @@
     if (!isNaN(min) && next < min) next = min;
     field.value = asText(type, next);
   }
+  // Opening a `<details>` closes the others of its name, and tells the page a little later.
+  var toggled = new WeakMap();
+  property(protoOf('HTMLDetailsElement'), 'open', function () { return this.hasAttribute('open'); }, function (on) {
+    var was = this.hasAttribute('open'), details = this;
+    if (was === !!on) return;
+    if (!on) this.removeAttribute('open');
+    else {
+      this.setAttribute('open', '');
+      var name = this.getAttribute('name');
+      if (name) Array.prototype.forEach.call(this.getRootNode().querySelectorAll('details[name][open]'), function (other) {
+        if (other !== details && other.getAttribute('name') === name) other.open = false;
+      });
+    }
+    var before = toggled.get(this);
+    toggled.set(this, before || (was ? 'open' : 'closed'));
+    if (before) return;
+    setTimeout(function () {
+      var from = toggled.get(details);
+      toggled.delete(details);
+      details.dispatchEvent(new ToggleEvent('toggle', { oldState: from, newState: details.open ? 'open' : 'closed' }));
+    }, 0);
+  });
+  strings(protoOf('HTMLDetailsElement'), 'name');
   method(input, 'stepUp', function (count) { stepBy(this, count === undefined ? 1 : Math.trunc(count)); });
   method(input, 'stepDown', function (count) { stepBy(this, -(count === undefined ? 1 : Math.trunc(count))); });
 
@@ -548,13 +571,13 @@
 
   // ---- Interfaces and older event methods --------------------------------------------
 
-  ['History', 'Screen', 'StyleSheetList', 'ValidityState', 'DOMImplementation', 'HTMLDataElement', 'HTMLFormControlsCollection',
+  ['History', 'Screen', 'StyleSheetList', 'DOMImplementation', 'HTMLFormControlsCollection',
     'HTMLOptionsCollection', 'XMLHttpRequestUpload', 'IdleDeadline', 'XMLDocument', 'VisualViewport'].forEach(function (name) {
     if (name in window) return;
     var made = { [name]: function () { throw new TypeError('Illegal constructor'); } }[name];
     Object.defineProperty(window, name, { value: made, writable: true, configurable: true });
   });
-  [['CloseEvent', { code: 0, reason: '', wasClean: false }], ['BeforeUnloadEvent', { returnValue: '' }], ['MediaQueryListEvent', { media: '', matches: false }]].forEach(function (entry) {
+  [['ToggleEvent', { oldState: '', newState: '' }], ['CloseEvent', { code: 0, reason: '', wasClean: false }], ['BeforeUnloadEvent', { returnValue: '' }], ['MediaQueryListEvent', { media: '', matches: false }]].forEach(function (entry) {
     if (entry[0] in window) return;
     var made = { [entry[0]]: function (type, init) {
       var event = Reflect.construct(Event, [type, init], new.target || made);

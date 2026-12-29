@@ -888,7 +888,8 @@ impl Browser {
                 }
                 Some(element) => {
                     if forms::keeps_typed_value(element) {
-                        page.layout.field_defaults.borrow_mut().entry(node).or_insert_with(|| element.get_attribute("value").map(str::to_string));
+                        let default = element.get_attribute("value").map(str::to_string);
+                        page.layout.note_default(node, default);
                     }
                     element.set_attribute("value", value);
                     true
@@ -5002,6 +5003,36 @@ window.__log = log;
         drop(root);
         assert_eq!(node, text, "the run belongs to the paragraph's text node");
         assert!(offset <= 11, "offset {offset} is within the text");
+    }
+
+    #[tokio::test]
+    async fn controls_check_and_clean_their_values() {
+        let html = r##"<body><form id="f"><fieldset id="s" disabled><legend><input id="l"></legend><input id="x" required></fieldset>
+            <input id="n" type="number" min="10" max="20" step="5" value="15"><input id="own" type="number" value="1.5"><input id="t"></form></body>"##;
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/values").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let mut ask = |script: &str| page_log(&mut browser, &rx, &format!("(function () {{ {script} }})()")).join("|");
+        assert_eq!(ask("console.log(f.checkValidity(), x.willValidate, l.matches(':disabled'), x.matches(':disabled'), own.validity.valid)"), "true false false true true");
+        assert_eq!(ask("n.value = 12; var v = n.validity; console.log(v.stepMismatch, v.valid, n.matches(':in-range')); n.value = 25; console.log(v.rangeOverflow, n.matches(':out-of-range')); n.value = 'a'; console.log(n.value === '', v.valid)"),
+            "true false true|true true|true true");
+        assert_eq!(ask("t.setCustomValidity('안녕'); console.log(t.validity.customError, t.validationMessage, t.matches(':invalid'), f.matches(':invalid'), f.checkValidity()); t.setCustomValidity(''); console.log(t.checkValidity(), t.validationMessage === '')"),
+            "true 안녕 true true false|true true");
+        // A page's own reading of half-typed text is empty, and what was typed stays.
+        assert_eq!(ask("n.required = true; n.__celerisTyped = '-'; console.log(n.value === '', n.__celerisTyped, n.validity.badInput)"), "true - true");
+        assert_eq!(ask("var made = document.createElement('input'); made.type = 'url'; made.value = 'foo'; console.log(made.validity.typeMismatch); made.value = ' http://a.b '; console.log(made.validity.valid, made.value)"), "true|true http://a.b");
+    }
+
+    #[tokio::test]
+    async fn a_closed_details_shows_its_summary_only() {
+        let html = "<body style='margin:0;font:16px/20px sans-serif'><details id='d' name='g'><summary>a</summary>text<p id='p'>more</p></details><details id='e' name='g' open><summary>b</summary>c</details></body>";
+        let mut browser = super::Browser::new(super::BrowserConfig { headless: true, debug: false, enable_javascript: true }).unwrap();
+        browser.load_html(html, "https://example.test/details").await.unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        browser.set_console_log_sender(tx);
+        let got = page_log(&mut browser, &rx, "console.log(d.offsetHeight, p.offsetHeight, e.offsetHeight); d.addEventListener('toggle', function (event) { console.log(event.oldState, event.newState); }); d.open = true; console.log(d.offsetHeight > 60, p.offsetHeight, e.open);");
+        assert_eq!(got[..2], ["20 0 40", "true 20 false"]);
     }
 
     #[tokio::test]

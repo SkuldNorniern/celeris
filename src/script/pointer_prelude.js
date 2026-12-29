@@ -26,7 +26,7 @@
   }
 
   function isDisabled(element) {
-    return FORM_CONTROLS.indexOf(element.tagName) >= 0 && element.hasAttribute('disabled');
+    return FORM_CONTROLS.indexOf(element.tagName) >= 0 && element.matches(':disabled');
   }
 
   function isFocusable(element) {
@@ -241,10 +241,7 @@
       if (control.form) control.form.reset();
     } else if (control && control.tagName === 'SUMMARY') {
       var details = control.parentNode;
-      if (details && details.tagName === 'DETAILS') {
-        if (details.hasAttribute('open')) details.removeAttribute('open'); else details.setAttribute('open', '');
-        details.dispatchEvent(new Event('toggle'));
-      }
+      if (details && details.tagName === 'DETAILS') details.open = !details.open;
     }
     return event;
   }
@@ -989,47 +986,55 @@
     if (this.tagName === 'FORM') window.__celeris_form_request = window.__celeris_form_submitter = idOf(this);
   };
 
-  // Constraint validation. A form's controls are checked with the host's rules (required,
-  // pattern, type=email|url|number, min, max); each failing control gets a cancelable
-  // "invalid" event. reportValidity() also focuses the first failing control.
-  var VALIDATED = 'input,select,textarea';
+  // Constraint validation. A form's controls are checked with the host's rules (see `forms`); each
+  // failing control gets a cancelable "invalid" event. reportValidity() also focuses the first one.
+  var VALIDATED = 'input,select,textarea,button';
+  var CHECKED = 65536;
+  function fails(control) {
+    var faults = control.__celerisFaults();
+    return faults > CHECKED;
+  }
   function invalidOf(form) {
     if (form.hasAttribute('novalidate')) return [];
-    return Array.prototype.slice.call(form.querySelectorAll(VALIDATED)).filter(function (c) {
-      return c.__celerisIsInvalid();
-    });
-  }
-  function fireInvalid(control) {
-    control.dispatchEvent(new Event('invalid', { cancelable: true }));
+    return Array.prototype.filter.call(form.elements || form.querySelectorAll(VALIDATED), fails);
   }
   function validate(element, report) {
-    var bad = element.tagName === 'FORM' ? invalidOf(element) : (element.__celerisIsInvalid() ? [element] : []);
-    bad.forEach(fireInvalid);
+    var bad = element.tagName === 'FORM' ? Array.prototype.filter.call(element.elements, fails) : fails(element) ? [element] : [];
+    bad.forEach(function (control) { control.dispatchEvent(new Event('invalid', { cancelable: true })); });
     if (report && bad.length) bad[0].focus();
     return bad.length === 0;
   }
-  elementProto.checkValidity = function () { return validate(this, false); };
-  elementProto.reportValidity = function () { return validate(this, true); };
-  Object.defineProperty(elementProto, 'willValidate', {
-    configurable: true,
-    get: function () {
-      if (!/^(INPUT|SELECT|TEXTAREA)$/.test(this.tagName) || this.disabled || this.readOnly) return false;
-      return !/^(hidden|submit|reset|button|image|color|range|file)$/.test(this.type || 'text');
-    }
+  var stateOf = new WeakMap(), ownerOf = new WeakMap();
+  function ValidityState() { throw new TypeError('Illegal constructor'); }
+  ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'].forEach(function (name, bit) {
+    Object.defineProperty(ValidityState.prototype, name, { configurable: true, enumerable: true, get: function () { return (ownerOf.get(this).__celerisFaults() >> bit & 1) === 1; } });
   });
-  Object.defineProperty(elementProto, 'validity', {
-    configurable: true,
-    get: function () {
-      var valid = !this.__celerisIsInvalid();
-      var empty = this.tagName === 'INPUT' && (this.type === 'checkbox' || this.type === 'radio') ? !this.checked : !this.value;
-      return { valid: valid, valueMissing: this.hasAttribute('required') && empty, customError: false };
-    }
-  });
-  Object.defineProperty(elementProto, 'validationMessage', {
-    configurable: true,
-    get: function () {
-      return this.__celerisValidationMessage();
-    }
+  Object.defineProperty(ValidityState.prototype, 'valid', { configurable: true, enumerable: true, get: function () { return (ownerOf.get(this).__celerisFaults() & CHECKED - 1) === 0; } });
+  Object.defineProperty(ValidityState.prototype, Symbol.toStringTag, { configurable: true, value: 'ValidityState' });
+  Object.defineProperty(window, 'ValidityState', { configurable: true, writable: true, value: ValidityState });
+  ['HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'HTMLButtonElement', 'HTMLFieldSetElement', 'HTMLOutputElement', 'HTMLObjectElement', 'HTMLFormElement'].forEach(function (name) {
+    var proto = window[name] && window[name].prototype;
+    if (!proto) return;
+    var add = function (key, run) { Object.defineProperty(proto, key, { configurable: true, enumerable: true, writable: true, value: run }); };
+    var read = function (key, get) { Object.defineProperty(proto, key, { configurable: true, enumerable: true, get: get }); };
+    add('checkValidity', function () { return validate(this, false); });
+    add('reportValidity', function () { return validate(this, true); });
+    if (name === 'HTMLFormElement') return;
+    add('setCustomValidity', function (message) {
+      if (arguments.length === 0) throw new TypeError("Failed to execute 'setCustomValidity' on '" + name + "': 1 argument required, but only 0 present.");
+      this.__celerisSetMessage(String(message));
+    });
+    read('willValidate', function () { return this.__celerisFaults() >= CHECKED; });
+    read('validationMessage', function () { return this.__celerisValidationMessage(); });
+    read('validity', function () {
+      var state = stateOf.get(this);
+      if (!state) {
+        state = Object.create(ValidityState.prototype);
+        ownerOf.set(state, this);
+        stateOf.set(this, state);
+      }
+      return state;
+    });
   });
 
   // element.click(): a click event, then what a click from the pointer does: a link is followed, a
@@ -1096,11 +1101,14 @@
   }
 
   function valueOf(element) {
-    return element.tagName === 'INPUT' || element.tagName === 'TEXTAREA' ? element.value || '' : element.textContent || '';
+    if (element.tagName === 'INPUT') return element.__celerisTyped;
+    return element.tagName === 'TEXTAREA' ? element.value || '' : element.textContent || '';
   }
 
   function setValue(element, value) {
-    if (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA') nativeSet(element, 'value', value);
+    // Half-typed text such as `-` in a number field is kept, though a page reads no value from it.
+    if (element.tagName === 'INPUT') element.__celerisTyped = value;
+    else if (element.tagName === 'TEXTAREA') nativeSet(element, 'value', value);
     else element.textContent = value;
   }
 

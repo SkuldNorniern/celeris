@@ -21,6 +21,7 @@ pub enum Text {
     RangeUnderflow,
     RangeOverflow,
     PatternMismatch,
+    BadValue,
 }
 
 thread_local! {
@@ -52,6 +53,7 @@ pub fn text(key: Text) -> &'static str {
         (Language::English, Text::RangeUnderflow) => "The value is too low.",
         (Language::English, Text::RangeOverflow) => "The value is too high.",
         (Language::English, Text::PatternMismatch) => "Please match the requested format.",
+        (Language::English, Text::BadValue) => "Please enter a valid value.",
         (Language::Korean, Text::ChooseFile) => "파일 선택",
         (Language::Korean, Text::NoFileChosen) => "선택된 파일 없음",
         (Language::Korean, Text::ValueMissing) => "이 입력란을 작성하세요.",
@@ -61,5 +63,6 @@ pub fn text(key: Text) -> &'static str {
         (Language::Korean, Text::RangeUnderflow) => "값이 너무 작습니다.",
         (Language::Korean, Text::RangeOverflow) => "값이 너무 큽니다.",
         (Language::Korean, Text::PatternMismatch) => "요청된 형식과 일치하도록 입력하세요.",
+        (Language::Korean, Text::BadValue) => "올바른 값을 입력하세요.",
     }
 }

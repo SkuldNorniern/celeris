@@ -562,6 +562,8 @@ pub struct LayoutService {
     /// on the element's attribute holds that value, which is what is painted, and the page's own
     /// attribute lives here: writing it no longer changes what the field shows.
     pub(crate) field_defaults: std::cell::RefCell<HashMap<usize, Option<String>>>,
+    /// The controls the page gave a message of its own.
+    messaged: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// The page's own sheets, in document order.
     sheets: std::cell::RefCell<Vec<SheetEntry>>,
     /// A script changed a sheet's rules since `styles` was built.
@@ -698,6 +700,12 @@ fn collect_sheet_nodes(node: &crate::dom::Node, scope: Option<usize>, out: &mut 
     }
 }
 
+impl Drop for LayoutService {
+    fn drop(&mut self) {
+        crate::forms::forget(self.field_defaults.get_mut().keys().copied().chain(self.messaged.get_mut().drain()));
+    }
+}
+
 impl LayoutService {
     pub fn new(
         root: std::rc::Rc<std::cell::RefCell<crate::dom::Node>>,
@@ -723,6 +731,7 @@ impl LayoutService {
             field_scrolls: std::cell::RefCell::new(HashMap::new()),
             kept: Default::default(),
             field_defaults: Default::default(),
+            messaged: Default::default(),
             sheets: std::cell::RefCell::new(Vec::new()),
             sheets_edited: Default::default(),
             link_texts: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -1001,6 +1010,19 @@ impl LayoutService {
     #[cfg(test)]
     pub(crate) fn is_dirty(&self) -> bool {
         self.dirty.get()
+    }
+
+    /// Notes the `value` attribute of a control the first time its value goes its own way.
+    pub fn note_default(&self, node: usize, default: Option<String>) {
+        if let std::collections::hash_map::Entry::Vacant(own) = self.field_defaults.borrow_mut().entry(node) {
+            crate::forms::note_default(node, own.insert(default).clone());
+        }
+    }
+
+    /// Sets the message a page gives a control. Whether that changed it.
+    pub fn set_message(&self, node: usize, message: &str) -> bool {
+        self.messaged.borrow_mut().insert(node);
+        crate::forms::set_message(node, message)
     }
 
     /// Records that the page changed, so the next geometry read lays it out again.
@@ -1368,16 +1390,6 @@ impl LayoutService {
     /// the form `getComputedStyle` reports: named colors as `rgb()`, `em` and
     /// `rem` lengths in pixels, and `currentcolor` as the element's color.
     /// `None` when no rule sets the property (or it is `inherit`).
-    /// Whether the element fails a constraint of its form control (see `forms`).
-    pub fn is_invalid(&self, node: usize) -> bool {
-        crate::forms::is_invalid_by_id(&self.root.borrow(), node)
-    }
-
-    /// The validation message of the element, empty when it is valid.
-    pub fn validation_message(&self, node: usize) -> String {
-        crate::forms::validation_message_by_id(&self.root.borrow(), node)
-    }
-
     /// The invalid controls a form would check on submit.
     pub fn invalid_controls(&self, form: usize) -> Vec<usize> {
         crate::forms::invalid_controls(&self.root.borrow(), form)
