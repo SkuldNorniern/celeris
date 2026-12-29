@@ -590,7 +590,7 @@
   };
   window.close = function () {};
   window.stop = function () {};
-  window.isSecureContext = current.protocol === 'https:';
+  window.isSecureContext = current.protocol === 'https:' || /^(localhost|.+\.localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(current.hostname);
   window.origin = pageOrigin();
   window.name = '';
   window.closed = false;
