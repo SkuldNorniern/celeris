@@ -129,6 +129,11 @@ impl NetworkManager {
         Ok(self.fetch_with(url, Vec::new()).await?.response)
     }
 
+    /// Fetches `url`, with the address it came from in the end.
+    pub async fn fetch_at(&self, url: &str) -> Result<Fetched, NetworkError> {
+        self.fetch_with(url, Vec::new()).await
+    }
+
     /// Fetches the document at `url`, with the address it came from in the end: the page's own.
     /// A form's `post` is sent once, and its answer is never kept.
     pub async fn fetch_document(&self, url: &str, post: Option<&crate::FormPost>) -> Result<Fetched, NetworkError> {

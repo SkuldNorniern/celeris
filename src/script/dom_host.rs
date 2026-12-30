@@ -147,6 +147,8 @@ const SET_STATES: u32 = 7065;
 const INNER_TEXT_GET: u32 = 7066;
 /// `document.__celerisFonts(what, ...)`, for fonts_prelude.js.
 const FONTS: u32 = 7067;
+/// Letters and pictures for canvases: `document.__celerisCanvas(action, ...)`, see `canvas_prelude.js`.
+pub(super) const CANVAS_SOURCE: u32 = 7068;
 /// `document.__celerisSetAdoptedCss(text, root)`: adds the rules of CSS text to the page or to a shadow root.
 const SET_ADOPTED_CSS: u32 = 7003;
 /// `document.__celerisParseCss(text)`: the rules of CSS text as JSON, for the CSSOM.
@@ -641,6 +643,7 @@ impl DocumentHost {
             (SET_STATE, "__celerisSetState", 4),
             (ATTR_VERSION, "__celerisAttrVersion", 0),
             (FONTS, "__celerisFonts", 6),
+            (CANVAS_SOURCE, "__celerisCanvas", 10),
             (EDIT_SHEET, "__celerisEditSheet", 4),
             (TREE_VERSION, "__celerisTreeVersion", 0),
             (PARSE_DOCUMENT, "__celerisParseDocument", 2),
@@ -1112,6 +1115,53 @@ impl DocumentHost {
                 Ok(id)
             }
         }
+    }
+
+    /// What `read` gives for the image the element `id` shows, once it has loaded.
+    fn loaded_image<T>(&self, id: usize, read: impl Fn(&crate::rendering::flow::LoadedImage) -> T) -> Option<T> {
+        let layout = self.layout.as_ref()?;
+        let of = |source: &str| layout.images.borrow().get(source).map(&read);
+        let own = self.with_forest(|forest| forest.get_ref(id).and_then(crate::rendering::flow::image_source));
+        own.and_then(|source| of(&source)).or_else(|| {
+            let picks = crate::rendering::flow::picked_sources(&self.root.borrow(), &layout.media());
+            picks.get(&id).and_then(|source| of(source))
+        })
+    }
+
+    /// What a canvas needs of the document: the size and shape of text in its fonts, and the
+    /// pixels of its images.
+    pub(super) fn canvas_source(&self, canvases: &RefCell<crate::canvas::Canvases>, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
+        let number = |index: usize| match args.get(index) {
+            Some(Value::Int(n)) => *n as f32,
+            Some(Value::Number(n)) => *n as f32,
+            _ => 0.0,
+        };
+        let Some(layout) = &self.layout else { return Ok(Value::Undefined) };
+        let backend = canvases.borrow().backend.clone();
+        let action = string_argument(args, 0)?;
+        if action == "picture" {
+            let file = self.loaded_image(number(1) as usize, |image| (std::sync::Arc::clone(&image.data), image.readable));
+            let Some(((data, readable), backend)) = file.zip(backend) else { return Ok(Value::Undefined) };
+            let Some(pixels) = backend.decode(&data) else { return Ok(Value::Undefined) };
+            let (width, height) = (pixels.width, pixels.height);
+            let id = canvases.borrow_mut().keep(pixels, !readable);
+            return Ok(if id == 0 { Value::Undefined } else { Value::String(JsStr::from(format!("{id},{width},{height}"))) });
+        }
+        let text = string_argument(args, 1)?;
+        let (size, weight, italic) = (number(2).clamp(0.0, 10_000.0), number(3) as u16, matches!(args.get(4), Some(Value::Bool(true))));
+        let families = string_argument(args, 5)?;
+        let tracking = number(6);
+        let style = crate::rendering::TextStyle { families: crate::fonts::family_list(&families).into(), size, weight, line_height: size, italic, tracking };
+        let mut outline = backend.map(|backend| layout.outline_text(backend.as_ref(), &text, style)).unwrap_or_default();
+        if action == "outline" {
+            outline.place(number(7), number(8), number(9));
+            let bytes = outline.0.iter().flat_map(|n| n.to_ne_bytes()).collect();
+            return Ok(super::web_host::uint8_array(bytes, heap));
+        }
+        let (width, line) = layout.measure_text(&text, size, weight, italic, &families);
+        let width = width + tracking * text.chars().count() as f32;
+        let [left, top, right, bottom] = outline.bounds().unwrap_or(if text.trim().is_empty() { [0.0; 4] } else { [0.0, -line.ascent, width, line.descent] });
+        Ok(Value::String(JsStr::from(format!("{width},{},{},{left},{top},{right},{bottom}", line.ascent, line.descent))))
     }
 
     pub(super) fn call(&self, binding: u32, this: &Value, args: &[Value], heap: &mut Heap) -> Result<Value, Value> {
@@ -1738,12 +1788,7 @@ impl DocumentHost {
             }
             IMAGE_SIZE => {
                 let Some(layout) = self.layout.as_ref() else { return Ok(Value::Null) };
-                let size = self.with_forest(|forest| forest.get_ref(id).and_then(crate::rendering::flow::image_source)).and_then(|source| layout.image_size(&source));
-                let picked = || {
-                    let picks = crate::rendering::flow::picked_sources(&self.root.borrow(), &layout.media());
-                    picks.get(&id).and_then(|source| layout.image_size(source))
-                };
-                let Some((width, height)) = size.or_else(picked) else { return Ok(Value::Null) };
+                let Some((width, height)) = self.loaded_image(id, |image| (image.width, image.height)) else { return Ok(Value::Null) };
                 let object = heap.alloc_object();
                 heap.set_prop(object, "width", Value::Number(f64::from(width)));
                 heap.set_prop(object, "height", Value::Number(f64::from(height)));
@@ -2333,7 +2378,8 @@ impl DocumentHost {
             && let Some(layout) = &self.layout
             && let Some(source) = self.with_forest(|forest| forest.get_ref(id).filter(|n| n.is_element("img")).and_then(crate::rendering::flow::image_source))
         {
-            layout.image_changes.borrow_mut().push((id, source));
+            let open = self.attribute(id, "crossorigin").is_some_and(|how| !how.eq_ignore_ascii_case("use-credentials"));
+            layout.image_changes.borrow_mut().push((id, source, open));
             self.loading.borrow_mut().insert(id);
         }
         // A link or script in the page that gets its address now loads now.

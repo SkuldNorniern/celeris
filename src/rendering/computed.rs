@@ -2764,7 +2764,7 @@ fn presentational_hints(tag: &str, node: &Node, style: &mut Style, parent: &Styl
         }
         value.trim_end_matches("px").parse().ok().map(Len::px)
     };
-    if matches!(tag, "table" | "td" | "th" | "col" | "colgroup" | "hr" | "div" | "iframe" | "object" | "embed" | "video" | "canvas" | "img" | "svg") {
+    if matches!(tag, "table" | "td" | "th" | "col" | "colgroup" | "hr" | "div" | "iframe" | "object" | "embed" | "video" | "img" | "svg") {
         if let Some(w) = attr("width").and_then(dimension) {
             style.width = w;
         }

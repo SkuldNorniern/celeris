@@ -191,6 +191,7 @@ pub trait ScriptEngine {
 
     /// What plays the page's video and sound.
     fn set_media_backend(&mut self, _backend: std::sync::Arc<dyn crate::media::MediaBackend>) {}
+    fn set_canvas_backend(&mut self, _backend: std::sync::Arc<dyn crate::canvas::CanvasBackend>) {}
 
     /// Makes this engine a dedicated worker's: its messages go to the page through `link`.
     fn set_worker_link(&mut self, _link: worker_host::WorkerLink) {}
@@ -404,6 +405,8 @@ mod liora_engine {
     const PLATFORM_PRELUDE: &str = include_str!("script/platform_prelude.js");
     const FONTS_PRELUDE: &str = include_str!("script/fonts_prelude.js");
     const MEDIA_PRELUDE: &str = include_str!("script/media_prelude.js");
+    /// `CanvasRenderingContext2D`, `OffscreenCanvas`, `ImageBitmap` and `Path2D`.
+    const CANVAS_PRELUDE: &str = include_str!("script/canvas_prelude.js");
     const LAYOUT_PRELUDE: &str = include_str!("script/layout_prelude.js");
     const CONSOLE_PRELUDE: &str = include_str!("script/console_prelude.js");
 
@@ -493,6 +496,8 @@ mod liora_engine {
             };
             self.say(&part(0), part(1));
             Ok(Value::Undefined)
+        } else if let (super::dom_host::CANVAS_SOURCE, Some(document)) = (binding, &self.document) {
+            document.canvas_source(&self.web.canvases, args, heap)
         } else if binding >= super::web_host::FIRST {
             super::web_host::call(&self.web, binding, args, heap)
         } else {
@@ -976,6 +981,10 @@ impl ScriptEngine for LioraEngine {
             self.web.set_network(network);
         }
 
+        fn set_canvas_backend(&mut self, backend: std::sync::Arc<dyn crate::canvas::CanvasBackend>) {
+            self.web.set_canvas_backend(backend);
+        }
+
         fn set_media_backend(&mut self, backend: std::sync::Arc<dyn crate::media::MediaBackend>) {
             self.web.set_media_backend(backend);
         }
@@ -1075,7 +1084,7 @@ impl ScriptEngine for LioraEngine {
             for (name, value) in environment {
                 self.realm.set_global(name, value);
             }
-            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (PERFORMANCE_PRELUDE, "performance prelude"), (RANGE_PRELUDE, "range prelude"), (WRITE_PRELUDE, "write prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude"), (FRAMES_PRELUDE, "frames prelude"), (POINTER_PRELUDE, "pointer prelude"), (SCROLL_PRELUDE, "scroll prelude"), (LAYOUT_PRELUDE, "layout prelude"), (MEDIA_PRELUDE, "media prelude"), (ELEMENTS_PRELUDE, "elements prelude"), (MOTION_PRELUDE, "motion prelude"), (PLATFORM_PRELUDE, "platform prelude"), (FONTS_PRELUDE, "fonts prelude"), (CONSOLE_PRELUDE, "console prelude")] {
+            for (source, origin) in [(PRELUDE, "dom prelude"), (WEB_PRELUDE, "web prelude"), (PERFORMANCE_PRELUDE, "performance prelude"), (RANGE_PRELUDE, "range prelude"), (WRITE_PRELUDE, "write prelude"), (STREAMS_PRELUDE, "streams prelude"), (FETCH_PRELUDE, "fetch prelude"), (CLONE_PRELUDE, "clone prelude"), (INDEXED_DB_PRELUDE, "indexeddb prelude"), (WORKER_PRELUDE, "worker prelude"), (FRAMES_PRELUDE, "frames prelude"), (POINTER_PRELUDE, "pointer prelude"), (SCROLL_PRELUDE, "scroll prelude"), (LAYOUT_PRELUDE, "layout prelude"), (MEDIA_PRELUDE, "media prelude"), (ELEMENTS_PRELUDE, "elements prelude"), (MOTION_PRELUDE, "motion prelude"), (PLATFORM_PRELUDE, "platform prelude"), (FONTS_PRELUDE, "fonts prelude"), (CANVAS_PRELUDE, "canvas prelude"), (CONSOLE_PRELUDE, "console prelude")] {
                 if let Err(e) = self.run_native_script(source, origin) {
                     log::error!(target: "javascript", "{} failed: {}", origin, e);
                     if let Some(console) = &self.console {

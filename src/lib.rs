@@ -14,6 +14,7 @@ pub mod image;
 pub mod indexed_db;
 pub mod inspect;
 pub mod logger;
+pub mod canvas;
 pub mod media;
 mod networking;
 pub mod parallel;
@@ -126,6 +127,7 @@ pub struct Browser {
     acted: bool,
     /// Plays the pages' video and sound.
     media: Option<std::sync::Arc<dyn media::MediaBackend>>,
+    canvas: Option<std::sync::Arc<dyn canvas::CanvasBackend>>,
     /// Where `import()` requests complete: the graphs fetched for them, sent from their tasks.
     import_tx: std::sync::mpsc::Sender<(u32, Result<Vec<script::ModuleSource>, String>)>,
     import_rx: std::sync::mpsc::Receiver<(u32, Result<Vec<script::ModuleSource>, String>)>,
@@ -400,6 +402,7 @@ impl Browser {
             measure: None,
             acted: false,
             media: None,
+            canvas: None,
             import_tx,
             import_rx,
         };
@@ -1178,6 +1181,11 @@ impl Browser {
     }
 
     /// Has the pages play their video and sound with `backend`. Without one nothing plays.
+    pub fn set_canvas_backend(&mut self, backend: std::sync::Arc<dyn canvas::CanvasBackend>) {
+        self.script.set_canvas_backend(std::sync::Arc::clone(&backend));
+        self.canvas = Some(backend);
+    }
+
     pub fn set_media_backend(&mut self, backend: std::sync::Arc<dyn media::MediaBackend>) {
         self.script.set_media_backend(std::sync::Arc::clone(&backend));
         self.media = Some(backend);
@@ -2021,6 +2029,9 @@ impl Browser {
             }
             if let Some(media) = &self.media {
                 child.set_media_backend(std::sync::Arc::clone(media));
+            }
+            if let Some(canvas) = &self.canvas {
+                child.set_canvas_backend(std::sync::Arc::clone(canvas));
             }
             if let Some(console) = &self.console {
                 child.set_console_log_sender(console.clone());

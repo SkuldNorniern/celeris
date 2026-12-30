@@ -18,7 +18,8 @@ const BATCH: Duration = Duration::from_millis(100);
 /// A `loading=lazy` image is fetched once it is within this many viewports of the view.
 const LAZY_REACH: f32 = 1.5;
 
-type Fetched = (String, Option<Arc<[u8]>>);
+/// A source with its file, and whether scripts may read that.
+type Fetched = (String, Option<(Arc<[u8]>, bool)>);
 
 /// The images one page has asked for.
 pub(crate) struct Images {
@@ -69,16 +70,20 @@ impl Images {
             collect(&root, &picks, &mut elements, &mut sprites);
         }
         // Images scripts made and set, which may not be in the page (yet).
-        elements.extend(layout.image_changes.borrow_mut().drain(..).map(|(node, source)| (node, source, false)));
+        elements.extend(layout.image_changes.borrow_mut().drain(..).map(|(node, source, open)| (node, source, false, open)));
         let view = layout.scroll().1 + media.height * (1.0 + LAZY_REACH);
         let mut wanted = Vec::new();
-        for (node, source, lazy) in elements {
+        let mut open = HashSet::new();
+        for (node, source, lazy, readable) in elements {
             if lazy && !all && !self.asked.contains(&source) && layout.element_box(node).is_some_and(|[_, y, ..]| y > view) {
                 continue;
             }
             if self.known.get(&node) != Some(&source) {
                 self.known.insert(node, source.clone());
                 self.waiting.push((node, source.clone()));
+            }
+            if readable {
+                open.insert(source.clone());
             }
             wanted.push(source);
         }
@@ -93,7 +98,7 @@ impl Images {
             }
             self.outstanding += 1;
             if source.starts_with("data:") {
-                let bytes = crate::data_url(&source).map(Into::into);
+                let bytes = crate::data_url(&source).map(|bytes| (bytes.into(), true));
                 let _ = self.tx.send((source, bytes));
                 continue;
             }
@@ -103,11 +108,18 @@ impl Images {
                 continue;
             };
             let (tx, gate, manager) = (self.tx.clone(), Arc::clone(&self.gate), Arc::clone(manager));
+            let origin = base.as_ref().map(|base| base.origin()).unwrap_or_default();
+            let open = open.contains(&source) && !of_origin(&url, &origin);
             runtime.spawn(async move {
                 let _turn = gate.acquire().await;
-                let bytes = match manager.fetch(&url).await {
-                    Ok(response) if response.status.code < 400 && response.body.len() <= MAX_IMAGE_BYTES => Some(response.body.into()),
-                    Ok(response) => {
+                // One the page may read is asked for as such. Without that leave it is only shown.
+                if open && let Ok(bytes) = manager.fetch_font(&url, &origin).await && bytes.len() <= MAX_IMAGE_BYTES {
+                    let _ = tx.send((source, Some((bytes.into(), true))));
+                    return;
+                }
+                let bytes = match manager.fetch_at(&url).await {
+                    Ok(networking::Fetched { response, url, .. }) if response.status.code < 400 && response.body.len() <= MAX_IMAGE_BYTES => Some((response.body.into(), of_origin(&url, &origin))),
+                    Ok(networking::Fetched { response, .. }) => {
                         log::warn!(target: "browser", "Image {url} not used: status {}, {} bytes", response.status.code, response.body.len());
                         None
                     }
@@ -147,9 +159,9 @@ impl Images {
         if !self.arrived.is_empty() && (now || self.outstanding == 0 || self.applied.elapsed() >= BATCH) {
             self.applied = Instant::now();
             for (source, data) in self.arrived.drain(..) {
-                match data.and_then(|data| crate::image::probe(&data).map(|size| (size, data))) {
-                    Some(((width, height), data)) => {
-                        layout.images.borrow_mut().insert(source, flow::LoadedImage { width: width as f32, height: height as f32, data });
+                match data.and_then(|(data, readable)| crate::image::probe(&data).map(|size| (size, data, readable))) {
+                    Some(((width, height), data, readable)) => {
+                        layout.images.borrow_mut().insert(source, flow::LoadedImage { width: width as f32, height: height as f32, data, readable });
                     }
                     None => {
                         self.failed.insert(source);
@@ -180,9 +192,14 @@ impl Images {
     }
 }
 
-/// Every `<img>` and image button: its node, source and whether it loads lazily. `sprites` gets
+fn of_origin(url: &str, origin: &str) -> bool {
+    networking::Uri::parse(url).is_ok_and(|url| url.origin() == origin)
+}
+
+/// Every `<img>` and image button: its node, source, whether it loads lazily and whether it is
+/// asked for so that scripts may read it (`crossorigin`). `sprites` gets
 /// the files that `<use>` elements name.
-fn collect(node: &Node, picks: &HashMap<usize, String>, out: &mut Vec<(usize, String, bool)>, sprites: &mut Vec<String>) {
+fn collect(node: &Node, picks: &HashMap<usize, String>, out: &mut Vec<(usize, String, bool, bool)>, sprites: &mut Vec<String>) {
     if node.is_element("template") {
         return;
     }
@@ -191,7 +208,8 @@ fn collect(node: &Node, picks: &HashMap<usize, String>, out: &mut Vec<(usize, St
         && let Some(source) = picks.get(&node.id()).cloned().or_else(|| flow::image_source(node))
     {
         let lazy = node.get_attribute("loading").is_some_and(|l| l.eq_ignore_ascii_case("lazy"));
-        out.push((node.id(), source, lazy));
+        let open = node.get_attribute("crossorigin").is_some_and(|how| !how.eq_ignore_ascii_case("use-credentials"));
+        out.push((node.id(), source, lazy, open));
     }
     if node.is_element("use")
         && let Some((file, _)) = vector::target(node).filter(|(file, _)| !file.is_empty())

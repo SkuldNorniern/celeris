@@ -231,6 +231,15 @@ pub enum DisplayItem {
         width: f32,
         height: f32,
     },
+    /// A `<canvas>`, with its pixels as they are when the list is asked for.
+    Canvas {
+        node: usize,
+        pixels: Option<Arc<crate::canvas::Pixels>>,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    },
     Button {
         text: String,
         x: f32,
@@ -550,7 +559,8 @@ pub struct LayoutService {
     pub styles: std::cell::RefCell<crate::css::style::StyleEngine>,
     pub images: std::cell::RefCell<flow::ImageSizes>,
     /// `<img>` elements whose source a script set, with that source.
-    pub image_changes: std::cell::RefCell<Vec<(usize, String)>>,
+    /// With whether another site's image is asked for so that the page may read it.
+    pub image_changes: std::cell::RefCell<Vec<(usize, String, bool)>>,
     pub frames: std::cell::RefCell<flow::Frames>,
     measure: std::cell::RefCell<Arc<dyn TextMeasure>>,
     pub(crate) fonts: std::rc::Rc<crate::fonts::PageFonts>,
@@ -1129,7 +1139,9 @@ impl LayoutService {
         if self.dirty.get() || self.motion_due.get() || self.current.borrow().is_none() {
             self.relayout();
         }
-        self.current.borrow().clone().unwrap_or_else(DisplayList::new)
+        let mut list = self.current.borrow().clone().unwrap_or_else(DisplayList::new);
+        crate::canvas::fill_in(&mut list.items);
+        list
     }
 
     /// The node under `point` in the list last painted. A page with a change not yet laid out is
@@ -1306,6 +1318,16 @@ impl LayoutService {
             crate::fonts::note(text, &style);
             let measure = self.measure();
             (measure.width_styled(text, &style), measure.font_line(&style))
+        })
+    }
+
+    /// The letters of `text` as shapes, by `backend`, in the page's fonts.
+    pub(crate) fn outline_text(&self, backend: &dyn crate::canvas::CanvasBackend, text: &str, style: TextStyle) -> crate::canvas::Outline {
+        self.sync_fonts();
+        crate::fonts::with_fonts(&self.fonts, || {
+            let style = TextStyle { families: crate::fonts::resolve(&style.families, style.weight, style.italic), ..style };
+            crate::fonts::note(text, &style);
+            backend.outline(text, &style)
         })
     }
 
@@ -1619,6 +1641,7 @@ impl DisplayList {
                 DisplayItem::Rectangle { x, y, width, height, .. }
                 | DisplayItem::Image { x, y, width, height, .. }
                 | DisplayItem::Video { x, y, width, height, .. }
+                | DisplayItem::Canvas { x, y, width, height, .. }
                 | DisplayItem::Button { x, y, width, height, .. }
                 | DisplayItem::Mask { x, y, width, height, .. }
                 | DisplayItem::Vector { x, y, width, height, .. }

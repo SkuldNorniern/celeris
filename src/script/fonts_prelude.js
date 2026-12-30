@@ -194,22 +194,4 @@
   window.__celeris_fonts_told = function () { if (used || byId.size) fonts.__look(); };
   document.addEventListener('DOMContentLoaded', function () { if (used) fonts.__look(); });
   window.addEventListener('load', function () { if (used) fonts.__look(); });
-
-  function TextMetrics() { throw new TypeError('Illegal constructor'); }
-  if (!('TextMetrics' in window)) Object.defineProperty(window, 'TextMetrics', { configurable: true, writable: true, value: TextMetrics });
-  // Text on a canvas is as wide as the page would draw it.
-  var context = window.CanvasRenderingContext2D && CanvasRenderingContext2D.prototype;
-  if (context) context.measureText = function (text) {
-    var font = String(this.font || '10px sans-serif');
-    var parts = /^\s*(.*?)(?:^|\s)((?:\d*\.)?\d+)(px|pt|em|rem)(?:\s*\/\s*\S+)?\s+(\S.*)$/i.exec(font) || [0, '', 10, 'px', 'sans-serif'];
-    var size = parts[2] * { px: 1, pt: 4 / 3, em: 16, rem: 16 }[parts[3].toLowerCase()];
-    var weight = /(?:^|\s)(bold|[1-9]\d{0,3})(?=\s|$)/i.exec(parts[1]);
-    weight = !weight ? 400 : /bold/i.test(weight[1]) ? 700 : Number(weight[1]);
-    var got = host('measure', String(text), size, weight, /italic|oblique/i.test(parts[1]), parts[4]).split(',').map(Number);
-    var align = String(this.textAlign || 'start'), left = align === 'center' ? got[0] / 2 : align === 'right' || align === 'end' ? got[0] : 0;
-    var metrics = Object.create(window.TextMetrics.prototype);
-    return Object.assign(metrics, { width: got[0], actualBoundingBoxLeft: left, actualBoundingBoxRight: got[0] - left,
-      actualBoundingBoxAscent: got[1], actualBoundingBoxDescent: got[2], fontBoundingBoxAscent: got[1], fontBoundingBoxDescent: got[2],
-      emHeightAscent: got[1], emHeightDescent: got[2], hangingBaseline: got[1] * 0.8, alphabeticBaseline: 0, ideographicBaseline: -got[2] });
-  };
 })();

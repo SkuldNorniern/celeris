@@ -116,7 +116,8 @@ impl Context<'_> {
             "video" => anew = true,
             "iframe" => anew |= self.frames.contains_key(&id),
             "svg" => anew |= !self.drawn(node, &style, &mut hasher),
-            "img" | "canvas" | "embed" | "object" => {
+            "canvas" => raw(node, &mut hasher),
+            "img" | "embed" | "object" => {
                 let source = self.picks.get(&id).cloned().or_else(|| image_source(node)).or_else(|| node.get_attribute("data").map(str::to_string)).unwrap_or_default();
                 self.images.get(&source).map(image_print).hash(&mut hasher);
                 source.hash(&mut hasher);

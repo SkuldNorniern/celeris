@@ -44,6 +44,8 @@ pub struct LoadedImage {
     pub width: f32,
     pub height: f32,
     pub data: Arc<[u8]>,
+    /// Whether the page's scripts may read it: it is of the page's own site, or its site lets them.
+    pub readable: bool,
 }
 
 /// Loaded images by the source written in the page (see [`image_source`]).
@@ -738,6 +740,7 @@ pub(super) fn shift(item: &mut DisplayItem, dx: f32, dy: f32) {
         | DisplayItem::Rectangle { x, y, .. }
         | DisplayItem::Image { x, y, .. }
         | DisplayItem::Video { x, y, .. }
+        | DisplayItem::Canvas { x, y, .. }
         | DisplayItem::Button { x, y, .. }
         | DisplayItem::Link { x, y, .. }
         | DisplayItem::Control { x, y, .. }
@@ -2029,7 +2032,11 @@ impl<'a> Context<'a> {
                 let src = self.picks.get(&node.id()).cloned().or_else(|| image_source(node)).or_else(|| node.get_attribute("data").map(str::to_string)).unwrap_or_default();
                 let loaded = self.images.get(&src);
                 let video = if tag == "video" { crate::media::shown(node.id()) } else { None };
-                let natural = video.map(|(_, w, h)| (w, h)).filter(|(w, h)| *w > 0.0 && *h > 0.0);
+                let natural = video.map(|(_, w, h)| (w, h)).or_else(|| {
+                    // The attributes are how many pixels there are, not how wide the box is.
+                    let side = |name: &str, or: f32| node.get_attribute(name).and_then(|v| v.trim().parse::<u32>().ok()).map_or(or, |n| n as f32);
+                    (tag == "canvas").then(|| (side("width", 300.0), side("height", 150.0)))
+                }).filter(|(w, h)| *w > 0.0 && *h > 0.0);
                 let intrinsic = natural.or_else(|| loaded.map(|i| (i.width, i.height))).or_else(|| match tag {
                     "img" => None,
                     "svg" => node.get_attribute("viewBox").or_else(|| node.get_attribute("viewbox")).and_then(|vb| {
@@ -2091,7 +2098,7 @@ impl<'a> Context<'a> {
                     paint.extend(frame.items().iter().cloned());
                     paint.push(DisplayItem::Unclip);
                 }
-                if let Some((player, ..)) = video.filter(|_| natural.is_some() && w > 0.0 && h > 0.0 && style.visible) {
+                if (video.is_some() || tag == "canvas") && natural.is_some() && w > 0.0 && h > 0.0 && style.visible {
                     let [x, y, dw, dh] = background::fit(style.fit, &style.fit_position, natural.unwrap_or_default(), w, h);
                     let radii = background::radii(&style.radii, w, h);
                     let clip = if radii != [0.0; 4] {
@@ -2101,7 +2108,10 @@ impl<'a> Context<'a> {
                     };
                     let clipped = clip.is_some();
                     paint.extend(clip);
-                    paint.push(DisplayItem::Video { player, x, y, width: dw, height: dh });
+                    paint.push(match video {
+                        Some((player, ..)) => DisplayItem::Video { player, x, y, width: dw, height: dh },
+                        None => DisplayItem::Canvas { node: node.id(), pixels: None, x, y, width: dw, height: dh },
+                    });
                     if clipped {
                         paint.push(DisplayItem::Unclip);
                     }
