@@ -1340,6 +1340,10 @@ impl<'a> Context<'a> {
             frag.children[at].y = 0.0;
             content_h -= up;
         }
+        // A table is never narrower than its columns.
+        if style.display == Display::Table {
+            w = w.map(|w| w.max(extent + frame_w));
+        }
         if w.is_none() {
             w = Some((extent + frame_w).max(min_w).min(max_w.unwrap_or(f32::MAX)).max(min_w));
         }
@@ -5087,6 +5091,19 @@ mod tests {
     fn a_cell_made_taller_by_its_row_clips_at_its_new_height() {
         let items = render("<table><tr><td id='a' style='overflow:hidden'>a</td><td style='height:80px'>b</td></tr></table>", "body { margin: 0 } td { padding: 0 }", 400.0);
         assert!(items.iter().any(|i| matches!(i, DisplayItem::Clip { height, .. } if *height == 80.0)), "{items:?}");
+    }
+
+    #[test]
+    fn a_table_grows_past_its_width_for_its_content() {
+        let (list, ids) = laid_out(
+            "<table id='t' style='float:right;width:200px;border:1px solid;padding:3px'><tr><td style='padding:0'><img id='i' width='250' height='30'></td></tr></table><p id='p' style='margin:0'>text</p>",
+            "body { margin: 0 }",
+            800.0,
+        );
+        let boxes = |id: &str| list.boxes.iter().find(|(node, _)| *node == ids[id]).expect(id).1;
+        assert_eq!(boxes("t")[0], 800.0 - 262.0);
+        assert_eq!(boxes("t")[2], 262.0);
+        assert_eq!(boxes("i")[0], 800.0 - 262.0 + 6.0);
     }
 
     #[test]
