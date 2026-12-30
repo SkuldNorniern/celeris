@@ -374,7 +374,7 @@ pub enum BackgroundFill {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gradient {
     pub shape: GradientShape,
-    /// Places from 0 to 1 in rising order, with their colours.
+    /// Places from 0 to 1 in rising order, with their colours. They mix premultiplied.
     pub stops: Vec<(f32, Color)>,
 }
 
@@ -382,6 +382,8 @@ pub struct Gradient {
 pub enum GradientShape {
     Linear { start: (f32, f32), end: (f32, f32) },
     Radial { center: (f32, f32), radius: (f32, f32) },
+    /// One turn, clockwise. `from` is in radians from the top.
+    Conic { center: (f32, f32), from: f32 },
 }
 
 /// What a form control does when used.
@@ -1676,8 +1678,10 @@ impl DisplayList {
                     tile.iter_mut().for_each(s);
                     if let BackgroundFill::Gradient(gradient) = fill {
                         let mut scaled = (**gradient).clone();
-                        let (GradientShape::Linear { start: a, end: b } | GradientShape::Radial { center: a, radius: b }) = &mut scaled.shape;
-                        [&mut a.0, &mut a.1, &mut b.0, &mut b.1].into_iter().for_each(s);
+                        match &mut scaled.shape {
+                            GradientShape::Linear { start: a, end: b } | GradientShape::Radial { center: a, radius: b } => [&mut a.0, &mut a.1, &mut b.0, &mut b.1].into_iter().for_each(s),
+                            GradientShape::Conic { center, .. } => [&mut center.0, &mut center.1].into_iter().for_each(s),
+                        }
                         *gradient = Arc::new(scaled);
                     }
                 }

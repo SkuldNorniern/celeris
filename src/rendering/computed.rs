@@ -1091,7 +1091,7 @@ pub fn compute_sharing(node: &Node, own: &[Declaration], parent: &Style, viewpor
     if style.clip_text {
         // Text cannot be filled with a picture: it takes the gradient's first colour.
         let first = style.layers.take().and_then(|layers| layers.pictures.iter().find_map(|picture| match picture {
-            Picture::Linear { stops, .. } | Picture::Radial { stops, .. } => stops.first().map(|stop| stop.color),
+            Picture::Linear { stops, .. } | Picture::Radial { stops, .. } | Picture::Conic { stops, .. } => stops.first().map(|stop| stop.color),
             _ => None,
         }));
         if let Some(color) = first.or(style.background).filter(|_| style.color.a == 0) {
@@ -1406,13 +1406,19 @@ fn picture(value: &Value, current: Color, font: f32, viewport: Viewport) -> Opti
     }
     let first = args.iter().position(|a| color(a, current).is_some())?;
     let (setup, colors) = args.split_at(first);
+    // An angle is a part of the turn.
+    let turns = name.ends_with("conic-gradient");
+    let place = |arg: &Value| {
+        let part = |a: f32| Len::Fixed { px: 0.0, pct: a / std::f32::consts::TAU * 100.0 };
+        turns.then(|| angle(arg).map(part)).flatten().or_else(|| length(arg, font, viewport).filter(|l| !l.is_auto()))
+    };
     let mut stops: Vec<Stop> = Vec::new();
     let mut placed = false;
     for arg in colors {
         if let Some(c) = color(arg, current) {
             stops.push(Stop { color: c, at: None });
             placed = false;
-        } else if let Some(at) = length(arg, font, viewport).filter(|l| !l.is_auto())
+        } else if let Some(at) = place(arg)
             && let Some(last) = stops.last_mut()
         {
             // A second place on one colour is a second stop of it.
@@ -1443,11 +1449,15 @@ fn picture(value: &Value, current: Color, font: f32, viewport: Viewport) -> Opti
         };
         return Some(Picture::Linear { line, stops, repeating });
     }
-    if !name.ends_with("radial-gradient") {
+    if !turns && !name.ends_with("radial-gradient") {
         return None;
     }
     let split = words.iter().any(|w| w == "at").then(|| setup.iter().position(|v| keyword(v).as_deref() == Some("at"))).flatten().unwrap_or(setup.len());
     let (shape, at) = setup.split_at(split);
+    let at = position(at.get(1..).unwrap_or(&[]), font, viewport).unwrap_or([Len::Fixed { px: 0.0, pct: 50.0 }; 2]);
+    if turns {
+        return Some(Picture::Conic { from: shape.iter().find_map(|v| angle(v)).unwrap_or(0.0), at, stops, repeating });
+    }
     let sizes: Vec<Len> = shape.iter().filter_map(|v| length(v, font, viewport)).filter(|l| !l.is_auto()).collect();
     let extent = match sizes.as_slice() {
         [r] => Extent::Size(*r, *r),
@@ -1457,7 +1467,6 @@ fn picture(value: &Value, current: Color, font: f32, viewport: Viewport) -> Opti
         [] if has("closest-corner") => Extent::ClosestCorner,
         [] => Extent::FarthestCorner,
     };
-    let at = position(at.get(1..).unwrap_or(&[]), font, viewport).unwrap_or([Len::Fixed { px: 0.0, pct: 50.0 }; 2]);
     Some(Picture::Radial { circle: has("circle") || sizes.len() == 1, extent, at, stops, repeating })
 }
 

@@ -13,6 +13,8 @@ pub enum Picture {
     Url(String),
     Linear { line: Line, stops: Vec<Stop>, repeating: bool },
     Radial { circle: bool, extent: Extent, at: [Len; 2], stops: Vec<Stop>, repeating: bool },
+    /// `from` is in radians, clockwise from the top.
+    Conic { from: f32, at: [Len; 2], stops: Vec<Stop>, repeating: bool },
 }
 
 /// The direction of a linear gradient.
@@ -254,6 +256,7 @@ fn gradient(picture: &Picture, w: f32, h: f32, opacity: f32) -> Option<Gradient>
             };
             (GradientShape::Radial { center: (cx, cy), radius: (rx.max(0.01), ry.max(0.01)) }, rx, stops, *repeating)
         }
+        Picture::Conic { from, at, stops, repeating } => (GradientShape::Conic { center: (at[0].or_zero(w), at[1].or_zero(h)), from: *from }, 1.0, stops, *repeating),
         Picture::None | Picture::Url(_) => return None,
     };
     let stops = place_stops(stops, length, repeating);
@@ -261,34 +264,12 @@ fn gradient(picture: &Picture, w: f32, h: f32, opacity: f32) -> Option<Gradient>
         let (r, g, b, a) = c.rgba();
         Color::new(r, g, b, (a as f32 * opacity) as u8)
     };
-    (!stops.is_empty()).then(|| Gradient { shape, stops: weighted(stops).into_iter().map(|(at, c)| (at, fade(c))).collect() })
+    (!stops.is_empty()).then(|| Gradient { shape, stops: stops.into_iter().map(|(at, c)| (at, fade(c))).collect() })
 }
 
 /// Between two colours, each weighted by how opaque it is.
 fn mix(a: Color, b: Color, t: f32) -> Color {
     super::animation::colour(a, b, t)
-}
-
-/// The stops for a painter that blends channels on their own: between colours of different
-/// opacity it is given steps on the way, so `transparent` fades a colour and does not darken it.
-fn weighted(stops: Vec<(f32, Color)>) -> Vec<(f32, Color)> {
-    let mut out: Vec<(f32, Color)> = Vec::with_capacity(stops.len());
-    for (i, &(at, color)) in stops.iter().enumerate() {
-        let (r, g, b, a) = color.rgba();
-        if let Some(&(from, before)) = i.checked_sub(1).and_then(|i| stops.get(i)) {
-            let (r0, g0, b0, a0) = before.rgba();
-            if a0 == 0 && a > 0 {
-                out.push((from, Color::new(r, g, b, 0)));
-            } else if a == 0 {
-                out.push((at, Color::new(r0, g0, b0, 0)));
-                continue;
-            } else if a0 != a && (r0, g0, b0) != (r, g, b) {
-                out.extend([0.25, 0.5, 0.75].map(|t| (from + (at - from) * t, mix(before, color, t))));
-            }
-        }
-        out.push((at, color));
-    }
-    out
 }
 
 /// Every stop's place from 0 to 1: missing ones are spread evenly between their
@@ -364,14 +345,6 @@ mod tests {
 
     fn stop(color: Color, pct: Option<f32>) -> Stop {
         Stop { color, at: pct.map(|pct| Len::Fixed { px: 0.0, pct }) }
-    }
-
-    #[test]
-    fn a_clear_stop_takes_the_colour_beside_it() {
-        let white = Color::new(255, 255, 255, 100);
-        let clear = Color::new(0, 0, 0, 0);
-        let faded = Color::new(255, 255, 255, 0);
-        assert_eq!(weighted(vec![(0.0, clear), (0.5, white), (1.0, clear)]), vec![(0.0, clear), (0.0, faded), (0.5, white), (1.0, faded)]);
     }
 
     #[test]

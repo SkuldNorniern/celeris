@@ -4730,6 +4730,19 @@ mod tests {
     }
 
     #[test]
+    fn conic_gradients_place_their_stops_by_angle() {
+        use crate::rendering::{BackgroundFill, GradientShape};
+        let items = render("<div class='a'></div><div class='b'></div>", "body{margin:0} div{width:200px;height:100px} .a{background:conic-gradient(from 90deg at 25% 10px, red, blue 90deg 0.5turn, transparent 0)} .b{background:repeating-conic-gradient(#000 0% 25%, #fff 0 50%)}", 400.0);
+        let layers = background(&items);
+        let BackgroundFill::Gradient(gradient) = layers[0].0 else { panic!("{items:?}") };
+        assert_eq!(gradient.shape, GradientShape::Conic { center: (50.0, 10.0), from: std::f32::consts::FRAC_PI_2 });
+        let places: Vec<f32> = gradient.stops.iter().map(|s| (s.0 * 100.0).round() / 100.0).collect();
+        assert_eq!(places, [0.0, 0.25, 0.5, 0.5]);
+        let BackgroundFill::Gradient(checks) = layers[1].0 else { panic!("{items:?}") };
+        assert_eq!(checks.stops.iter().filter(|s| s.0 == 0.75).count(), 2, "{checks:?}");
+    }
+
+    #[test]
     fn gradients_and_pictures_paint_as_layers_with_the_first_on_top() {
         use crate::rendering::{BackgroundFill, GradientShape};
         let items = render("<div class='a'></div>", "body{margin:0} .a{width:200px;height:100px;background:url(a.png) right 10px top 0/20px 10px no-repeat, linear-gradient(to right, red, blue 50%)}", 400.0);
