@@ -1,6 +1,7 @@
 mod brotli;
 mod css;
 mod stack;
+pub mod svg;
 mod dom;
 pub mod fonts;
 mod forms;
