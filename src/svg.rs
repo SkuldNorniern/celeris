@@ -107,7 +107,11 @@ pub fn read_markup(markup: &str) -> Option<Picture> {
     let svg = nodes.iter().find(|node| node.is_element("svg"))?;
     let view = view_box(svg)?;
     let [x, y, w, h] = view;
-    let mut walk = Walk { open: vec![tag("svg", svg, &["viewBox"], &format!(" viewBox=\"{x} {y} {w} {h}\""))], shapes: String::new(), drawn: false, parts: Vec::new(), written: 0 };
+    let mut walk = Walk { open: vec![tag("svg", svg, &["viewBox"], &format!(" viewBox=\"{x} {y} {w} {h}\""))], shapes: String::new(), drawn: false, parts: Vec::new(), defs: String::new(), written: 0 };
+    // They are written last.
+    if let Some(defs) = svg.children().iter().find(|node| node.is_element("defs")) {
+        walk.defs = whole(defs);
+    }
     walk.shapes.push_str(&walk.open[0]);
     walk.children(svg, &State::default().inside(svg));
     walk.close_shapes();
@@ -165,6 +169,8 @@ impl State {
     }
 
     fn fill(&mut self, value: &str) {
+        // Text takes the colour given beside a gradient.
+        let value = if value.starts_with("url(") { value.split_once(')').map_or("none", |(_, after)| after.trim()) } else { value };
         self.filled = value != "none";
         if value == "currentColor" {
             self.fill = None;
@@ -204,6 +210,8 @@ struct Walk {
     shapes: String,
     drawn: bool,
     parts: Vec<Part>,
+    /// The gradients, which every part with one of them needs.
+    defs: String,
     written: usize,
 }
 
@@ -234,7 +242,7 @@ impl Walk {
             self.part(label.map(Part::Text));
         } else if node.is_element("image") {
             self.part(embedded(node, &state.inside(node)).map(Part::Image));
-        } else if let Some(name) = node.tag_name() {
+        } else if let Some(name) = node.tag_name().filter(|name| *name != "defs") {
             self.shapes.push_str(&tag(name, node, &[], ""));
             self.shapes.push_str(&format!("</{name}>"));
             self.drawn = true;
@@ -256,11 +264,21 @@ impl Walk {
         for _ in 1..self.open.len() {
             shapes.push_str("</g>");
         }
+        if shapes.contains("url(#") {
+            shapes.push_str(&self.defs);
+        }
         shapes.push_str("</svg>");
         self.written += shapes.len() + self.shapes.len();
         self.parts.push(Part::Shapes(shapes));
         self.drawn = false;
     }
+}
+
+/// `node` and all in it.
+fn whole(node: &Node) -> String {
+    let Some(name) = node.tag_name() else { return String::new() };
+    let inside: String = node.children().iter().map(whole).collect();
+    format!("{}{inside}</{name}>", tag(name, node, &[], ""))
 }
 
 /// The opening tag of `node` with its attributes, except for `but`, and `more`.
@@ -460,6 +478,17 @@ mod tests {
         assert_eq!(chunks[0].pieces.iter().map(|piece| (piece.text.as_str(), piece.dy, piece.style.weight)).collect::<Vec<_>>(), [("one ", 0.0, 400), ("two", 5.0, 700)]);
         assert_eq!((chunks[1].x, chunks[1].y, chunks[1].pieces[0].text.as_str(), chunks[1].pieces[0].color), (3.0, 4.0, "three", None));
         assert_eq!(labels[1].chunks.iter().map(|chunk| chunk.x).collect::<Vec<_>>(), [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn every_part_has_the_gradients_it_names() {
+        let picture = read_file("<svg viewBox='0 0 9 9'><rect width='9' height='9' fill='url(#a)'/><text y='9' fill='url(#a)'>x</text><rect width='1' height='1' fill='url(#a)'/><linearGradient id='a'><stop stop-color='#000'/><stop offset='1' stop-color='#fff'/></linearGradient></svg>").unwrap();
+        let [Part::Shapes(under), Part::Text(label), Part::Shapes(over)] = picture.parts.as_slice() else { panic!("{picture:?}") };
+        for shapes in [under, over] {
+            assert_eq!(shapes.matches("<linearGradient id=\"p0\"").count(), 1, "{shapes}");
+            assert_eq!(shapes.matches("<stop ").count(), 2, "{shapes}");
+        }
+        assert_eq!(label.chunks[0].pieces[0].color, Some([0x7f; 3]));
     }
 
     #[test]

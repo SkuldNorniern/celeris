@@ -128,10 +128,25 @@ pub(super) fn ended(style: Rc<Style>, parent: &Style, keyframes: &HashMap<String
 pub(super) struct Sprites<'a> {
     root: &'a Node,
     ids: OnceCell<HashMap<&'a str, &'a Node>>,
-    /// The mean colour of each gradient asked for, by element.
-    means: RefCell<HashMap<usize, String>>,
+    /// Each gradient asked for, by element.
+    gradients: RefCell<HashMap<usize, Option<Rc<Ramp>>>>,
+    /// The gradients of the markup being written. Its name there is `p` and the place here.
+    used: RefCell<Vec<usize>>,
     room: Cell<usize>,
 }
+
+/// A gradient, ready to write.
+struct Ramp {
+    /// The element without its id, from its attributes on.
+    body: String,
+    radial: bool,
+    /// The mean of its stops, for what cannot be painted in a gradient.
+    mean: String,
+}
+
+/// What a gradient may take from another.
+const RAMP_ATTRIBUTES: [&str; 13] = ["gradientUnits", "gradientTransform", "spreadMethod", "x1", "y1", "x2", "y2", "cx", "cy", "r", "fx", "fy", "fr"];
+const MAX_STOPS: usize = 256;
 
 /// The size of the viewport that lengths in percent refer to.
 type Size = (f32, f32);
@@ -158,19 +173,21 @@ impl Place<'_> {
 
 impl<'a> Sprites<'a> {
     pub(super) fn new(root: &'a Node) -> Self {
-        Self { root, ids: OnceCell::new(), means: RefCell::default(), room: Cell::new(MAX_ADDED) }
+        Self { root, ids: OnceCell::new(), gradients: RefCell::default(), used: RefCell::default(), room: Cell::new(MAX_ADDED) }
     }
 
     /// `svg`, of the computed style `style`, drawn at `size`.
     pub(super) fn markup(&self, svg: &Node, style: &Style, size: Size, stage: &dyn Stage) -> String {
         let [x, y, w, h] = view_box(svg).unwrap_or([0.0, 0.0, size.0, size.1]);
         let place = Place { stage, parent: style, size: (w, h), base: style.color, depth: 0 };
+        self.used.borrow_mut().clear();
         let mut out = String::from("<svg");
         for (name, value) in style.all_paints() {
             self.paint(style, name, value, place, &mut out);
         }
         out.push_str(&format!(" viewBox=\"{x} {y} {w} {h}\">"));
         self.children(svg, place, &mut out);
+        self.ramps(&mut out);
         out.push_str("</svg>");
         out
     }
@@ -388,11 +405,11 @@ impl<'a> Sprites<'a> {
             "stop-color" | "stop-opacity" | "transform-origin" => return,
             _ => return push(name, value, out),
         };
-        let mean;
+        let server;
         let value = match value.strip_prefix("url(") {
             Some(link) => {
-                mean = self.server(link.trim_end_matches(')').trim_start_matches('#'), place);
-                mean.as_str()
+                server = self.server(link.trim_end_matches(')').trim_start_matches('#'), place);
+                server.as_str()
             }
             None => value,
         };
@@ -413,32 +430,93 @@ impl<'a> Sprites<'a> {
         }
     }
 
-    /// One colour for a gradient: the mean of its stops.
+    /// The paint for what `id` names: a gradient, and its mean colour to fall back to.
     fn server(&self, id: &str, place: Place) -> String {
-        let Some(mut node) = self.named(id, place.stage) else { return "none".into() };
+        let Some(node) = self.named(id, place.stage) else { return "none".into() };
         let key = node.id();
-        if let Some(mean) = self.means.borrow().get(&key) {
-            return mean.clone();
+        let known = self.gradients.borrow().get(&key).cloned();
+        let ramp = known.unwrap_or_else(|| {
+            let ramp = self.ramp(node, place).map(Rc::new);
+            self.gradients.borrow_mut().insert(key, ramp.clone());
+            ramp
+        });
+        let Some(ramp) = ramp else { return "none".into() };
+        let mut used = self.used.borrow_mut();
+        let index = match used.iter().position(|other| *other == key) {
+            Some(index) => index,
+            // Every picture has its own copy, so many small ones must not add up without end.
+            None => {
+                let Some(room) = self.room.get().checked_sub(ramp.body.len()) else { return ramp.mean.clone() };
+                self.room.set(room);
+                used.push(key);
+                used.len() - 1
+            }
+        };
+        format!("url(#p{index}) {}", ramp.mean)
+    }
+
+    /// Reads a gradient, with what it takes from those it refers to.
+    fn ramp(&self, node: &Node, place: Place) -> Option<Ramp> {
+        let radial = node.is_element("radialGradient");
+        if !radial && !node.is_element("linearGradient") {
+            return None;
         }
-        let mut stops = Vec::new();
-        for _ in 0..MAX_DEPTH {
-            stops = node.children().iter().filter(|child| child.is_element("stop")).map(|stop| stop_colour(&place.stage.style(stop, place.parent))).collect();
-            let Some(next) = target(node).filter(|_| stops.is_empty()).and_then(|(_, id)| self.named(id, place.stage)) else { break };
-            node = next;
+        let mut chain = vec![node];
+        while chain.len() < MAX_DEPTH
+            && let Some(next) = chain.last().and_then(|last| target(last)).and_then(|(_, id)| self.named(id, place.stage))
+        {
+            chain.push(next);
         }
-        let mean = |part: fn(&Color) -> u8| stops.iter().map(|stop| u32::from(part(stop))).sum::<u32>() / stops.len().max(1) as u32;
-        let mean = format!("#{:02x}{:02x}{:02x}", mean(|c| c.r), mean(|c| c.g), mean(|c| c.b));
-        self.means.borrow_mut().insert(key, mean.clone());
-        mean
+        let find = |name: &str| chain.iter().find_map(|node| node.get_attribute(name));
+        let user = find("gradientUnits").is_some_and(|units| units.trim() == "userSpaceOnUse");
+        let mut body = String::new();
+        for name in RAMP_ATTRIBUTES {
+            if let Some(value) = find(name) {
+                push(name, &if user { geometry(name, value, place.size) } else { value.into() }, &mut body);
+            }
+        }
+        body.push('>');
+        let stops: Vec<&Node> = chain.iter().map(|node| node.children().iter().filter(|child| child.is_element("stop")).take(MAX_STOPS).collect::<Vec<_>>()).find(|stops| !stops.is_empty())?;
+        let mut sum = [0u32; 3];
+        for stop in &stops {
+            let Color { r, g, b, a } = stop_colour(&place.stage.style(stop, place.parent));
+            for (sum, part) in sum.iter_mut().zip([r, g, b]) {
+                *sum += u32::from(part);
+            }
+            let offset = stop.get_attribute("offset").unwrap_or("0");
+            body.push_str("<stop");
+            push("offset", offset, &mut body);
+            push("stop-color", &format!("#{r:02x}{g:02x}{b:02x}{a:02x}"), &mut body);
+            body.push_str("/>");
+        }
+        let [r, g, b] = sum.map(|part| part / stops.len() as u32);
+        Some(Ramp { body, radial, mean: format!("#{r:02x}{g:02x}{b:02x}") })
+    }
+
+    /// Writes the gradients that the markup so far refers to.
+    fn ramps(&self, out: &mut String) {
+        let used = self.used.borrow();
+        if used.is_empty() {
+            return;
+        }
+        let known = self.gradients.borrow();
+        out.push_str("<defs>");
+        for (index, ramp) in used.iter().enumerate().filter_map(|(index, key)| Some((index, known.get(key)?.as_ref()?))) {
+            let name = if ramp.radial { "radialGradient" } else { "linearGradient" };
+            out.push_str(&format!("<{name} id=\"p{index}\"{}</{name}>", ramp.body));
+        }
+        out.push_str("</defs>");
     }
 }
 
 fn stop_colour(style: &Style) -> Color {
-    match style.paint("stop-color") {
+    let color = match style.paint("stop-color") {
         Some("currentColor") => style.color,
         Some(text) => computed::parse_colour(text).unwrap_or(Color::new(0, 0, 0, 255)),
         None => Color::new(0, 0, 0, 255),
-    }
+    };
+    let opacity = style.paint("stop-opacity").and_then(|text| text.parse::<f32>().ok()).unwrap_or(1.0);
+    Color { a: (f32::from(color.a) * opacity.clamp(0.0, 1.0)).round() as u8, ..color }
 }
 
 fn push(name: &str, value: &str, out: &mut String) {
@@ -452,9 +530,9 @@ fn push(name: &str, value: &str, out: &mut String) {
 /// A length in percent as the number it comes to; anything else as it is.
 fn geometry<'v>(name: &str, value: &'v str, size: Size) -> std::borrow::Cow<'v, str> {
     let full = match name {
-        "x" | "dx" | "width" | "cx" | "rx" | "x1" | "x2" => size.0,
-        "y" | "dy" | "height" | "cy" | "ry" | "y1" | "y2" => size.1,
-        "r" => ((size.0 * size.0 + size.1 * size.1) / 2.0).sqrt(),
+        "x" | "dx" | "width" | "cx" | "rx" | "x1" | "x2" | "fx" => size.0,
+        "y" | "dy" | "height" | "cy" | "ry" | "y1" | "y2" | "fy" => size.1,
+        "r" | "fr" => ((size.0 * size.0 + size.1 * size.1) / 2.0).sqrt(),
         _ => return value.into(),
     };
     match value.trim().strip_suffix('%').and_then(|part| part.trim().parse::<f32>().ok()) {
@@ -660,9 +738,11 @@ mod tests {
     }
 
     #[test]
-    fn gradients_become_their_mean_colour() {
-        let out = drawn("<body><svg id='s'><defs><linearGradient id='a'><stop stop-color='#000'/><stop style='stop-color:#fff'/></linearGradient><linearGradient id='b' href='#a'/></defs><path fill='url(#b)' d='M1 1'/><path fill='url(#gone)' d='M1 1'/></svg></body>");
-        assert!(out.contains("fill=\"#7f7f7f\"") && out.contains("fill=\"none\""), "{out}");
+    fn gradients_are_written_whole_with_their_mean_colour() {
+        let out = drawn("<body><svg id='s' viewBox='0 0 40 20'><defs><linearGradient id='a' x1='50%' x2='9'><stop stop-color='#000'/><stop offset='50%' style='stop-color:#fff;stop-opacity:.5'/></linearGradient><linearGradient id='b' href='#a' x2='5' gradientUnits='userSpaceOnUse'/></defs><path fill='url(#b)' d='M1 1'/><path stroke='url(#b)' d='M1 1'/><path fill='url(#gone)' d='M1 1'/></svg></body>");
+        assert!(out.contains("fill=\"url(#p0) #7f7f7f\"") && out.contains("stroke=\"url(#p0) #7f7f7f\"") && out.contains("fill=\"none\""), "{out}");
+        let ramp = "<defs><linearGradient id=\"p0\" gradientUnits=\"userSpaceOnUse\" x1=\"20\" x2=\"5\"><stop offset=\"0\" stop-color=\"#000000ff\"/><stop offset=\"50%\" stop-color=\"#ffffff80\"/></linearGradient></defs></svg>";
+        assert!(out.ends_with(ramp), "{out}");
     }
 
     #[test]
