@@ -46,6 +46,11 @@ pub trait TextMeasure: Send + Sync {
         let _ = (name, data);
         false
     }
+
+    /// Drops a font of [`add_font`](Self::add_font) that no page has any more.
+    fn remove_font(&self, name: &str) {
+        let _ = name;
+    }
 }
 
 /// How far a font reaches above and below the baseline, and how high its lines are when the page

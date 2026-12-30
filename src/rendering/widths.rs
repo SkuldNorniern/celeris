@@ -92,6 +92,10 @@ impl TextMeasure for KeptWidths {
     fn add_font(&self, name: &str, data: Vec<u8>) -> bool {
         self.inner.add_font(name, data)
     }
+
+    fn remove_font(&self, name: &str) {
+        self.inner.remove_font(name);
+    }
 }
 
 #[cfg(test)]

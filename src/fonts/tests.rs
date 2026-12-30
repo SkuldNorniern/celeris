@@ -117,6 +117,22 @@ fn a_font_goes_to_the_embedder_with_its_own_name_and_characters() {
 }
 
 #[test]
+fn old_fonts_no_page_has_make_room() {
+    const MIB: usize = 1024 * 1024;
+    let font = |turn: u64, size: usize| {
+        let name = turn.to_string();
+        (name.clone(), Arc::new(WebFont { name, covers: Vec::new(), size, turn }))
+    };
+    let mut fonts: HashMap<String, Arc<WebFont>> = [font(0, 90 * MIB), font(1, 10 * MIB), font(2, 10 * MIB), font(3, 10 * MIB)].into();
+    let shown = Arc::clone(&fonts["0"]);
+    assert_eq!(drop_idle(&mut fonts, 0), ["1"]);
+    assert_eq!(drop_idle(&mut fonts, 25 * MIB), ["2"]);
+    assert_eq!(drop_idle(&mut fonts, 100 * MIB), ["3"]);
+    drop(shown);
+    assert_eq!(drop_idle(&mut fonts, 0), ["0"]);
+}
+
+#[test]
 fn characters_other_text_may_lack_are_kept_apart() {
     assert_eq!(moved('한' as u32), 0xf_0000 + '한' as u32);
     assert_eq!(moved(0x1f600), 0x10_f600);

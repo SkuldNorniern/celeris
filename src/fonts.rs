@@ -22,8 +22,10 @@ type Table = ([u8; 4], Vec<u8>);
 
 /// The largest font used, unpacked.
 const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
-/// Embedders keep fonts until they exit, so there is an end to it.
+/// The most that the pages open at one time get.
 const MAX_ALL_FONTS_BYTES: usize = 128 * 1024 * 1024;
+/// Fonts of closed pages kept for the next ones: the pages of a site share theirs.
+const MAX_IDLE_FONTS_BYTES: usize = 24 * 1024 * 1024;
 
 /// Reads big-endian values, never past the end.
 struct Reader<'a> {
@@ -107,6 +109,8 @@ pub(crate) struct WebFont {
     /// The characters it draws, as ranges in order.
     covers: Vec<(u32, u32)>,
     size: usize,
+    /// Its place among all fonts added.
+    turn: u64,
 }
 
 impl WebFont {
@@ -122,6 +126,25 @@ static FONTS: LazyLock<RwLock<HashMap<String, Arc<WebFont>>>> = LazyLock::new(Rw
 
 fn find(name: &str) -> Option<Arc<WebFont>> {
     FONTS.read().unwrap_or_else(PoisonError::into_inner).get(name).cloned()
+}
+
+/// Takes the oldest fonts that no page has out of `fonts`, until `size` more bytes fit.
+fn drop_idle(fonts: &mut HashMap<String, Arc<WebFont>>, size: usize) -> Vec<String> {
+    let mut idle: Vec<(u64, usize, String)> = fonts.values().filter(|font| Arc::strong_count(font) == 1).map(|font| (font.turn, font.size, font.name.clone())).collect();
+    idle.sort_unstable();
+    let mut unused: usize = idle.iter().map(|font| font.1).sum();
+    let mut all: usize = fonts.values().map(|font| font.size).sum();
+    let mut gone = Vec::new();
+    for (_, bytes, name) in idle {
+        if unused <= MAX_IDLE_FONTS_BYTES && all + size <= MAX_ALL_FONTS_BYTES {
+            break;
+        }
+        unused -= bytes;
+        all -= bytes;
+        fonts.remove(&name);
+        gone.push(name);
+    }
+    gone
 }
 
 /// How a page's rule describes a font file.
@@ -174,13 +197,17 @@ pub(crate) fn add(data: &[u8], look: &Look, measure: &dyn TextMeasure) -> Result
         return Ok(Arc::clone(font));
     }
     let size = bytes.len();
+    for old in drop_idle(&mut fonts, size) {
+        measure.remove_font(&old);
+    }
     if fonts.values().map(|font| font.size).sum::<usize>() + size > MAX_ALL_FONTS_BYTES {
         return Err("too many web fonts are in use");
     }
     if !measure.add_font(&name, bytes) {
         return Err("the embedder does not take the font");
     }
-    let font = Arc::new(WebFont { name: name.clone(), covers, size });
+    let turn = fonts.values().map(|font| font.turn + 1).max().unwrap_or(0);
+    let font = Arc::new(WebFont { name: name.clone(), covers, size, turn });
     fonts.insert(name, Arc::clone(&font));
     Ok(font)
 }
