@@ -51,18 +51,34 @@ fn finish(hasher: DefaultHasher) -> u64 {
     hasher.finish().max(1)
 }
 
-/// Hashes `node` with everything in it. False when it shows something from elsewhere.
-fn raw(node: &Node, out: &mut DefaultHasher) -> bool {
+/// Hashes `node` with everything in it.
+fn raw(node: &Node, out: &mut DefaultHasher) {
     node.id().hash(out);
-    if node.is_element("use") || node.is_element("image") {
-        return false;
-    }
     node.content_hash().hash(out);
     node.children().len().hash(out);
-    node.children().iter().all(|child| crate::stack::grow(|| raw(child, out)))
+    for child in node.children() {
+        crate::stack::grow(|| raw(child, out));
+    }
 }
 
 impl Context<'_> {
+    /// Hashes an `<svg>` of the style `style` with everything in it. False when it shows
+    /// something from elsewhere.
+    fn drawn(&self, node: &Node, style: &Style, out: &mut DefaultHasher) -> bool {
+        node.children().len().hash(out);
+        node.children().iter().all(|child| {
+            let attributes = child.content_hash();
+            (child.id(), attributes).hash(out);
+            if !matches!(child.node_type(), NodeType::Element { .. }) {
+                return true;
+            }
+            let style = self.style_at_rest(child, style, attributes);
+            style.stamp.hash(out);
+            let elsewhere = child.is_element("use") || style.paints.iter().flat_map(|own| own.iter()).any(|(_, value)| value.starts_with("url("));
+            !elsewhere && crate::stack::grow(|| self.drawn(child, &style, out))
+        })
+    }
+
     /// Takes the prints of `node` and all shown below it, computing their styles.
     pub(super) fn take_prints(&self, node: &Node, parent: &Style) -> Print {
         let NodeType::Element { tag_name, .. } = node.node_type() else {
@@ -99,7 +115,7 @@ impl Context<'_> {
         match name {
             "video" => anew = true,
             "iframe" => anew |= self.frames.contains_key(&id),
-            "svg" => anew |= !raw(node, &mut hasher),
+            "svg" => anew |= !self.drawn(node, &style, &mut hasher),
             "img" | "canvas" | "embed" | "object" => {
                 let source = self.picks.get(&id).cloned().or_else(|| image_source(node)).or_else(|| node.get_attribute("data").map(str::to_string)).unwrap_or_default();
                 self.images.get(&source).map(image_print).hash(&mut hasher);

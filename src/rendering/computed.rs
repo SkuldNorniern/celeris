@@ -643,6 +643,9 @@ pub struct Style {
     pub vars: Rc<Vars>,
     pub animations: Option<Rc<Animations>>,
     pub transitions: Option<Rc<Transitions>>,
+    /// How SVG shapes are painted: what is declared here, and above.
+    pub paints: Option<Rc<Vec<Paint>>>,
+    pub paints_above: Option<Rc<PaintsAbove>>,
     // Flex.
     pub column: bool,
     pub reverse: bool,
@@ -680,6 +683,66 @@ pub struct Style {
     pub caption: bool,
     /// `caption-side: bottom` (inherited).
     pub caption_below: bool,
+}
+
+/// A property SVG shapes are painted by, with its value as an attribute has it.
+pub type Paint = (&'static str, String);
+
+/// The paints declared by an element's ancestors, nearest first.
+#[derive(Debug, PartialEq)]
+pub struct PaintsAbove {
+    pub own: Rc<Vec<Paint>>,
+    pub up: Option<Rc<PaintsAbove>>,
+}
+
+/// The paint properties. The ones after `text-anchor` are not inherited.
+const PAINTS: [&str; 18] = [
+    "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray",
+    "stroke-dashoffset", "dominant-baseline", "text-anchor", "alignment-baseline", "baseline-shift", "stop-color", "stop-opacity", "transform-origin",
+];
+
+pub(super) fn is_paint(name: &str) -> bool {
+    PAINTS.contains(&name)
+}
+
+fn is_inherited_paint(name: &str) -> bool {
+    PAINTS[..13].contains(&name)
+}
+
+impl Style {
+    /// Declares a paint of this element.
+    fn set_paint(&mut self, name: &str, value: String) {
+        let Some(name) = PAINTS.iter().find(|known| **known == name) else { return };
+        let paints = Rc::make_mut(self.paints.get_or_insert_default());
+        paints.retain(|(known, _)| known != name);
+        paints.push((name, value));
+    }
+
+    /// What this element itself declares for a paint.
+    pub fn own_paint(&self, name: &str) -> Option<&str> {
+        self.paints.as_ref()?.iter().find(|(known, _)| *known == name).map(|(_, value)| value.as_str())
+    }
+
+    /// The value a paint has here, inherited or not.
+    pub fn paint(&self, name: &str) -> Option<&str> {
+        self.own_paint(name).or_else(|| self.paint_above(name))
+    }
+
+    fn paint_above(&self, name: &str) -> Option<&str> {
+        let mut above = self.paints_above.as_deref().filter(|_| is_inherited_paint(name));
+        while let Some(paints) = above {
+            if let Some((_, value)) = paints.own.iter().find(|(known, _)| *known == name) {
+                return Some(value);
+            }
+            above = paints.up.as_deref();
+        }
+        None
+    }
+
+    /// The inherited paints that have a value here.
+    pub fn all_paints(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        PAINTS[..13].iter().filter_map(|name| Some((*name, self.paint(name)?)))
+    }
 }
 
 /// What lengths are measured against while computing.
@@ -805,6 +868,8 @@ impl Style {
             vars: Rc::default(),
             animations: None,
             transitions: None,
+            paints: None,
+            paints_above: None,
             column: false,
             reverse: false,
             wrap: false,
@@ -867,6 +932,10 @@ impl Style {
             rise: self.rise,
             no_pointer: self.no_pointer,
             vars: Rc::clone(&self.vars),
+            paints_above: match &self.paints {
+                Some(own) => Some(Rc::new(PaintsAbove { own: Rc::clone(own), up: self.paints_above.clone() })),
+                None => self.paints_above.clone(),
+            },
             ..Style::initial()
         }
     }
@@ -1063,6 +1132,91 @@ fn clip_shape(value: &Value, font: f32, viewport: Viewport) -> Option<ClipShape>
         }
         _ => None,
     }
+}
+
+/// A colour as an attribute has it.
+fn colour_text(color: Color) -> String {
+    match color.a {
+        255 => format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b),
+        0 => "none".into(),
+        a => format!("#{:02x}{:02x}{:02x}{a:02x}", color.r, color.g, color.b),
+    }
+}
+
+/// A paint's value as an attribute has it.
+fn paint_text(property: &str, value: &Value, font: f32, viewport: Viewport) -> Option<String> {
+    let pixels = |value: &Value| match length(value, font, viewport) {
+        Some(Len::Fixed { px, pct: 0.0 }) => Some(px),
+        _ => number(value),
+    };
+    match property {
+        "fill" | "stroke" | "stop-color" => {
+            let first = *parts(value).first()?;
+            match first {
+                Value::Function(name, args) if name.eq_ignore_ascii_case("url") => match args.first() {
+                    Some(Value::String(url) | Value::Keyword(url)) => Some(format!("url({url})")),
+                    _ => None,
+                },
+                Value::Keyword(word) if word.eq_ignore_ascii_case("none") => Some("none".into()),
+                Value::Keyword(word) if word.eq_ignore_ascii_case("currentcolor") => Some("currentColor".into()),
+                _ => color(first, Color::new(0, 0, 0, 255)).map(colour_text),
+            }
+        }
+        "fill-opacity" | "stroke-opacity" | "stop-opacity" => number(value).map(|n| n.clamp(0.0, 1.0).to_string()),
+        "stroke-width" | "stroke-dashoffset" | "stroke-miterlimit" => pixels(value).map(|n| n.to_string()),
+        "stroke-dasharray" => {
+            if keyword(value).as_deref() == Some("none") {
+                return Some("none".into());
+            }
+            let lengths: Vec<String> = parts(value).into_iter().filter_map(pixels).map(|n| n.to_string()).collect();
+            (!lengths.is_empty()).then(|| lengths.join(" "))
+        }
+        "transform-origin" => Some(String::new()),
+        _ => keyword(value),
+    }
+}
+
+/// The value an SVG attribute gives a property.
+fn attribute_value(name: &str, text: &str) -> Option<Value> {
+    if text.contains(['{', '}', ';']) {
+        return None;
+    }
+    let unit = if matches!(name, "font-size" | "letter-spacing") && text.parse::<f32>().is_ok() { "px" } else { "" };
+    let sheet = crate::css::parser::CssParser::new(format!("a{{{name}:{text}{unit}}}")).parse();
+    sheet.style_rules().into_iter().find_map(|rule| match rule {
+        crate::css::rules::Rule::StyleRule { declarations, .. } => declarations.first().map(|d| d.value.clone()),
+        _ => None,
+    })
+}
+
+/// The attributes of SVG elements that count as style.
+fn svg_hints(node: &Node, style: &mut Style, parent: &Style, viewport: Viewport) {
+    let crate::dom::NodeType::Element { attributes, .. } = node.node_type() else { return };
+    // The font size first: `em` counts by it.
+    let (sizes, rest): (Vec<_>, Vec<_>) = attributes.iter().partition(|a| a.name == "font-size");
+    for attribute in sizes.into_iter().chain(rest) {
+        let (name, text) = (attribute.name.as_str(), attribute.value.trim());
+        if is_paint(name) {
+            let quick = match name {
+                "fill" | "stroke" | "stop-color" if text == "none" || text == "currentColor" => Some(text.to_string()),
+                "fill" | "stroke" | "stop-color" if text.starts_with('#') => css_hex(text),
+                "fill-rule" | "stroke-linecap" | "stroke-linejoin" | "text-anchor" | "dominant-baseline" => Some(text.to_ascii_lowercase()).filter(|text| text != "inherit"),
+                "stroke-width" | "stroke-miterlimit" => text.parse::<f32>().ok().map(|n| n.to_string()),
+                _ => None,
+            };
+            if let Some(text) = quick.or_else(|| paint_text(name, &attribute_value(name, text)?, style.font_size, viewport)) {
+                style.set_paint(name, text);
+            }
+        } else if matches!(name, "font-size" | "font-family" | "font-weight" | "font-style" | "letter-spacing" | "color" | "opacity" | "visibility" | "display")
+            && let Some(value) = attribute_value(name, text)
+        {
+            apply(name, &value, style, parent, viewport);
+        }
+    }
+}
+
+fn css_hex(text: &str) -> Option<String> {
+    crate::css::Color::from_hex(text).map(|c| colour_text(Color::new(c.r, c.g, c.b, c.a)))
 }
 
 /// Puts one more declaration over a computed style.
@@ -2600,6 +2754,9 @@ fn user_agent(tag: &str, node: &Node, style: &mut Style, parent: &Style) {
 
 /// What old HTML attributes mean for style; author CSS overrides them.
 fn presentational_hints(tag: &str, node: &Node, style: &mut Style, parent: &Style, viewport: Viewport) {
+    if super::vector::takes_paint(tag) {
+        svg_hints(node, style, parent, viewport);
+    }
     let attr = |name: &str| node.get_attribute(name).map(str::trim).filter(|v| !v.is_empty());
     let dimension = |value: &str| -> Option<Len> {
         if let Some(p) = value.strip_suffix('%') {
@@ -2935,7 +3092,15 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
         _ if matches!(property.strip_prefix("-webkit-").unwrap_or(property).split('-').next(), Some("animation" | "transition")) => {
             apply_motion(property.strip_prefix("-webkit-").unwrap_or(property), value, style);
         }
-        "transform-origin" => style.transform_origin = transform_origin(value, font, viewport),
+        "transform-origin" => {
+            style.transform_origin = transform_origin(value, font, viewport);
+            style.set_paint(property, String::new());
+        }
+        _ if is_paint(property) => {
+            if let Some(text) = paint_text(property, value, font, viewport) {
+                style.set_paint(property, text);
+            }
+        }
         "translate" => {
             let parts: Vec<&Value> = match value {
                 Value::Multiple(parts) => parts.iter().collect(),

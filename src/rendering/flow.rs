@@ -910,7 +910,31 @@ fn definite(len: Len, base: f32) -> Option<f32> {
     len.resolve(base)
 }
 
+impl super::vector::Stage for Context<'_> {
+    fn file(&self, source: &str) -> Option<Rc<super::vector::File>> {
+        self.images.get(source).map(|image| super::vector::parse(&image.data))
+    }
+
+    fn style(&self, node: &Node, parent: &Style) -> Rc<Style> {
+        self.svg_ended(self.style_at_rest(node, parent, node.content_hash()), parent)
+    }
+
+    fn style_used(&self, node: &Node, parent: &Style) -> Rc<Style> {
+        let own = self.cascade.get(&node.id()).map_or(&[][..], |own| own.as_slice());
+        self.svg_ended(Rc::new(computed::compute_sharing(node, own, parent, self.viewport, Some(&self.vars))), parent)
+    }
+}
+
 impl<'a> Context<'a> {
+    /// Shapes in a picture do not move yet: they are shown as their animations end.
+    fn svg_ended(&self, style: Rc<Style>, parent: &Style) -> Rc<Style> {
+        if style.animations.is_none() {
+            return style;
+        }
+        let keyframes = MOTION.with(|motion| Arc::clone(&motion.borrow().keyframes));
+        super::vector::ended(style, parent, &keyframes, self.viewport)
+    }
+
     /// The metrics of a style's font, which are its parent's when the font is.
     fn font_line(&self, style: &Style, parent: &Style) -> FontLine {
         if style.font_size == parent.font_size && style.weight == parent.weight && style.italic == parent.italic && style.families == parent.families {
@@ -932,10 +956,16 @@ impl<'a> Context<'a> {
         if let Some(style) = self.styles.borrow().get(&node.id()) {
             return Rc::clone(style);
         }
+        let style = self.style_at_rest(node, parent, attributes);
+        let style = MOTION.with(|motion| motion.borrow_mut().show(node.id(), style, parent, self.viewport));
+        self.styles.borrow_mut().insert(node.id(), Rc::clone(&style));
+        style
+    }
+
+    /// The style of an element before any animation, kept from one layout to the next.
+    fn style_at_rest(&self, node: &Node, parent: &Style, attributes: u64) -> Rc<Style> {
         let list = self.cascade.get(&node.id());
         if let Some(style) = KEPT.with(|kept| kept.borrow().styles.get(&node.id()).filter(|kept| kept.fits(list, attributes, parent.stamp)).map(|kept| Rc::clone(&kept.style))) {
-            let style = MOTION.with(|motion| motion.borrow_mut().show(node.id(), style, parent, self.viewport));
-            self.styles.borrow_mut().insert(node.id(), Rc::clone(&style));
             return style;
         }
         let own = list.map_or(&[][..], |own| own.as_slice());
@@ -965,8 +995,6 @@ impl<'a> Context<'a> {
             let entry = KeptStyle { own: list.cloned(), attributes, parent: parent.stamp, style: Rc::clone(&style) };
             kept.borrow_mut().styles.insert(node.id(), entry);
         });
-        let style = MOTION.with(|motion| motion.borrow_mut().show(node.id(), style, parent, self.viewport));
-        self.styles.borrow_mut().insert(node.id(), Rc::clone(&style));
         style
     }
 
@@ -2052,8 +2080,7 @@ impl<'a> Context<'a> {
                 }
                 let mut paint = Vec::new();
                 if tag == "svg" && w > 0.0 && h > 0.0 && style.visible {
-                    let file = |source: &str| self.images.get(source).map(|image| Arc::clone(&image.data));
-                    let markup = self.sprites.markup(node, (w, h), &file);
+                    let markup = self.sprites.markup(node, style, (w, h), self);
                     paint.push(DisplayItem::Vector { markup: markup.into(), x: 0.0, y: 0.0, width: w, height: h, color: style.color });
                 }
                 // A loaded iframe shows its document, clipped to the frame.
