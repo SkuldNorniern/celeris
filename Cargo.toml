@@ -14,7 +14,7 @@ webpki-roots = "0.26.7"
 flate2 = "1.0"
 # OS randomness for crypto.getRandomValues (already built for rustls).
 ring = "0.17"
-liora = { git = "https://github.com/SkuldNorniern/liora", rev = "1a6cc49e7df3267bf671805b279e96b3ba3c2c9f", optional = true }
+liora = { git = "https://github.com/SkuldNorniern/liora", rev = "9ff9be789a5b37643f61ccd06ec435872730c801", optional = true }
 
 [features]
 default = ["liora"]
@@ -39,4 +39,4 @@ members = ["shell"]
 lamina-platform = { git = "https://github.com/SkuldNorniern/lamina", rev = "b354778f8257e60b315fd2df265754aebff28395" }
 lamina-mir = { git = "https://github.com/SkuldNorniern/lamina", rev = "b354778f8257e60b315fd2df265754aebff28395" }
 lamina-codegen = { git = "https://github.com/SkuldNorniern/lamina", rev = "b354778f8257e60b315fd2df265754aebff28395" }
-lamina-ras = { git = "https://github.com/Project-Lamina/ras", rev = "c403d903c076b0a2996f9a123a1a8c2514f9b638" }
+lamina-ras = { git = "https://github.com/Project-Lamina/ras", rev = "90be2250de2632653d26e9cb420b38e0b9fdf4b1" }
