@@ -1848,6 +1848,11 @@ impl DisplayList {
         });
     }
 
+    /// The colour of the root's background, or else the body's, for what shows beyond the page.
+    pub fn canvas(&self) -> Option<Color> {
+        self.canvas
+    }
+
     pub fn items(&self) -> &[DisplayItem] {
         &self.items
     }
