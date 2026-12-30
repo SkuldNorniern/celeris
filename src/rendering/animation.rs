@@ -533,6 +533,8 @@ fn covers(name: &str, property: &str) -> bool {
         "translate" | "rotate" | "scale" => property == "transform",
         "background-position" | "background-size" => property == "background-image",
         "inset" => matches!(property, "top" | "right" | "bottom" | "left"),
+        "inset-block" => matches!(property, "top" | "bottom"),
+        "inset-inline" => matches!(property, "left" | "right"),
         "font" => matches!(property, "font-size" | "line-height"),
         "border-top" | "border-right" | "border-bottom" | "border-left" => matches!(property, "border-color" | "border-width"),
         "inline-size" => property == "width",

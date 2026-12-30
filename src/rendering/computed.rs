@@ -2999,7 +2999,33 @@ fn holds(property: &str, value: &Value) -> Option<(u8, bool)> {
     })
 }
 
+/// The sides a logical `inset` or `border` property is about, as their own properties, for text
+/// that runs from left to right.
+fn physical(property: &str) -> Option<Vec<String>> {
+    let (kind, rest) = property.split_once('-').filter(|(kind, _)| matches!(*kind, "inset" | "border"))?;
+    let (sides, part): (&[&str], &str) = [
+        ("block-start", &["top"][..]),
+        ("block-end", &["bottom"]),
+        ("inline-start", &["left"]),
+        ("inline-end", &["right"]),
+        ("block", &["top", "bottom"]),
+        ("inline", &["left", "right"]),
+    ]
+    .into_iter()
+    .find_map(|(name, sides)| Some((sides, rest.strip_prefix(name).filter(|part| part.is_empty() || part.starts_with('-'))?)))?;
+    Some(sides.iter().map(|side| if kind == "inset" { side.to_string() } else { format!("border-{side}{part}") }).collect())
+}
+
 fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewport: Viewport) {
+    if let Some(sides) = physical(property) {
+        // Two values are the start and the end, but `border-block: 1px solid` is one of three parts.
+        let values = parts(value);
+        let two = values.len() == 2 && !matches!(property, "border-block" | "border-inline") && sides.len() == 2;
+        for (i, side) in sides.iter().enumerate() {
+            apply(side, if two { values[i] } else { value }, style, parent, viewport);
+        }
+        return;
+    }
     if let Some((bit, on)) = holds(property, value) {
         style.holds = if on { style.holds | bit } else { style.holds & !bit };
     }
@@ -3790,6 +3816,9 @@ fn apply(property: &str, value: &Value, style: &mut Style, parent: &Style, viewp
 
 /// Gives `style` the value `property` has in `from`; false for a property this does not know.
 fn take_one(property: &str, style: &mut Style, from: &Style) -> bool {
+    if let Some(sides) = physical(property) {
+        return sides.iter().fold(false, |known, side| take_one(side, style, from) || known);
+    }
     match property {
         "color" => style.color = from.color,
         "font-size" => style.font_size = from.font_size,
@@ -3991,21 +4020,31 @@ mod tests {
         Viewport { width: 1000.0, height: 800.0 }
     }
 
-    #[test]
-    fn a_line_height_of_a_calculated_number_scales_the_font() {
-        let of = |css: &str| {
-            let mut style = Style::initial();
-            let parent = style.clone();
-            let sheet = crate::css::parser::CssParser::new(format!("a{{font-size:10px;line-height:{css}}}")).parse();
-            for rule in sheet.style_rules() {
-                if let crate::css::rules::Rule::StyleRule { declarations, .. } = rule {
-                    for d in declarations {
-                        apply(&d.property, &d.value, &mut style, &parent, viewport());
-                    }
+    /// The style that declarations make on their own.
+    fn declared(css: &str) -> Style {
+        let mut style = Style::initial();
+        let parent = style.clone();
+        let sheet = crate::css::parser::CssParser::new(format!("a{{{css}}}")).parse();
+        for rule in sheet.style_rules() {
+            if let crate::css::rules::Rule::StyleRule { declarations, .. } = rule {
+                for d in declarations {
+                    apply(&d.property, &d.value, &mut style, &parent, viewport());
                 }
             }
-            style.line_height
-        };
+        }
+        style
+    }
+
+    #[test]
+    fn logical_sides_are_sides() {
+        let style = declared("inset-block:1px 2px;inset-inline:max(0px,calc(4px - .0625rem));inset-inline-end:9px;border-inline:2px solid red;border-block-end:3px solid blue;border-inline-width:4px 5px");
+        assert_eq!(style.inset, [Len::px(1.0), Len::px(9.0), Len::px(2.0), Len::px(3.0)]);
+        assert_eq!(style.border, [0.0, 5.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn a_line_height_of_a_calculated_number_scales_the_font() {
+        let of = |css: &str| declared(&format!("font-size:10px;line-height:{css}")).line_height;
         assert_eq!(of("calc(16 / 8)"), LineHeight::Factor(2.0));
         assert_eq!(of("calc(100% + 4px)"), LineHeight::Px(14.0));
         assert_eq!(of("150%"), LineHeight::Px(15.0));
