@@ -4,6 +4,7 @@
 //! history), `document.cookie`, UTF-8 for `TextEncoder`/`TextDecoder`, and
 //! OS randomness for `crypto`, and the microtask queue. Bindings live above [`FIRST`], apart from
 //! the DOM's.
+use std::borrow::Cow;
 use liora::runtime::JsStr;
 
 use super::{CookieAccess, PageRequest};
@@ -205,12 +206,12 @@ pub(super) fn bytes_of(value: Option<&Value>, heap: &Heap) -> Option<Vec<u8>> {
     if let Some(view) = heap.typed_view(*id) {
         let start = view.offset;
         let end = start + view.length * view.kind.size();
-        return heap.array_buffer_bytes(view.buffer).and_then(|b| b.get(start..end)).map(<[u8]>::to_vec);
+        return heap.buffer_range(view.buffer, start, end - start).map(Cow::into_owned);
     }
     if let Some(view) = heap.data_view(*id) {
-        return heap.array_buffer_bytes(view.buffer).and_then(|b| b.get(view.offset..view.offset + view.length)).map(<[u8]>::to_vec);
+        return heap.buffer_range(view.buffer, view.offset, view.length).map(Cow::into_owned);
     }
-    heap.array_buffer_bytes(*id).map(<[u8]>::to_vec)
+    heap.array_buffer_bytes(*id).map(Cow::into_owned)
 }
 
 /// A new `Uint8Array` holding `bytes`.
